@@ -19,7 +19,7 @@ if [ "$run_upstream" = 1 ]; then
   repo_root=$(cd "$(dirname "$0")/.." && pwd)
   build=$(mktemp -d)
   cmake -S "$repo_root/vendor/llama.cpp" -B "$build" -DGGML_HIP=OFF -DLLAMA_BUILD_TESTS=ON \
-    -DLLAMA_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DCMAKE_BUILD_TYPE=Release
   # -j2: mtmd model TUs (deepseek-OCR etc.) are multi-GB under cc1plus; full
   # -j OOMs the 16 GB CI runner. Override locally with GOLEM_PARITY_BUILD_JOBS (legacy GOLEM_T4_BUILD_JOBS still honored).
   cmake --build "$build" -j"${GOLEM_PARITY_BUILD_JOBS:-${GOLEM_T4_BUILD_JOBS:-2}}"
