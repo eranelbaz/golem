@@ -11,7 +11,7 @@ use golem_engine::session::{ChatTurn, Session};
 /// Page-padded tiny-moe copy plus a one-replica manifest (store-backed pool).
 fn manifest_fixture() -> (PathBuf, PathBuf) {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "golem-knobs-{}-{}",
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
