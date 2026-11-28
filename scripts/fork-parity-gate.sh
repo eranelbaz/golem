@@ -27,7 +27,7 @@ if [ "$run_upstream" = 1 ]; then
   # builds test-chat, which links server-context — only defined when the server builds.
   # Skip network/fixture-dependent tests; excluding only test-download-model would
   # leave its FIXTURES_REQUIRED dependents Not Run (ctest exits nonzero).
-  # Exclusion list verified with `ctest -N` (regex excludes 7):
+  # Exclusion list verified with `ctest -N` (regex excludes 8):
   #   - test-download-model: HF network download (FIXTURES_SETUP test-download-model)
   #   - test-llama-context-model: FIXTURES_REQUIRED test-download-model (fails, not Not Run, on a missing model)
   #   - test-thread-safety, test-state-restore-fragmented: FIXTURES_REQUIRED
@@ -35,13 +35,14 @@ if [ "$run_upstream" = 1 ]; then
   #   - test-save-load-state: model-state save/load run (generate-models fixture);
   #     excluded per gate scope
   #   - test-tokenizers-ggml-vocabs: clones HF vocabs repo
+  #   - test-quant-type-selection: fetches live HF model metadata; fails when a remote repo drifts from the vendored snapshot
   #   - test-jinja regex also matches test-jinja-py: both need python3 + jinja
   # Still running (56): test-generate-models (offline synthetic dummy models,
   # FIXTURES_SETUP generate-models) + the 4 recurrent-state-rollback variants that
   # require it, tokenizer-0/-1 suites, sampling/grammar/gguf/alloc/backend tests.
   # GGML_HIP=OFF above: no GPU, so golem ctest legs that need one must be told.
   GOLEM_CTEST_CPU_ONLY=1 ctest --test-dir "$build" --output-on-failure \
-    -E 'test-(download-model|llama-context-model|thread-safety|save-load-state|state-restore-fragmented|tokenizers-ggml-vocabs|jinja)'
+    -E 'test-(download-model|llama-context-model|thread-safety|save-load-state|state-restore-fragmented|tokenizers-ggml-vocabs|quant-type-selection|jinja)'
 fi
 "$bin" run --greedy "$model" --prompt "Hello" --n-predict 16 \
   --allow-overcommit --parity-dump "$out" >/dev/null
