@@ -24,8 +24,8 @@ fn read_row(r: &mut impl Read, buf: &mut [u8], row: &mut [f32]) -> Result<Option
     }
     r.read_exact(&mut tok[1..]).map_err(|e| e.to_string())?;
     r.read_exact(buf).map_err(|e| e.to_string())?;
-    for (v, c) in row.iter_mut().zip(buf.chunks_exact(4)) {
-        *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    for (v, c) in row.iter_mut().zip(buf.as_chunks::<4>().0) {
+        *v = f32::from_le_bytes(*c);
     }
     Ok(Some(i32::from_le_bytes(tok)))
 }

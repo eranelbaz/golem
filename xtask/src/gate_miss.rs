@@ -53,10 +53,9 @@ impl Items {
         if let Some(g) = header
             .split_whitespace()
             .find_map(|t| t.strip_prefix("gate="))
+            && !self.gate.iter().any(|x| x == g)
         {
-            if !self.gate.iter().any(|x| x == g) {
-                self.gate.push(g.into());
-            }
+            self.gate.push(g.into());
         }
         let mut last_step = None;
         for (n, line) in lines.enumerate() {

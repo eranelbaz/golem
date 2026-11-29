@@ -47,42 +47,6 @@ pub(crate) fn top2_of(logits: &[f32], skip: &[raw::llama_logit_bias]) -> (f32, f
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{raw, top2_of};
-
-    #[test]
-    fn two_largest_in_order() {
-        assert_eq!(top2_of(&[1.0, 7.0, 3.0], &[]), (7.0, 3.0));
-        assert_eq!(top2_of(&[-1.0, -5.0], &[]), (-1.0, -5.0));
-    }
-
-    #[test]
-    fn ties_count_twice() {
-        assert_eq!(top2_of(&[5.0, 5.0, 3.0], &[]), (5.0, 5.0));
-    }
-
-    #[test]
-    fn fewer_than_two_entries_zero_fill() {
-        assert_eq!(top2_of(&[4.25], &[]), (4.25, 0.0));
-        assert_eq!(top2_of(&[], &[]), (0.0, 0.0));
-    }
-
-    #[test]
-    fn nan_never_ranks() {
-        assert_eq!(top2_of(&[f32::NAN, 2.0, 9.0, f32::NAN], &[]), (9.0, 2.0));
-    }
-
-    #[test]
-    fn skipped_tokens_never_rank() {
-        let eog = [raw::llama_logit_bias {
-            token: 1,
-            bias: f32::NEG_INFINITY,
-        }];
-        assert_eq!(top2_of(&[1.0, 9.0, 3.0], &eog), (3.0, 1.0));
-    }
-}
-
 /// `GKLD` file: magic, `n_vocab` (u32 LE), then per step a token (i32 LE) and
 /// `n_vocab` logits (f32 LE).
 pub const KLD_MAGIC: [u8; 4] = *b"GKLD";
@@ -186,4 +150,40 @@ fn read_kld_tokens(path: &std::path::Path, n_vocab: usize) -> std::io::Result<Ve
         f.read_exact(&mut skip)?;
     }
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{raw, top2_of};
+
+    #[test]
+    fn two_largest_in_order() {
+        assert_eq!(top2_of(&[1.0, 7.0, 3.0], &[]), (7.0, 3.0));
+        assert_eq!(top2_of(&[-1.0, -5.0], &[]), (-1.0, -5.0));
+    }
+
+    #[test]
+    fn ties_count_twice() {
+        assert_eq!(top2_of(&[5.0, 5.0, 3.0], &[]), (5.0, 5.0));
+    }
+
+    #[test]
+    fn fewer_than_two_entries_zero_fill() {
+        assert_eq!(top2_of(&[4.25], &[]), (4.25, 0.0));
+        assert_eq!(top2_of(&[], &[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn nan_never_ranks() {
+        assert_eq!(top2_of(&[f32::NAN, 2.0, 9.0, f32::NAN], &[]), (9.0, 2.0));
+    }
+
+    #[test]
+    fn skipped_tokens_never_rank() {
+        let eog = [raw::llama_logit_bias {
+            token: 1,
+            bias: f32::NEG_INFINITY,
+        }];
+        assert_eq!(top2_of(&[1.0, 9.0, 3.0], &eog), (3.0, 1.0));
+    }
 }
