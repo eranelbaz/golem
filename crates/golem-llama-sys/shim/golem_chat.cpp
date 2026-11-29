@@ -126,7 +126,8 @@ int golem_chat_apply(golem_chat * chat, const char * messages_json, const char *
         in.parallel_tool_calls = false;
         auto params            = common_chat_templates_apply(chat->tmpls.get(), in);
         if (no_think) {
-            // GLM-5.3-Flash: no-think is the template's own empty-think form. The
+            // GLM-5.3-Flash and Qwen3.x: no-think is the template's own empty-think
+            // form, compared ignoring Qwen's trailing whitespace. The
             // suffix must reach the prompt AND the generation prefix, which
             // `common_sampler_init` (vendor/llama.cpp/common/sampling.cpp)
             // prefills into the grammar sampler so its eager walk-forward skips
@@ -134,8 +135,9 @@ int golem_chat_apply(golem_chat * chat, const char * messages_json, const char *
             // calls never match. Guarded: a template without a `<think>`
             // generation prompt has no no-think form to prefill.
             const std::string prompt = params.prompt.str();
+            const size_t end = prompt.find_last_not_of(" \t\r\n") + 1;
             const auto ends   = [&](const char * t, size_t n) {
-                return prompt.size() >= n && prompt.compare(prompt.size() - n, n, t) == 0;
+                return end >= n && prompt.compare(end - n, n, t) == 0;
             };
             if (ends("<think>", 7)) {
                 params.prompt.append("</think>");

@@ -15,6 +15,7 @@ Supported models:
 | [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | `glm5next` / `glm5-next` | target, measured |
 | [DeepSeek-V4.1-Flash](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | `deepseek41` | experimental (serves UD-IQ2_XXS; no baseline yet) |
 | [GLM-4.7-Flash](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | `deepseek2` | experimental (lazy expert planes + lookahead patched; exercised only on a synthetic fixture so far; no baseline yet) |
+| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `qwen35moe` | experimental (lazy expert planes + lookahead patched; hybrid gated-delta-net plan arithmetic; follow-up turns re-prefill — the template drops prior think blocks; `reasoning_effort` levels other than `none` are ignored by the template; MTP expert planes, if a quant ships them and MTP loading is enabled, are not lazy; UD-Q4_K_XL, ctx 16384, 20 GiB RAM pool, end-to-end incl. prefill: 22 / 59 tok/s cold / warm with prefetch off, 26 / 52 with `--prefetch protect`; lookahead prediction recall 92.8% over 128 tokens; `scripts/check-qwen35moe.sh`) |
 
 ## Target hardware
 

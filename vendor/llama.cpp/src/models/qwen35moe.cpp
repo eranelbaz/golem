@@ -93,8 +93,10 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        // Golem (design §4.3): routed planes are staged by Golem's pool; no-op unless lazy_mode is ON.
+        const int expert_flags = flags | TENSOR_READ_LAZY;
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, expert_flags);
+        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, expert_flags);
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -205,6 +207,23 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
+
+        // Golem next-layer routing prediction (design §6.5): staging-only, decode graphs only.
+        const int pred_ahead = n_tokens == 1 ? golem_predict_lookahead(model.golem_ctx) : 0;
+        for (int d = 1; d <= pred_ahead && il + d < n_layer; ++d) {
+            const int t = il + d;
+            const auto & nxt = model.layers[t];
+            if (nxt.ffn_gate_inp == nullptr || nxt.attn_post_norm == nullptr) {
+                continue;
+            }
+            ggml_tensor * h = build_norm(ffn_residual, nxt.attn_post_norm, nullptr, LLM_NORM_RMS, -1);
+            ggml_tensor * logits = build_lora_mm(nxt.ffn_gate_inp, h);
+            const int k = std::min<int>(n_expert, hparams.n_expert_used() + golem_predict_margin(model.golem_ctx));
+            ggml_tensor * pred = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, logits, k));
+            ggml_format_name(pred, "golem_pred-%d-%d", t, il);
+            ggml_set_output(pred);
+            ggml_build_forward_expand(gf, pred);
+        }
 
         // Post-attention norm
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);

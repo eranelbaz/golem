@@ -8,3 +8,4 @@ pub mod shape_moe;
 pub mod tiny_deepseek2;
 pub mod tiny_hybrid;
 pub mod tiny_moe;
+pub mod tiny_qwen35moe;

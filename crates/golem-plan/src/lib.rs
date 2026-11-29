@@ -300,7 +300,10 @@ impl ModelFacts {
     /// at `type_k` (f16 on glm5next under a quantized K). Target, 11 MLA
     /// layers × (512 K + 3 × 128 indexer): f16 19,712 B/token; q8_0
     /// 11 × (16 × 34 + 384 × 2) = 14,432 B/token, matching llama's logged
-    /// 748 + 1,056 MiB at 131,072 cells.
+    /// 748 + 1,056 MiB at 131,072 cells. qwen35 family: `head_count_kv` is
+    /// zeroed from `recurrent_layers` / `full_attention_interval`, Mamba-shaped
+    /// gated-delta-net state; target Qwen3.6-35B-A3B 30 × 548,864 × 4 B =
+    /// 62.8 MiB.
     fn state_terms(
         &mut self,
         kvs: &[(String, KvVal)],
@@ -311,8 +314,39 @@ impl ModelFacts {
         if golem_gguf::kv_str(kvs, "general.architecture") == Some("deepseek41") {
             return self.dsv41_state_terms(kvs, n_layer, type_k);
         }
-        let heads_kv = arch_kv_per_layer(kvs, "attention.head_count_kv", n_layer)
+        let mut heads_kv = arch_kv_per_layer(kvs, "attention.head_count_kv", n_layer)
             .ok_or_else(|| PlanError::Invalid("missing attention.head_count_kv".into()))?;
+        // qwen35 family (llama hparams is_recr): recurrent_layers wins, else
+        // every interval-th layer is attention, interval defaulting to 4.
+        let qwen35 = golem_gguf::kv_str(kvs, "general.architecture")
+            .is_some_and(|a| matches!(a, "qwen35moe" | "qwen35" | "qwen3next"));
+        if qwen35 {
+            let recr: Vec<bool> =
+                match arch_kv_per_layer(kvs, "attention.recurrent_layers", n_layer) {
+                    Some(v) => v.into_iter().map(|r| r != 0).collect(),
+                    None if golem_gguf::arch_kv_int_arr(kvs, "attention.recurrent_layers")
+                        .is_some() =>
+                    {
+                        return Err(PlanError::Invalid(format!(
+                            "attention.recurrent_layers has fewer than {n_layer} entries"
+                        )));
+                    }
+                    None => {
+                        let iv = arch_kv_int(kvs, "full_attention_interval").unwrap_or(4);
+                        if iv == 0 {
+                            return Err(PlanError::Invalid("full_attention_interval is 0".into()));
+                        }
+                        (0..n_layer as u64)
+                            .map(|i| !(i + 1).is_multiple_of(iv))
+                            .collect()
+                    }
+                };
+            for (h, r) in heads_kv.iter_mut().zip(recr) {
+                if r {
+                    *h = 0;
+                }
+            }
+        }
         let opt = |k: &str| arch_kv_int(kvs, k).unwrap_or(0);
         let k_len = u64::from(hp_u32(kvs, "attention.key_length")?);
         let mla = opt("attention.key_length_mla") > 0;
@@ -348,14 +382,40 @@ impl ModelFacts {
         } else {
             0
         };
-        let d_inner = opt("attention.head_count") * opt("kda.head_dim");
-        let conv = 3 * opt("ssm.conv_kernel").saturating_sub(1) * d_inner;
-        let ssm = opt("kda.head_dim") * d_inner;
-        if d_inner == 0 && heads_kv.contains(&0) {
-            return Err(PlanError::Invalid(
-                "recurrent layers without kda.head_dim".into(),
-            ));
-        }
+        let (conv, ssm) = if qwen35 && heads_kv.contains(&0) {
+            // Gated delta net, Mamba-shaped state (llama-hparams n_embd_r/n_embd_s).
+            let (inner, state, groups, rank) = (
+                opt("ssm.inner_size"),
+                opt("ssm.state_size"),
+                opt("ssm.group_count"),
+                opt("ssm.time_step_rank"),
+            );
+            if inner == 0
+                || state == 0
+                || groups == 0
+                || inner != state * rank
+                || !rank.is_multiple_of(groups)
+            {
+                return Err(PlanError::Invalid(format!(
+                    "inconsistent ssm dims: inner {inner}, state {state}, groups {groups}, rank {rank}"
+                )));
+            }
+            (
+                opt("ssm.conv_kernel").saturating_sub(1) * (inner + 2 * groups * state),
+                state * inner,
+            )
+        } else {
+            let d_inner = opt("attention.head_count") * opt("kda.head_dim");
+            if d_inner == 0 && heads_kv.contains(&0) {
+                return Err(PlanError::Invalid(
+                    "recurrent layers without kda.head_dim".into(),
+                ));
+            }
+            (
+                3 * opt("ssm.conv_kernel").saturating_sub(1) * d_inner,
+                opt("kda.head_dim") * d_inner,
+            )
+        };
         let row = |t: KvCacheType, n: u64| {
             t.row_bytes(n).ok_or_else(|| {
                 PlanError::Invalid(format!(
@@ -1491,6 +1551,133 @@ mod tests {
             ..glm()
         };
         m.state_terms(kvs, n, k, v).map(|()| m)
+    }
+
+    fn qwen_kvs(arch: &str, extra: &[(&str, KvVal)]) -> Vec<(String, KvVal)> {
+        let mut v = kvs(&[
+            ("attention.head_count_kv", KvVal::Int(2)),
+            ("attention.key_length", KvVal::Int(256)),
+            ("attention.value_length", KvVal::Int(256)),
+            ("ssm.conv_kernel", KvVal::Int(4)),
+            ("ssm.state_size", KvVal::Int(128)),
+            ("ssm.group_count", KvVal::Int(16)),
+            ("ssm.time_step_rank", KvVal::Int(32)),
+            ("ssm.inner_size", KvVal::Int(4096)),
+        ]);
+        // arch_kv is first-match: override in place, append only new keys.
+        for (k, x) in extra {
+            let key = format!("a.{k}");
+            match v.iter_mut().find(|(n, _)| *n == key) {
+                Some(e) => e.1 = x.clone(),
+                None => v.push((key, x.clone())),
+            }
+        }
+        v[0].1 = KvVal::Str(arch.into());
+        for (k, _) in &mut v {
+            if let Some(s) = k.strip_prefix("a.") {
+                *k = format!("{arch}.{s}");
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn qwen35_family_prices_attention_and_gdn_layers() {
+        for arch in ["qwen35", "qwen3next"] {
+            let q = qwen_kvs(arch, &[("full_attention_interval", KvVal::Int(4))]);
+            let f = facts_kv(&q, 40, KvCacheType::F16, KvCacheType::F16).unwrap();
+            assert_eq!(
+                (f.sparse_attn_layers, f.rs_bytes),
+                (10, 65_863_680),
+                "{arch}"
+            );
+        }
+        // No recurrent layer: no ssm dims needed.
+        let mut dense = qwen_kvs(
+            "qwen35moe",
+            &[("attention.recurrent_layers", KvVal::IntArr(vec![0; 40]))],
+        );
+        dense.retain(|(k, _)| !k.contains(".ssm."));
+        let f = facts_kv(&dense, 40, KvCacheType::F16, KvCacheType::F16).unwrap();
+        assert_eq!((f.sparse_attn_layers, f.rs_bytes), (40, 0));
+    }
+
+    #[test]
+    fn qwen35moe_prices_attention_and_gdn_layers() {
+        // Qwen3.6-35B-A3B: 40 layers, every 4th full attention.
+        let q = qwen_kvs("qwen35moe", &[("full_attention_interval", KvVal::Int(4))]);
+        let f = facts_kv(&q, 40, KvCacheType::F16, KvCacheType::F16).unwrap();
+        // 10 × 2 × (256 + 256) × 2 B.
+        assert_eq!(f.kv_per_token, 20_480);
+        assert_eq!(f.sparse_attn_layers, 10);
+        // 30 × ((4 − 1) × (4096 + 2 × 16 × 128) + 128 × 4096) × 4 B.
+        assert_eq!(f.rs_bytes, 65_863_680);
+        assert_eq!(
+            facts_kv(&q, 40, KvCacheType::Q8_0, KvCacheType::Q8_0)
+                .unwrap()
+                .kv_per_token,
+            10_880
+        );
+        // Missing interval defaults to 4 like the loader.
+        let d = qwen_kvs("qwen35moe", &[]);
+        assert_eq!(
+            facts_kv(&d, 40, KvCacheType::F16, KvCacheType::F16)
+                .unwrap()
+                .kv_per_token,
+            20_480
+        );
+        // recurrent_layers array wins over the interval.
+        let mut flags = vec![1u64; 40];
+        flags[0] = 0;
+        let a = qwen_kvs(
+            "qwen35moe",
+            &[
+                ("full_attention_interval", KvVal::Int(4)),
+                ("attention.recurrent_layers", KvVal::IntArr(flags)),
+            ],
+        );
+        assert_eq!(
+            facts_kv(&a, 40, KvCacheType::F16, KvCacheType::F16)
+                .unwrap()
+                .sparse_attn_layers,
+            1
+        );
+    }
+
+    #[test]
+    fn qwen35moe_rejects_inconsistent_ssm_dims() {
+        let bad = qwen_kvs("qwen35moe", &[("ssm.inner_size", KvVal::Int(4000))]);
+        assert!(matches!(
+            facts_kv(&bad, 40, KvCacheType::F16, KvCacheType::F16),
+            Err(PlanError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_interval_hybrid_is_not_repriced() {
+        // minimax-01 carries full_attention_interval but lightning-attention
+        // state; the qwen rule must not touch it.
+        let m = qwen_kvs("minimax01", &[("full_attention_interval", KvVal::Int(8))]);
+        let f = facts_kv(&m, 8, KvCacheType::F16, KvCacheType::F16).unwrap();
+        assert_eq!(f.sparse_attn_layers, 8);
+        assert_eq!(f.rs_bytes, 0);
+    }
+
+    #[test]
+    fn qwen35moe_rejects_short_recurrent_array_and_zero_interval() {
+        let short = qwen_kvs(
+            "qwen35moe",
+            &[("attention.recurrent_layers", KvVal::IntArr(vec![1; 39]))],
+        );
+        assert!(matches!(
+            facts_kv(&short, 40, KvCacheType::F16, KvCacheType::F16),
+            Err(PlanError::Invalid(_))
+        ));
+        let zero = qwen_kvs("qwen35moe", &[("full_attention_interval", KvVal::Int(0))]);
+        assert!(matches!(
+            facts_kv(&zero, 40, KvCacheType::F16, KvCacheType::F16),
+            Err(PlanError::Invalid(_))
+        ));
     }
 
     /// Target MLA shape (512 K + 3 × 128 indexer per layer): a DSA-style
