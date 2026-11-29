@@ -185,8 +185,8 @@ fn every_published_request_is_served_once_with_its_setup_visible() {
             published,
             "copy_done must see every serve's lease before releasing"
         );
-        for blk in 0..N_BLK {
-            assert_eq!(m.landed[blk].load(Ordering::Acquire), 1, "blk {blk} landed");
+        for (blk, l) in m.landed.iter().enumerate() {
+            assert_eq!(l.load(Ordering::Acquire), 1, "blk {blk} landed");
         }
         stop.store(true, Ordering::Release);
         server.join().unwrap();
@@ -294,8 +294,8 @@ fn failed_page_in_lands_and_fails_the_compute() {
             1,
             "only the good serve leases"
         );
-        for blk in 0..N_BLK {
-            assert_eq!(m.landed[blk].load(Ordering::Acquire), 1, "blk {blk} landed");
+        for (blk, l) in m.landed.iter().enumerate() {
+            assert_eq!(l.load(Ordering::Acquire), 1, "blk {blk} landed");
         }
         assert!(m.failed.load(Ordering::Relaxed), "the compute fails");
         stop.store(true, Ordering::Release);
