@@ -473,4 +473,59 @@ mod no_think_tests {
         assert_eq!(tc["name"], "get_weather");
         assert!(msg.get("reasoning_content").is_none(), "{msg}");
     }
+
+    const QWEN: &str = include_str!("../tests/fixtures/qwen3.6-35b-a3b.jinja");
+
+    #[test]
+    fn qwen_no_think_renders_closed_think_block() {
+        let t = ChatTemplates::from_source(QWEN).unwrap();
+        let r = t.render(&user(), None, None, false, None, true).unwrap();
+        assert!(
+            r.prompt.trim_end().ends_with("</think>"),
+            "got: {:?}",
+            r.prompt
+        );
+    }
+
+    #[test]
+    fn qwen_think_splits_reasoning() {
+        let t = ChatTemplates::from_source(QWEN).unwrap();
+        let r = t.render(&user(), None, None, false, None, false).unwrap();
+        let msg = r.parser.parse("hmm</think>It is sunny.", false).unwrap();
+        assert_eq!(msg["content"].as_str().unwrap().trim(), "It is sunny.");
+        assert!(msg["reasoning_content"].as_str().unwrap().contains("hmm"));
+    }
+
+    #[test]
+    fn qwen_tool_call_parses() {
+        let t = ChatTemplates::from_source(QWEN).unwrap();
+        let r = t
+            .render(&user(), Some(&tools()), None, false, None, true)
+            .unwrap();
+        let msg = r
+            .parser
+            .parse(
+                "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+                false,
+            )
+            .unwrap();
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
+    }
+
+    /// A template that ignores `enable_thinking` and opens `<think>\n` gets the
+    /// close appended after the whitespace.
+    #[test]
+    fn no_think_appends_close_after_think_newline() {
+        let t = ChatTemplates::from_source(
+            "{%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor %}\
+             {%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}",
+        )
+        .unwrap();
+        let r = t.render(&user(), None, None, false, None, true).unwrap();
+        assert!(
+            r.prompt.trim_end().ends_with("</think>"),
+            "got: {:?}",
+            r.prompt
+        );
+    }
 }

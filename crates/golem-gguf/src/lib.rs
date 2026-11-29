@@ -317,7 +317,8 @@ const MAX_TENSOR_NAME: usize = 63;
 /// boundary, optionally followed by `.weight`. Everything else — the router
 /// `ffn_gate_inp`, dense `ffn_gate`, and loader-created `.scale` variants — is
 /// not an expert plane. Fused `ffn_gate_up_exps` is excluded (P2 splits
-/// routed gate/up/down ranges independently).
+/// routed gate/up/down ranges independently); [`ExpertKind::is_fused_gate_up`]
+/// detects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpertKind {
     /// `ffn_gate_exps`.
@@ -361,6 +362,17 @@ impl ExpertKind {
     /// Flat ordinal (Gate=0, Up=1, Down=2).
     pub fn ordinal(self) -> usize {
         self as usize
+    }
+
+    /// Whether `name` is a fused `ffn_gate_up_exps` plane, by the same
+    /// boundary, `.weight` and length rules as [`Self::from_tensor_name`].
+    pub fn is_fused_gate_up(name: &str) -> bool {
+        name.len() <= MAX_TENSOR_NAME
+            && name
+                .strip_suffix(".weight")
+                .unwrap_or(name)
+                .strip_suffix("ffn_gate_up_exps")
+                .is_some_and(|p| p.is_empty() || p.ends_with('.'))
     }
 }
 
@@ -755,6 +767,55 @@ mod tests {
         ] {
             assert_eq!(ExpertKind::from_tensor_name(&format!("blk.0.{s}")), None);
         }
+        for s in ["token_embd.weight", "output_norm.weight", "output.weight"] {
+            assert_eq!(ExpertKind::from_tensor_name(s), None);
+        }
+    }
+
+    /// Tensor names of the real Qwen3.6-35B-A3B qwen35moe GGUF (40 blocks, all
+    /// MoE; gated delta net blocks plus full attention every 4th block). The
+    /// stem set is the union over all 40 blocks of the published file.
+    #[test]
+    fn qwen35moe_real_tensor_names() {
+        let stems = [
+            "attn_gate.weight",
+            "attn_k.weight",
+            "attn_k_norm.weight",
+            "attn_norm.weight",
+            "attn_output.weight",
+            "attn_q.weight",
+            "attn_q_norm.weight",
+            "attn_qkv.weight",
+            "attn_v.weight",
+            "ffn_down_exps.weight",
+            "ffn_down_shexp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_inp_shexp.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_exps.weight",
+            "ffn_up_shexp.weight",
+            "post_attention_norm.weight",
+            "ssm_a",
+            "ssm_alpha.weight",
+            "ssm_beta.weight",
+            "ssm_conv1d.weight",
+            "ssm_dt.bias",
+            "ssm_norm.weight",
+            "ssm_out.weight",
+        ];
+        let mut planes = 0;
+        for l in 0..40 {
+            for s in stems {
+                let got = ExpertKind::from_tensor_name(&format!("blk.{l}.{s}"));
+                let want = ExpertKind::ALL
+                    .into_iter()
+                    .find(|k| s == format!("{}.weight", k.stem()));
+                assert_eq!(got, want, "blk.{l}.{s}");
+                planes += usize::from(got.is_some());
+            }
+        }
+        assert_eq!(planes, 40 * 3);
         for s in ["token_embd.weight", "output_norm.weight", "output.weight"] {
             assert_eq!(ExpertKind::from_tensor_name(s), None);
         }

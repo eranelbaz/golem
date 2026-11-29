@@ -298,11 +298,8 @@ impl Policy {
         let n = self.states.len();
         self.scratch_rank.clear();
         let rank = &mut self.scratch_rank;
-        for k in 0..n {
-            let last = self.states[k].last_score_step;
-            let d = Self::decay_factor(last, step, half_life);
-            let st = &mut self.states[k];
-            st.score *= d;
+        for (k, st) in self.states.iter_mut().enumerate() {
+            st.score *= Self::decay_factor(st.last_score_step, step, half_life);
             st.last_score_step = step;
             rank.push((st.score, k));
         }

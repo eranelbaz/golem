@@ -68,3 +68,19 @@ fn tiny_hybrid_facts() {
     let recr = u64::from(dims::N_LAYER - attn);
     assert_eq!(m.rs_bytes, recr * (conv + state) * 4);
 }
+
+/// Real target: 30 GDN layers × (3 × (4096 + 2 × 16 × 128) + 128 × 4096) × 4 B
+/// = 65,863,680 B; 10 attention layers.
+#[test]
+fn tiny_qwen35moe_facts() {
+    use xtask::tiny_qwen35moe::{dims, layer_expert_bytes};
+    let m = ModelFacts::from_gguf(&xtask::tiny_qwen35moe::cached_fixture()).unwrap();
+    assert_eq!(m.sparse_attn_layers, 2);
+    // 2 × (3 × (256 + 2 × 2 × 128) + 128 × 256) × 4 B.
+    assert_eq!(m.rs_bytes, 280_576);
+    assert_eq!(m.n_expert, dims::N_EXPERT);
+    assert_eq!(
+        m.slab_bytes_per_expert(),
+        (0..dims::N_LAYER).map(layer_expert_bytes).sum::<u64>()
+    );
+}

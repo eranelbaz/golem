@@ -240,6 +240,19 @@ pub fn check(metadata: &GgufMetadata) -> Result<(), EngineError> {
             Ok((to_u32(bc - nextn)?, to_u32(bc)?))
         })
         .transpose()?;
+    // The pool stages separate gate/up/down planes only (`ExpertKind`); a
+    // fused plane would also pass the dense early return below.
+    if let Some(t) = metadata
+        .tensors
+        .iter()
+        .find(|t| ExpertKind::is_fused_gate_up(&t.name))
+    {
+        return Err(EngineError::UnsupportedModel(format!(
+            "{}: fused gate+up expert planes (ffn_gate_up_exps) are not streamable; \
+             the pool stages separate ffn_gate_exps/ffn_up_exps planes only",
+            t.name
+        )));
+    }
     let mut experts: Experts = BTreeMap::new();
     for tensor in &metadata.tensors {
         if let Some((layer, suffix)) = parse_expert_name(&tensor.name) {
@@ -455,6 +468,26 @@ mod tests {
         ));
         let err = check(&m).unwrap_err();
         assert!(matches!(err, EngineError::UnsupportedModel(_)));
+    }
+
+    #[test]
+    fn fused_gate_up_expert_plane_rejected() {
+        let mut m = valid_meta();
+        m.tensors[0].name = "blk.0.ffn_gate_up_exps.weight".into();
+        let err = check(&m).unwrap_err();
+        assert!(matches!(err, EngineError::UnsupportedModel(_)));
+        assert!(err.to_string().contains("ffn_gate_up_exps"), "{err}");
+    }
+
+    #[test]
+    fn fused_only_expert_planes_not_accepted_as_dense() {
+        let mut m = valid_meta();
+        m.tensors.retain(|t| t.name.contains("down"));
+        for t in &mut m.tensors {
+            t.name = t.name.replace("ffn_down_exps", "ffn_gate_up_exps");
+        }
+        let err = check(&m).unwrap_err();
+        assert!(err.to_string().contains("ffn_gate_up_exps"), "{err}");
     }
 
     #[test]
