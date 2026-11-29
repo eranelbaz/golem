@@ -52,7 +52,7 @@ use golem_placement::pool::{
 use golem_placement::scores::WarmShape;
 use golem_store::ChunkQueue;
 
-use crate::config::{EngineConfig, PrefetchMode, Residency, VramOrder};
+use crate::config::{EngineConfig, MissPolicy, PrefetchMode, Residency, VramOrder};
 use crate::error::EngineError;
 
 /// One traced routing readback: fixed fields plus a range into the ring's
@@ -63,7 +63,11 @@ struct TraceRec {
     layer: i32,
     start: usize,
     len: usize,
+    /// Offset into the ring's decode-only `weights`/`tiers` (decode records).
+    wstart: usize,
 }
+
+const TRACE_TIER_NONE: u8 = b'-';
 
 /// A trace record's phase column: routed ids of a prefill chunk (`pf`) or a
 /// decode step (`dc`), or a P5 prediction for the layer (`pr`, ids in
@@ -98,11 +102,25 @@ struct TraceRing {
     header_written: bool,
     records: Vec<TraceRec>,
     ids: Vec<i32>,
+    /// Gate weight per decode id, indexed from `TraceRec::wstart` (NaN = not
+    /// read: batched decode or a model graph without the tensor).
+    weights: Vec<f32>,
+    /// Serving tier per decode id, parallel to `weights` (`TRACE_TIER_NONE`
+    /// until the step closes).
+    tiers: Vec<u8>,
     /// Fixed capacities (sized at enable); overflow drops and counts.
     rec_cap: usize,
     id_cap: usize,
+    w_cap: usize,
+    /// Whether the newest `record` call stored its record.
+    last_stored: bool,
+    /// Gate tensor kind the weights came from (0 norm, 1 softmax, 2 raw);
+    /// `GATE_MIXED` when layers disagree.
+    gate_kind: Option<u8>,
     dropped: usize,
 }
+
+const GATE_MIXED: u8 = 255;
 
 /// Routing-trace ring capacities for one turn: one record per (prefill
 /// chunk or decode step, layer), `top_k` ids per token per layer; a turn's
@@ -119,7 +137,7 @@ fn trace_caps(
     n_layers: u32,
     top_k: u32,
     pred: (u32, u32),
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let (tokens, steps, layers) = (
         n_ctx as usize + n_predict as usize,
         n_predict as usize,
@@ -128,18 +146,23 @@ fn trace_caps(
     let (lookahead, pred_ids) = (pred.0 as usize, pred.1 as usize);
     let recs = (tokens + steps * lookahead) * layers;
     let ids = (tokens * top_k as usize + steps * lookahead * pred_ids) * layers;
-    (recs, ids)
+    (recs, ids, steps * layers * top_k as usize)
 }
 
 impl TraceRing {
-    fn new(model_path: std::path::PathBuf, rec_cap: usize, id_cap: usize) -> Self {
+    fn new(model_path: std::path::PathBuf, rec_cap: usize, id_cap: usize, w_cap: usize) -> Self {
         Self {
             model_path,
             header_written: false,
             records: Vec::with_capacity(rec_cap),
             ids: Vec::with_capacity(id_cap),
+            weights: Vec::with_capacity(w_cap),
+            tiers: Vec::with_capacity(w_cap),
             rec_cap,
             id_cap,
+            w_cap,
+            last_stored: false,
+            gate_kind: None,
             dropped: 0,
         }
     }
@@ -147,32 +170,95 @@ impl TraceRing {
     /// Appends one routing readback. Pure push-into-capacity: no allocation
     /// on the decode hot path.
     fn record(&mut self, step: u64, phase: TracePhase, layer: i32, ids: &[i32]) {
-        if self.records.len() >= self.rec_cap || self.ids.len() + ids.len() > self.id_cap {
+        let decode = phase == TracePhase::Decode;
+        self.last_stored = false;
+        if self.records.len() >= self.rec_cap
+            || self.ids.len() + ids.len() > self.id_cap
+            || (decode && self.weights.len() + ids.len() > self.w_cap)
+        {
             self.dropped += 1;
             return;
         }
         let start = self.ids.len();
+        let wstart = self.weights.len();
         self.ids.extend_from_slice(ids);
+        if decode {
+            self.weights.resize(wstart + ids.len(), f32::NAN);
+            self.tiers.resize(wstart + ids.len(), TRACE_TIER_NONE);
+        }
         self.records.push(TraceRec {
             step,
             phase,
             layer,
             start,
             len: ids.len(),
+            wstart,
         });
+        self.last_stored = true;
+    }
+
+    /// Attaches the gate weights the hook read for `blk` to the layer's
+    /// decode record just appended (ids and weights share one order).
+    fn set_weights(&mut self, blk: i32, kind: u8, weights: &[f32]) {
+        let Some(r) = self.records.last() else {
+            return;
+        };
+        if !self.last_stored
+            || r.phase != TracePhase::Decode
+            || r.layer != blk
+            || r.len != weights.len()
+        {
+            return;
+        }
+        self.weights[r.wstart..r.wstart + r.len].copy_from_slice(weights);
+        self.gate_kind = match self.gate_kind {
+            None => Some(kind),
+            Some(k) if k == kind => Some(k),
+            Some(_) => Some(GATE_MIXED),
+        };
+    }
+
+    /// Stamps the serving tier of every id of the newest decode step's
+    /// records, from the tier table's working rows (call before the step
+    /// closes).
+    fn stamp_tiers(&mut self, dense_lead: u32, tiers: &TierTable) {
+        let Some(step) = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.phase == TracePhase::Decode)
+            .map(|r| r.step)
+        else {
+            return;
+        };
+        for r in self.records.iter().rev().take_while(|r| r.step == step) {
+            if r.phase != TracePhase::Decode {
+                continue;
+            }
+            let layer = (r.layer - dense_lead as i32) as usize;
+            for i in 0..r.len {
+                if let Some(t) = tiers.tier_of(layer, self.ids[r.start + i] as u32) {
+                    self.tiers[r.wstart + i] = t.trace_char();
+                }
+            }
+        }
     }
 
     /// Record drop without a header write (pre-turn stale-record guard).
     fn clear_records(&mut self) {
         self.records.clear();
         self.ids.clear();
+        self.weights.clear();
+        self.tiers.clear();
         self.dropped = 0;
     }
 
-    /// Writes the `# golem-routing-trace v1` header once (hashing the model
+    /// Writes the `# golem-routing-trace v2` header once (hashing the model
     /// file on first use — the only expensive part, paid once per file), then
     /// one `step\tphase\tlayer\tid,id,...` line per record, then clears the
-    /// ring for the next turn.
+    /// ring for the next turn. A `dc` record's items are `id:weight:tier`
+    /// (`weight` `-` when unread, `tier` one of `v r d c -`); `pf` and `pr`
+    /// items are bare ids.
     fn flush(
         &mut self,
         w: &mut impl std::io::Write,
@@ -183,8 +269,15 @@ impl TraceRing {
             self.header_written = true;
             writeln!(
                 w,
-                "# golem-routing-trace v1 model={} layers={n_layers} top_k={top_k}",
-                model_sha8(&self.model_path)
+                "# golem-routing-trace v2 model={} layers={n_layers} top_k={top_k} gate={}",
+                model_sha8(&self.model_path),
+                match self.gate_kind {
+                    Some(0) => "norm",
+                    Some(1) => "softmax",
+                    Some(2) => "raw",
+                    Some(_) => "mixed",
+                    None => "none",
+                }
             )?;
         }
         for r in &self.records {
@@ -195,6 +288,14 @@ impl TraceRing {
                     write!(w, ",")?;
                 }
                 write!(w, "{id}")?;
+                if r.phase == TracePhase::Decode {
+                    let (wt, t) = (self.weights[r.wstart + i], self.tiers[r.wstart + i]);
+                    if wt.is_nan() {
+                        write!(w, ":-:{}", t as char)?;
+                    } else {
+                        write!(w, ":{wt:.5}:{}", t as char)?;
+                    }
+                }
             }
             writeln!(w)?;
         }
@@ -202,8 +303,7 @@ impl TraceRing {
             tracing::warn!(dropped = self.dropped, "routing trace ring overflow");
             self.dropped = 0;
         }
-        self.records.clear();
-        self.ids.clear();
+        self.clear_records();
         Ok(())
     }
 }
@@ -311,6 +411,8 @@ struct HookState {
     /// Exclusive residency (§6.3 O10): registers `evict_dest_batch`, releases
     /// promoted pool slots and commits D2H fills at `copy_done`.
     exclusive: bool,
+    /// `config.miss_policy` is on (the C policy is armed per compute).
+    miss_policy_on: bool,
     /// Per-eviction scratch the `evict_dest_batch` hook fills (expert, floor)
     /// once per layer — no per-expert allocation on the eviction path.
     evict_scratch: Mutex<Vec<(u32, f32)>>,
@@ -494,6 +596,15 @@ impl Tier {
         self as u32
     }
 
+    const fn trace_char(self) -> u8 {
+        match self {
+            Self::Vram => b'v',
+            Self::Ram => b'r',
+            Self::Disk => b'd',
+            Self::Cpu => b'c',
+        }
+    }
+
     fn from_code(c: u32) -> Self {
         match c & 3 {
             0 => Self::Vram,
@@ -656,6 +767,12 @@ impl TierTable {
         self.w_ids[layer * self.slots..layer * self.slots + n]
             .iter()
             .find(|w| w.load(Ordering::Relaxed) >> 2 == id)
+    }
+
+    /// The tier of `id` in `layer`'s working row opened this step.
+    fn tier_of(&self, layer: usize, id: u32) -> Option<Tier> {
+        self.word(layer, id)
+            .map(|w| Tier::from_code(w.load(Ordering::Relaxed)))
     }
 
     /// Marks a page-in miss: `ram` or `disk`, never a downgrade across
@@ -2024,6 +2141,24 @@ impl SessionHooks {
         self.state.tiers.arm(on);
     }
 
+    /// Arms the weak-gate miss policy for the next compute (pure generation
+    /// batches only); a no-op with the policy off.
+    pub(crate) fn arm_miss_policy(&self, on: bool) {
+        if self.state.miss_policy_on {
+            // SAFETY: the ctx outlives the hooks (see `live_ctx_ptr`).
+            unsafe { raw::golem_arm_miss_policy(self.live_ctx_ptr(), i32::from(on)) };
+        }
+    }
+
+    /// (layers rewritten, experts replaced, layers skipped) since the ctx
+    /// was created; zeros with the policy off.
+    pub fn miss_policy_stats(&self) -> (u64, u64, u64) {
+        let (mut l, mut r, mut s) = (0u64, 0u64, 0u64);
+        // SAFETY: out-pointers are live locals; the ctx outlives the hooks.
+        unsafe { raw::golem_miss_policy_stats(self.live_ctx_ptr(), &mut l, &mut r, &mut s) };
+        (l, r, s)
+    }
+
     /// Drops the tier rows a failed or aborted compute opened, unpublished.
     pub(crate) fn discard_tier_step(&self) {
         self.state.tiers.discard();
@@ -2042,6 +2177,12 @@ impl SessionHooks {
     /// and its pool-claimed count. Call on the decode thread after a
     /// successful generation `llama_decode` + `llama_synchronize`.
     pub(crate) fn close_tier_step(&self) {
+        if let Some(trace) = &self.state.trace {
+            trace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stamp_tiers(self.state.dense_lead, &self.state.tiers);
+        }
         let ctx = self.live_ctx_ptr();
         let lead = self.state.dense_lead as i32;
         self.state.tiers.close(
@@ -2434,6 +2575,16 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
     // were generated from — checked before any source open or allocation, so a
     // stale build fails fast instead of silently decoding with a drifted ABI.
     check_abi(abi_header_for_check(), golem_llama_sys::hooks_abi_version())?;
+    if config.miss_policy != MissPolicy::Off
+        && (config.cpu_expert_math
+            || !config.miss_threshold.is_finite()
+            || !(0.0..1.0).contains(&config.miss_threshold)
+            || config.miss_threshold == 0.0)
+    {
+        return Err(EngineError::InvalidConfig(
+            "miss_policy needs 0 < miss_threshold < 1 and is refused with cpu_expert_math".into(),
+        ));
+    }
     if config.prefetch != PrefetchMode::Off && !(1..=4).contains(&config.prefetch_lookahead) {
         return Err(EngineError::InvalidConfig(format!(
             "prefetch_lookahead {} outside 1..=4",
@@ -2747,7 +2898,7 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
         } else {
             (config.prefetch_lookahead, n_expert_used + PREDICT_MARGIN)
         };
-        let (rec_cap, id_cap) = trace_caps(
+        let (rec_cap, id_cap, w_cap) = trace_caps(
             config.n_ctx,
             config.n_predict,
             n_layers,
@@ -2755,7 +2906,12 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
             pred,
         );
         // Model file (hashed into the header), not the trace output path.
-        Mutex::new(TraceRing::new(config.model_path.clone(), rec_cap, id_cap))
+        Mutex::new(TraceRing::new(
+            config.model_path.clone(),
+            rec_cap,
+            id_cap,
+            w_cap,
+        ))
     });
     let state = Arc::new(HookState {
         p3_wait_ns: AtomicU64::new(0),
@@ -2777,6 +2933,7 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
         }),
         flush_scratch: Mutex::new(OrderScratch::new(geo.n_experts as usize)),
         exclusive: config.residency == Residency::Exclusive,
+        miss_policy_on: config.miss_policy != MissPolicy::Off,
         policy,
         n_layers,
         dense_lead,
@@ -2810,6 +2967,25 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
         #[cfg(any(test, feature = "test-support"))]
         test_fail_decode_page_in: AtomicBool::new(false),
     });
+    if config.miss_policy != MissPolicy::Off {
+        // SAFETY: FFI setter on the live ctx, before the first graph build.
+        unsafe {
+            raw::golem_set_miss_policy(
+                ctx.as_ptr(),
+                if config.miss_policy == MissPolicy::Drop {
+                    1
+                } else {
+                    2
+                },
+                config.miss_threshold,
+            )
+        };
+    }
+    if state.trace.is_some() {
+        // SAFETY: FFI setter on the live ctx, before the first compute;
+        // `gate_weights` is a valid C ABI fn receiving the registered payload.
+        unsafe { raw::golem_set_gate_weights(ctx.as_ptr(), Some(gate_weights)) };
+    }
     if config.prefetch != PrefetchMode::Off {
         // SAFETY: FFI setter on the live ctx, before the first graph build;
         // `predict` is a valid C ABI fn receiving the registered payload.
@@ -3923,6 +4099,34 @@ pub extern "C" fn predict(
     })
 }
 
+/// The gate-weights trampoline (ABI v23): fired right after `routing` for the
+/// same layer on 1-token decode ubatches; attaches the weights to that
+/// layer's trace record. Registered only with `--routing-trace`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn gate_weights(
+    payload: *mut c_void,
+    blk: i32,
+    kind: i32,
+    weights: *const f32,
+    n: i32,
+) {
+    guarded(Hook::GateWeights, || {
+        // SAFETY: see `state_of`.
+        let h = unsafe { state_of(payload) };
+        if weights.is_null() || n <= 0 {
+            return;
+        }
+        // SAFETY: C passes `n` floats it read this step.
+        let w = unsafe { std::slice::from_raw_parts(weights, n as usize) };
+        if let Some(trace) = &h.trace {
+            trace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_weights(blk, kind as u8, w);
+        }
+    })
+}
+
 /// The v5 merged routing readback trampoline: fired ONCE per changed ids
 /// tensor per step with the densely gathered ids. Replaces the per-tensor
 /// `policy_query` + per-expert `notify_access` fan-out: score booking,
@@ -4461,11 +4665,12 @@ mod tests {
     #[test]
     fn trace_caps_cover_every_layer_of_every_token() {
         // GLM: 1024-token ctx in 1-token chunks + 32 decode steps × 42 layers.
-        let (recs, ids) = trace_caps(1024, 32, 42, 8, (0, 0));
+        let (recs, ids, ws) = trace_caps(1024, 32, 42, 8, (0, 0));
+        assert_eq!(ws, 32 * 42 * 8);
         assert_eq!(recs, 1056 * 42);
         assert_eq!(ids, 1056 * 42 * 8);
         // Lookahead 1 at top 12 adds one 12-id record per decode step per layer.
-        let (recs, ids) = trace_caps(1024, 32, 42, 8, (1, 12));
+        let (recs, ids, _) = trace_caps(1024, 32, 42, 8, (1, 12));
         assert_eq!(recs, (1056 + 32) * 42);
         assert_eq!(ids, (1056 * 8 + 32 * 12) * 42);
     }

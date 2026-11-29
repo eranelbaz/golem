@@ -193,13 +193,33 @@ pub struct EngineArgs {
     #[arg(long, value_name = "FILE")]
     pub timing_csv: Option<PathBuf>,
     /// Per-step routing-trace destination (design §2.3 step 4): a
-    /// `# golem-routing-trace v1` header, then one `step\tphase\tlayer\tid,...`
-    /// record per MoE layer per decode step, flushed at each turn end.
+    /// `# golem-routing-trace v2` header, then one `step\tphase\tlayer\titems`
+    /// record per MoE layer per decode step, flushed at each turn end. A
+    /// decode (`dc`) item is `id:gate_weight:tier` (tier `v`ram, `r`am,
+    /// `d`isk, `c`pu; `-` when not read, e.g. batched decode); prefill and
+    /// prediction items are bare ids.
     /// Requires the RAM expert pool (`--ram-experts-gib`); consumes no
     /// per-step heap when unset. `serve` appends each finished request;
     /// refused with `--parallel` > 1.
     #[arg(long, value_name = "FILE")]
     pub routing_trace: Option<PathBuf>,
+    /// Research: policy for decode misses (not VRAM-resident) whose gate weight
+    /// is below `--miss-threshold`: `off` (default), `drop` (skip the expert,
+    /// renormalize the kept weights) or `substitute` (use the resident expert
+    /// with the highest router probability). Needs the RAM expert pool.
+    #[arg(long, value_name = "POLICY")]
+    pub miss_policy: Option<golem_engine::config::MissPolicy>,
+    /// Gate-weight threshold for `--miss-policy`.
+    #[arg(long, value_name = "W")]
+    pub miss_threshold: Option<f32>,
+    /// Research: write every generated step's token and logits row to FILE
+    /// (needs `--ignore-eos`); compare runs with `cargo xtask kld`.
+    #[arg(long, value_name = "FILE")]
+    pub kld_dump: Option<PathBuf>,
+    /// Research: teacher-force the tokens recorded in a `--kld-dump` FILE
+    /// (needs `--ignore-eos`).
+    #[arg(long, value_name = "FILE")]
+    pub kld_force: Option<PathBuf>,
     /// P2 evict-first order among a layer's non-routed VRAM slots:
     /// `score` (§6.2 decayed score, the default) or `recency`.
     #[arg(long, value_name = "ORDER")]
@@ -350,6 +370,10 @@ impl EngineArgs {
             manifest_path: l.opt(self.manifest.clone(), "manifest")?,
             timing_csv: l.opt(self.timing_csv.clone(), "timing_csv")?,
             routing_trace: l.opt(self.routing_trace.clone(), "routing_trace")?,
+            miss_policy: l.get(self.miss_policy, "miss_policy", d.miss_policy)?,
+            miss_threshold: l.get(self.miss_threshold, "miss_threshold", d.miss_threshold)?,
+            kld_dump: l.opt(self.kld_dump.clone(), "kld_dump")?,
+            kld_force: l.opt(self.kld_force.clone(), "kld_force")?,
             vram_order: l.get(self.vram_order, "vram_order", d.vram_order)?,
             prefetch: l.get(self.prefetch, "prefetch", d.prefetch)?,
             prefetch_lookahead: l.get(self.prefetch_lookahead, "prefetch_lookahead", 1)?,
@@ -691,6 +715,15 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
         (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
     };
+    if let Err(e) = session.finish_kld() {
+        eprintln!("error: kld dump: {e}");
+        return Err(e.into());
+    }
+    if let Some((layers, replaced, skipped)) = session.miss_policy_stats()
+        && config.miss_policy != golem_engine::config::MissPolicy::Off
+    {
+        eprintln!("golem: miss_policy layers={layers} replaced={replaced} skipped={skipped}");
+    }
     // §6.5 metrics for the whole run: stderr, and the timing CSV's trailer.
     if let Some(stats) = session
         .prefetch_stats()

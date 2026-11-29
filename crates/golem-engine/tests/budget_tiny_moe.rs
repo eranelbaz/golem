@@ -190,6 +190,7 @@ fn cache_h2d_copies_match_routed_misses_and_bytes() {
     for row in String::from_utf8(trace).unwrap().lines().skip(1) {
         let cols: Vec<&str> = row.split('\t').collect();
         for id in cols[3].split(',') {
+            let id = id.split(':').next().unwrap_or(id);
             routed.insert((cols[2].to_owned(), id.to_owned()));
         }
     }

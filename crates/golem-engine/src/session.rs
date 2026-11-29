@@ -649,6 +649,8 @@ pub(crate) struct SessionInner {
     /// Test seam: every sampled logits row, appended when `Some`.
     #[cfg(any(test, feature = "test-support"))]
     test_logits: Option<Vec<f32>>,
+    /// KLD evaluation: logits dump and/or teacher-forced tokens.
+    kld: Option<crate::parity::KldIo>,
     /// The one `llama_batch` every step fills (capacity `llama_n_batch`),
     /// allocated at load: no per-turn or per-step batch allocation.
     batch: Batch,
@@ -927,6 +929,7 @@ impl Session {
         }
         let (batch, batch_cap, abort) = shared_batch(&loaded, config);
         let eog_bias = eog_bias(&loaded, config);
+        let kld = open_kld(&loaded, config)?;
 
         Ok({
             p3_glue::session_opened();
@@ -950,6 +953,7 @@ impl Session {
                     test_cancel_after_chunks: 0,
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
+                    kld,
                     batch,
                     batch_cap,
                     abort,
@@ -981,6 +985,7 @@ impl Session {
         let chat = probe_templates(&loaded, config)?;
         let (batch, batch_cap, abort) = shared_batch(&loaded, config);
         let eog_bias = eog_bias(&loaded, config);
+        let kld = open_kld(&loaded, config)?;
         Ok({
             p3_glue::session_opened();
             Session {
@@ -1003,6 +1008,7 @@ impl Session {
                     test_cancel_after_chunks: 0,
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
+                    kld,
                     batch,
                     batch_cap,
                     abort,
@@ -1197,6 +1203,17 @@ impl Session {
         self.inner.p3.as_ref().map(|p| p.pool_fill())
     }
 
+    /// Flushes the KLD logits dump (no-op without `kld_dump`).
+    pub fn finish_kld(&mut self) -> std::io::Result<()> {
+        self.inner.kld.as_mut().map_or(Ok(()), |k| k.finish())
+    }
+
+    /// Weak-gate miss policy counters: (layers rewritten, experts replaced,
+    /// layers skipped); `None` without the pool.
+    pub fn miss_policy_stats(&self) -> Option<(u64, u64, u64)> {
+        self.inner.p3.as_ref().map(|p| p.miss_policy_stats())
+    }
+
     /// Store-backed source health; `None` without a manifest-backed pool.
     pub fn storage_health(&self) -> Option<golem_store::InstanceHealth> {
         self.inner.p3.as_ref().and_then(|p| p.storage_health())
@@ -1242,7 +1259,7 @@ impl Session {
     }
 
     /// Flushes this turn's routing-trace records (§11 pattern) into `w`:
-    /// the `# golem-routing-trace v1` header on first call, then one
+    /// the `# golem-routing-trace v2` header on first call, then one
     /// `step\tphase\tlayer\tid,id,...` line per routing readback since the
     /// last flush; the ring clears for the next turn. No-op when the routing
     /// trace is disabled (config) or the pool is off (no routing readbacks).
@@ -1924,6 +1941,9 @@ impl SessionInner {
                 "step of {n} tokens is not one {n_ubatch}-token ubatch"
             )));
         }
+        if let Some(p3) = self.p3.as_ref() {
+            p3.arm_miss_policy(n_gen as usize == n);
+        }
         if n_gen > 0 && self.test_fail_gen_step > 0 {
             self.test_fail_gen_step -= 1;
             if self.test_fail_gen_step == 0 {
@@ -2140,7 +2160,18 @@ impl SessionInner {
         let ctx = self.loaded.ctx();
         // SAFETY: sampler chain and ctx are live; the preceding successful
         // decode emitted logits for row idx.
-        let token = unsafe { raw::llama_sampler_sample(sampler.as_ptr(), ctx.as_ptr(), idx) };
+        let mut token = unsafe { raw::llama_sampler_sample(sampler.as_ptr(), ctx.as_ptr(), idx) };
+        if let Some(kld) = self.kld.as_mut() {
+            token = kld.forced(position, token);
+            // SAFETY: as above; a pure read of row idx (n_vocab f32).
+            let ptr = unsafe { raw::llama_get_logits_ith(ctx.as_ptr(), idx) };
+            if !ptr.is_null() {
+                // SAFETY: non-null and valid for n_vocab f32 values (llama.h).
+                kld.record(token, unsafe {
+                    std::slice::from_raw_parts(ptr, ffi.n_vocab)
+                });
+            }
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(rows) = &mut self.test_logits {
             // SAFETY: as above; a pure read of row idx (n_vocab f32).
@@ -2731,6 +2762,37 @@ fn snapshot_cache(config: &EngineConfig) -> Result<Option<SnapshotCache>, Engine
         p3_glue::PinnedArena::new(len)?,
         config.n_ctx as usize,
     )))
+}
+
+/// Opens the KLD dump/force files; `None` when neither is configured.
+fn open_kld(
+    loaded: &LoadedModel,
+    config: &EngineConfig,
+) -> Result<Option<crate::parity::KldIo>, EngineError> {
+    if config.kld_dump.is_none() && config.kld_force.is_none() {
+        return Ok(None);
+    }
+    if !config.ignore_eos {
+        return Err(EngineError::InvalidConfig(
+            "kld_dump/kld_force require ignore_eos (fixed-length generation)".into(),
+        ));
+    }
+    // SAFETY: vocab is live (the model outlives this call).
+    let n_vocab = unsafe { raw::llama_vocab_n_tokens(loaded.model().vocab()) };
+    let io = crate::parity::KldIo::open(
+        config.kld_dump.as_deref(),
+        config.kld_force.as_deref(),
+        usize::try_from(n_vocab).unwrap_or(0),
+    )
+    .map_err(|e| EngineError::InvalidConfig(format!("kld file: {e}")))?;
+    if config.kld_force.is_some() && io.forced_len() < config.n_predict as usize {
+        return Err(EngineError::InvalidConfig(format!(
+            "kld_force holds {} steps, n_predict is {}",
+            io.forced_len(),
+            config.n_predict
+        )));
+    }
+    Ok(Some(io))
 }
 
 /// The `ignore_eos` bias list: −∞ on every token `llama_vocab_is_eog`

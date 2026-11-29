@@ -1,6 +1,8 @@
 //! Build and maintenance tasks for the golem workspace (run via `cargo xtask`).
 #![allow(missing_docs)]
+pub mod gate_miss;
 pub mod gguf;
+pub mod kld;
 pub mod parity;
 pub mod parity_compare;
 pub mod replay;

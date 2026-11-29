@@ -178,6 +178,16 @@ template default (`max`). Combining `thinking: disabled` with
 `output_config.effort` is a 400 conflict; `output_config.effort: "max"`
 maps to the template default.
 
+## Research: gate weights and weak-gate misses
+
+Opt-in, off by default (design: `docs/tech-design.md`, "Weak-gate miss policy").
+
+- `golem run --routing-trace FILE` records each routed expert's normalized gate weight and tier (`id:weight:tier`); `cargo xtask gate-miss --model <shard-1.gguf> [--base-tps N] FILE...` reports weight by rank and the miss bytes saved per threshold.
+- `--miss-policy drop|substitute --miss-threshold W` (needs `--ram-experts-gib`) skips decode misses whose gate weight is below `W`: `drop` renormalizes the kept weights, `substitute` uses the resident expert with the highest router probability.
+- `--kld-dump FILE` / `--kld-force FILE` (with `--ignore-eos`) dump logits and teacher-force a baseline's tokens; `cargo xtask kld base.gkld policy.gkld` prints mean/p99 KLD and top-1 agreement. `scripts/m81-kld.sh` runs a prompt set end to end.
+
+GLM-5.3-Flash UD-IQ3_XXS, 4 prompts x 256 tokens, decode tok/s vs 6.29 baseline: substitute at `W` = 0.10 gives +50% with mean KLD 0.089 and 92% top-1 agreement; drop at 0.10 gives +49.5% at KLD 0.156 (90%). Quality falls off quickly above 0.15.
+
 ## Repository layout
 
 ```

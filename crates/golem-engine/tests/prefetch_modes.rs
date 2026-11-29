@@ -113,7 +113,7 @@ fn routing_trace_logs_predictions_as_pr_rows_verbatim() {
         rows,
         [
             format!("0\tpr\t{}\t3,1,2", xt::BLK),
-            format!("0\tdc\t{}\t2,5", xt::BLK)
+            format!("0\tdc\t{}\t2:-:-,5:-:-", xt::BLK)
         ]
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -102,7 +102,7 @@ async fn two_turns_one_header_no_rows_from_a_failed_turn() {
     );
 
     let text = std::fs::read_to_string(&trace).unwrap();
-    assert_eq!(text.matches("# golem-routing-trace v1").count(), 1);
+    assert_eq!(text.matches("# golem-routing-trace v2").count(), 1);
     // Records need the routing readback, which fires only on a GPU expert split.
     #[cfg(feature = "hip-tests")]
     {
