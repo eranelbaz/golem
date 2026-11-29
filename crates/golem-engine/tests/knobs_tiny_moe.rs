@@ -11,11 +11,13 @@ use golem_engine::session::{ChatTurn, Session};
 /// Page-padded tiny-moe copy plus a one-replica manifest (store-backed pool).
 fn manifest_fixture() -> (PathBuf, PathBuf) {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "golem-knobs-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.test-cache")
+        .join(format!(
+            "golem-knobs-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
     std::fs::create_dir_all(&dir).unwrap();
     let model = dir.join("tiny-moe-320.gguf");
     let mut bytes = std::fs::read(common::tiny_moe_path()).unwrap();
