@@ -3219,6 +3219,229 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
     }
+    // ABI v23/v24: per blk, the gate-weights tensors (normalized, softmaxed,
+    // raw top-k, scaled) and the router probabilities.
+    static thread_local std::vector<struct ggml_tensor *> golem_gw_t;
+    golem_gw_t.clear();
+    constexpr int GOLEM_GW_N = 5, GOLEM_GW_SCALED = 3, GOLEM_GW_PROBS = 4;
+    const bool golem_gw_on = golem_hooked && !golem_cem_on && (gctx->gate_w != NULL || (gctx->miss_mode != 0 && gctx->miss_armed.load(std::memory_order_relaxed)));
+    bool golem_gw_scanned = false;
+    auto golem_gw_scan = [&]() {
+        static const char * const golem_gw_names[GOLEM_GW_N] = {
+            "ffn_moe_weights_norm-", "ffn_moe_weights_softmax-", "ffn_moe_weights-", "ffn_moe_weights_scaled-", "ffn_moe_probs-"};
+        golem_gw_scanned = true;
+        golem_gw_t.assign((size_t) gctx->n_blk * GOLEM_GW_N, nullptr);
+        for (int i = 0; i < sched->graph.n_nodes; ++i) {
+            struct ggml_tensor * t = sched->graph.nodes[i];
+            for (int r = 0; r < GOLEM_GW_N; ++r) {
+                const int b = golem_cem_name_blk(t->name, golem_gw_names[r]);
+                if (b >= 0 && b < gctx->n_blk) {
+                    golem_gw_t[(size_t) b * GOLEM_GW_N + r] = t;
+                }
+            }
+        }
+    };
+    // `t` is a readable F32 tensor of `n` elements already computed by a
+    // split before `split`.
+    auto golem_gw_ready = [&](const struct ggml_backend_sched_split * split, struct ggml_tensor * t, int64_t n) {
+        if (t == nullptr || t->type != GGML_TYPE_F32 || ggml_nelements(t) != n || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        for (const struct ggml_backend_sched_split * sp = sched->splits; sp < split; ++sp) {
+            for (int ni = 0; ni < sp->graph.n_nodes; ++ni) {
+                if (sp->graph.nodes[ni] == t) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto golem_gw_get = [&](struct ggml_tensor * t, std::vector<float> & buf, ggml_backend_t ids_backend) {
+        ggml_backend_t wb = ggml_backend_sched_get_tensor_backend(sched, t);
+        if (wb != NULL && wb != ids_backend) {
+            ggml_backend_synchronize(wb);
+        }
+        buf.resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+    };
+    auto golem_gw_emit = [&](const struct ggml_backend_sched_split * split, int blk, int64_t n_used, int64_t n_tokens,
+                             ggml_backend_t ids_backend) {
+        if (!golem_gw_on || gctx->gate_w == NULL || blk < 0 || blk >= gctx->n_blk || n_tokens != 1) {
+            return;
+        }
+        if (!golem_gw_scanned) {
+            golem_gw_scan();
+        }
+        struct ggml_tensor * w = nullptr;
+        int kind = 0;
+        for (; kind < 3 && w == nullptr; ++kind) {
+            w = golem_gw_t[(size_t) blk * GOLEM_GW_N + kind];
+        }
+        kind--;
+        if (!golem_gw_ready(split, w, n_used)) {
+            return;
+        }
+        static thread_local std::vector<float> golem_gw_buf;
+        golem_gw_get(w, golem_gw_buf, ids_backend);
+        golem_cb_guard cb;
+        gctx->gate_w(gctx->payload, blk, kind, golem_gw_buf.data(), (int32_t) n_used);
+    };
+    // ABI v24 miss policy: runs right after the ids readback (before the used
+    // set and the routing hook) and rewrites the ids tensor and the gate
+    // weights so a weak miss is never loaded.
+    auto golem_miss_policy = [&](const struct ggml_backend_sched_split * split, int blk, struct ggml_tensor * ids_t,
+                                 ggml_backend_t ids_backend, int64_t n_expert) {
+        if (!golem_gw_on || gctx->miss_mode == 0 || !gctx->miss_armed.load(std::memory_order_relaxed) || blk < 0 || blk >= gctx->n_blk || ids_t->ne[1] != 1 ||
+            ids_t->type != GGML_TYPE_I32) {
+            return;
+        }
+        if (!golem_gw_scanned) {
+            golem_gw_scan();
+        }
+        const int64_t n = ids_t->ne[0];
+        struct ggml_tensor * w = nullptr;
+        for (int k = 0; k < 3 && w == nullptr; ++k) {
+            w = golem_gw_t[(size_t) blk * GOLEM_GW_N + k];
+        }
+        struct ggml_tensor * sc = golem_gw_t[(size_t) blk * GOLEM_GW_N + GOLEM_GW_SCALED];
+        struct ggml_tensor * pr = golem_gw_t[(size_t) blk * GOLEM_GW_N + GOLEM_GW_PROBS];
+        const bool sub = gctx->miss_mode == 2;
+        if (!golem_gw_ready(split, w, n) || (sub && !golem_gw_ready(split, pr, n_expert))) {
+            gctx->miss_skipped++;
+            return;
+        }
+        const bool sc_live = golem_gw_ready(split, sc, n);
+        if (sc != nullptr && !sc_live) {
+            gctx->miss_skipped++;
+            return;
+        }
+        static thread_local std::vector<float> pw, psc, pp;
+        static thread_local std::vector<uint8_t> res, drop;
+        static thread_local std::vector<int32_t> pid;
+        golem_gw_get(w, pw, ids_backend);
+        if (sc_live) {
+            golem_gw_get(sc, psc, ids_backend);
+        }
+        if (sub) {
+            golem_gw_get(pr, pp, ids_backend);
+        }
+        pid.resize((size_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            pid[(size_t) i] = ids[i * ids_t->nb[0] / sizeof(int32_t)];
+        }
+        bool any_weak = false;
+        for (int64_t i = 0; i < n; ++i) {
+            any_weak = any_weak || pw[(size_t) i] < gctx->miss_thr;
+        }
+        if (!any_weak) {
+            return;
+        }
+        res.assign((size_t) n_expert, 0);
+        {
+            std::lock_guard<std::mutex> lk(gctx->dc_mutex);
+            const auto it = gctx->layers.find(blk);
+            if (it != gctx->layers.end()) {
+                const golem::GolemLayerSlots & L = it->second;
+                for (int64_t e = 0; e < n_expert && (size_t) e < L.slot_of.size(); ++e) {
+                    const int32_t sl = L.slot_of[e];
+                    bool ok = sl >= 0;
+                    for (int k = 0; ok && k < 3; ++k) {
+                        ok = !L.valid[k].empty() && ggml_bitset_get(L.valid[k].data(), sl);
+                    }
+                    res[(size_t) e] = ok;
+                }
+            }
+        }
+        drop.assign((size_t) n, 0);
+        int64_t n_drop = 0, best = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            if (pw[(size_t) i] > pw[(size_t) best]) {
+                best = i;
+            }
+            if (!res[(size_t) pid[(size_t) i]] && pw[(size_t) i] < gctx->miss_thr) {
+                drop[(size_t) i] = 1;
+                n_drop++;
+            }
+        }
+        if (n_drop == n) {
+            drop[(size_t) best] = 0;
+            n_drop--;
+        }
+        if (n_drop == 0) {
+            return;
+        }
+        double total = 0.0, kept = 0.0;
+        int64_t first_kept = -1;
+        for (int64_t i = 0; i < n; ++i) {
+            total += pw[(size_t) i];
+            if (!drop[(size_t) i]) {
+                kept += pw[(size_t) i];
+                if (first_kept < 0) {
+                    first_kept = i;
+                }
+            }
+        }
+        static thread_local std::vector<float> nw;
+        static thread_local std::vector<int32_t> nid;
+        nw.assign(pw.begin(), pw.end());
+        nid.assign(pid.begin(), pid.end());
+        int64_t replaced = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!drop[(size_t) i]) {
+                if (!sub && kept > 0.0) {
+                    nw[(size_t) i] = (float) (pw[(size_t) i] * total / kept);
+                }
+                continue;
+            }
+            if (!sub) {
+                nid[(size_t) i] = pid[(size_t) first_kept];
+                nw[(size_t) i] = 0.0f;
+                replaced++;
+                continue;
+            }
+            int64_t pick = -1;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (!res[(size_t) e]) {
+                    continue;
+                }
+                bool taken = false;
+                for (int64_t j = 0; j < n && !taken; ++j) {
+                    taken = nid[(size_t) j] == (int32_t) e;
+                }
+                if (!taken && (pick < 0 || pp[(size_t) e] > pp[(size_t) pick])) {
+                    pick = e;
+                }
+            }
+            if (pick >= 0) {
+                nid[(size_t) i] = (int32_t) pick;
+                replaced++;
+            }
+        }
+        if (replaced == 0) {
+            gctx->miss_skipped++;
+            return;
+        }
+        float f = 1.0f;
+        if (sc_live) {
+            for (int64_t i = 0; i < n; ++i) {
+                if (pw[(size_t) i] > 1e-9f) {
+                    f = psc[(size_t) i] / pw[(size_t) i];
+                    break;
+                }
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                psc[(size_t) i] = nw[(size_t) i] * f;
+            }
+            ggml_backend_tensor_set(sc, psc.data(), 0, ggml_nbytes(sc));
+        }
+        ggml_backend_tensor_set(w, nw.data(), 0, ggml_nbytes(w));
+        for (int64_t i = 0; i < n; ++i) {
+            ids[i * ids_t->nb[0] / sizeof(int32_t)] = nid[(size_t) i];
+        }
+        ggml_backend_tensor_set(ids_t, ids.data(), 0, ggml_nbytes(ids_t));
+        gctx->miss_layers++;
+        gctx->miss_replaced += (uint64_t) replaced;
+    };
     // O1 per-compute scan: per blk, [x, w, acc, gate, up, down] in
     // golem_cem_t[blk * 6 + k], the swiglu_clamp limit (0 when absent) and a
     // bad flag. Every acc must be a device-split input (the join writes it);
@@ -3501,6 +3724,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // §11: the gap closes at the next split launch (golem_sg_launch).
                     golem_sg_readback(gctx, golem_t_sync);
                 }
+                golem_miss_policy(split, golem_tensor_blk(node->src[0]->name), ids_tensor, ids_backend, n_expert);
                 // find the used experts
                 used_ids.clear();
                 used_ids.resize(ggml_bitset_size(n_expert));
@@ -3518,9 +3742,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (gctx != NULL && gctx->routing != NULL) {
                     golem::golem_gather_ids_dense(ids.data(), ids_tensor->ne[0], ids_tensor->ne[1],
                                                   ids_tensor->nb[0], ids_tensor->nb[1], golem_dense);
-                    golem_cb_guard cb;
-                    gctx->routing(gctx->payload, golem_tensor_blk(node->src[0]->name), node->src[0],
-                                  golem_dense.data(), (int64_t) golem_dense.size(), (int32_t) n_expert);
+                    {
+                        golem_cb_guard cb;
+                        gctx->routing(gctx->payload, golem_tensor_blk(node->src[0]->name), node->src[0],
+                                      golem_dense.data(), (int64_t) golem_dense.size(), (int32_t) n_expert);
+                    }
+                    golem_gw_emit(split, golem_tensor_blk(node->src[0]->name), ids_tensor->ne[0], ids_tensor->ne[1], ids_backend);
                 }
             }
             return ids_tensor;
@@ -3769,6 +3996,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     const auto golem_t_sync = std::chrono::steady_clock::now();
                     ggml_backend_synchronize(ids_backend);
                     golem_sg_readback(gctx, golem_t_sync);
+                    golem_miss_policy(split, golem_tensor_blk(input->name), ids_orig, ids_backend, n_expert);
                     used_ids.clear();
                     used_ids.resize(ggml_bitset_size(n_expert));
                     for (int64_t i1 = 0; i1 < ids_orig->ne[1]; i1++) {
@@ -3785,9 +4013,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     if (gctx->routing != NULL) {
                         golem::golem_gather_ids_dense(ids.data(), ids_orig->ne[0], ids_orig->ne[1],
                                                       ids_orig->nb[0], ids_orig->nb[1], golem_dense);
-                        golem_cb_guard cb;
-                        gctx->routing(gctx->payload, golem_tensor_blk(input->name), input,
-                                      golem_dense.data(), (int64_t) golem_dense.size(), (int32_t) n_expert);
+                        {
+                            golem_cb_guard cb;
+                            gctx->routing(gctx->payload, golem_tensor_blk(input->name), input,
+                                          golem_dense.data(), (int64_t) golem_dense.size(), (int32_t) n_expert);
+                        }
+                        golem_gw_emit(split, golem_tensor_blk(input->name), ids_orig->ne[0], ids_orig->ne[1], ids_backend);
                     }
                     const int src_blk = golem_tensor_blk(input->name);
                     for (const auto & p : golem_preds) {
@@ -5960,6 +6191,38 @@ void golem_device_cache_resident_bytes(golem_ctx_t ctx, uint64_t * slab_bytes, u
 void golem_set_device_cache_experts(golem_ctx_t ctx, int32_t k) {
     if (ctx != NULL) {
         ctx->k_cfg.store(k, std::memory_order_relaxed);
+    }
+}
+
+void golem_set_miss_policy(golem_ctx_t ctx, int32_t mode, float threshold) {
+    if (ctx != NULL) {
+        ctx->miss_mode = mode;
+        ctx->miss_thr = threshold;
+    }
+}
+
+void golem_miss_policy_stats(golem_ctx_t ctx, uint64_t * layers, uint64_t * replaced, uint64_t * skipped) {
+    if (ctx == NULL) {
+        return;
+    }
+    *layers = ctx->miss_layers;
+    *replaced = ctx->miss_replaced;
+    *skipped = ctx->miss_skipped;
+}
+
+void golem_arm_miss_policy(golem_ctx_t ctx, int32_t on) {
+    if (ctx != NULL) {
+        ctx->miss_armed.store(on != 0, std::memory_order_relaxed);
+    }
+}
+
+int32_t golem_gate_outputs_on(golem_ctx_t ctx) {
+    return ctx != NULL && (ctx->gate_w != NULL || ctx->miss_mode != 0) ? 1 : 0;
+}
+
+void golem_set_gate_weights(golem_ctx_t ctx, golem_gate_weights_fn gate_weights) {
+    if (ctx != NULL) {
+        ctx->gate_w = gate_weights;
     }
 }
 

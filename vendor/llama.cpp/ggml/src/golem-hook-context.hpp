@@ -66,6 +66,11 @@ struct golem_ctx {
     // thread — register/unregister must not run concurrently with a step) ---
     golem_ensure_host_resident_fn ensure = nullptr;
     golem_routing_fn routing = nullptr;
+    golem_gate_weights_fn gate_w = nullptr; // ABI v23 (golem_set_gate_weights)
+    int32_t miss_mode = 0;                  // ABI v24 (golem_set_miss_policy)
+    float miss_thr = 0.0f;
+    std::atomic<int32_t> miss_armed{0};     // ABI v24 (golem_arm_miss_policy)
+    uint64_t miss_layers = 0, miss_replaced = 0, miss_skipped = 0; // decode thread only
     golem_copy_done_fn copy_done = nullptr;
     golem_evict_batch_fn evict_batch = nullptr; // exclusive residency (ABI v8)
     golem_evict_abandon_fn evict_abandon = nullptr; // abandoned D2H (ABI v9)

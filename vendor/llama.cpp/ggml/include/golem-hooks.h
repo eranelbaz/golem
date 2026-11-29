@@ -30,6 +30,11 @@
 //       stream backend.
 //   v22 golem_device_cache_layer_resident: per-layer count of slab slots
 //       with all three planes valid (lock-free, zeroed on reset).
+//   v23 golem_set_gate_weights: per-layer routed gate weights beside the
+//       routing hook (decode, host-sync ids readback only).
+//   v24 golem_set_miss_policy / golem_miss_policy_stats / golem_gate_outputs_on:
+//       research policy (golem_arm_miss_policy gates it per compute) that rewrites weak-gate VRAM misses' ids and weights
+//       on 1-token host-sync decode before expert selection.
 // Part of the vendored ggml include tree; the ABI is versioned -- a change
 // updates the Rust bindings and both sides together.
 // Hook STATE lives in a per-model `golem_ctx` (created by the engine, attached
@@ -65,7 +70,7 @@ typedef struct golem_hook_handle *golem_hook_handle_t;
 /* Hook ABI revision: bump on any change to the hook signatures or to the
  * golem_* queries; the Rust bindings assert their header constant equals the
  * compiled library's golem_hooks_abi_version(). */
-#define GOLEM_HOOKS_ABI_VERSION 22
+#define GOLEM_HOOKS_ABI_VERSION 24
 GOLEM_API int golem_hooks_abi_version(void);
 
 /* Hook: ensure the listed expert-plane misses are resident in the host expert
@@ -159,6 +164,15 @@ typedef void (*golem_routing_fn)(void *payload, int32_t blk, const void *tensor,
                                  const int32_t *ids_dense, int64_t n_ids,
                                  int32_t n_experts);
 
+/* Hook (ABI v23): the routed experts' gate weights of a decode layer, read
+ * right after the routing hook fired for `blk`. `weights` holds `n` floats in
+ * the order of the ids passed to the routing hook (the normalized gate when
+ * the model normalizes, else the raw top-k gate). Fired only for 1-token
+ * ubatches of host-resident layers on the host-sync ids path (never with a
+ * device-wait serve), and only when the graph names the weights tensor. */
+typedef void (*golem_gate_weights_fn)(void *payload, int32_t blk, int32_t kind, const float *weights, int32_t n);
+/* kind: which tensor the weights are (0 normalized, 1 softmaxed, 2 raw). */
+
 /* Hook (prefill stream, design section 7.6): host byte source for ONE streamed
  * plane (all n_ids experts of layer `blk`, plane `kind` 1=gate 2=up 3=down).
  * `ids` holds the experts whose ranges C will copy (routed-only set, or the
@@ -235,6 +249,29 @@ GOLEM_API golem_hook_handle_t golem_register_hooks(golem_ctx_t ctx,
                                          golem_stream_source_fn stream_source,
                                          golem_stream_release_fn stream_release,
                                          void *payload);
+
+/* ABI v23: installs (or, with NULL, removes) the gate-weights hook. Init-only,
+ * before the first compute; the payload is the one given to
+ * golem_register_hooks. */
+GOLEM_API void golem_set_gate_weights(golem_ctx_t ctx, golem_gate_weights_fn gate_weights);
+
+/* ABI v24 (research, decode only): on 1-token host-sync decode, an expert that
+ * is not VRAM-resident and whose gate weight is below `threshold` is not
+ * loaded. mode 0 off; 1 drop: its id is replaced by a kept id with weight 0
+ * and the kept weights are renormalized to the original sum; 2 substitute: its
+ * id is replaced by the VRAM-resident expert with the highest router
+ * probability not already selected (weight kept). At least one expert always
+ * stays. Set before the first graph build. */
+GOLEM_API void golem_set_miss_policy(golem_ctx_t ctx, int32_t mode, float threshold);
+/* Gates the policy per compute: it rewrites only while armed (the engine arms
+ * pure-generation steps, never prefill chunks). */
+GOLEM_API void golem_arm_miss_policy(golem_ctx_t ctx, int32_t on);
+/* Layers rewritten, experts replaced, and layers skipped (a needed tensor not
+ * computed by an earlier split, or no substitute available). */
+GOLEM_API void golem_miss_policy_stats(golem_ctx_t ctx, uint64_t *layers, uint64_t *replaced, uint64_t *skipped);
+/* 1 when graph builders must keep the gate tensors readable (a gate-weights
+ * hook or a miss policy is set). */
+GOLEM_API int32_t golem_gate_outputs_on(golem_ctx_t ctx);
 
 /* Marks the ctx unhooked, then JOINS: waits until the ctx's in-flight step
  * count reaches 0, so no callback can touch the engine payload after this

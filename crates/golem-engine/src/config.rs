@@ -113,7 +113,7 @@ pub struct EngineConfig {
     /// Routing-trace destination (§11 timing-CSV pattern): when set, every
     /// routing readback is appended to a preallocated per-step ring and
     /// flushed at turn end as `step\tphase\tlayer\tid,id,...` under a
-    /// `# golem-routing-trace v1` header; `None` (the default) traces
+    /// `# golem-routing-trace v2` header; `None` (the default) traces
     /// nothing — the trampoline's only cost is one `Option` check.
     pub routing_trace: Option<PathBuf>,
     /// Warm-start directory (§6.3 warm-up, §11): when set, the engine's
@@ -130,6 +130,17 @@ pub struct EngineConfig {
     pub prefetch: PrefetchMode,
     /// Layers ahead each MoE layer predicts (1 = the next layer only).
     pub prefetch_lookahead: u32,
+    /// Weak-gate miss policy (research): needs the RAM expert pool, refused
+    /// with `cpu_expert_math`.
+    pub miss_policy: MissPolicy,
+    /// Gate-weight threshold under which `miss_policy` acts.
+    pub miss_threshold: f32,
+    /// Writes every sampled logits row (and token) to this file (`GKLD`
+    /// format); requires `ignore_eos`.
+    pub kld_dump: Option<PathBuf>,
+    /// Teacher-forces the tokens of a `kld_dump` file instead of the sampled
+    /// ones; requires `ignore_eos`.
+    pub kld_force: Option<PathBuf>,
     /// RAM/VRAM expert residency (§6.3 O10): `Inclusive` (the default) keeps
     /// an expert's pool slot while its VRAM copy exists; `Exclusive` releases
     /// the pool slot once the H2D lands and D2Hs evictions back into the
@@ -267,6 +278,32 @@ pub enum PrefetchMode {
     Read,
 }
 
+/// Research policy for weak-gate VRAM misses (decode only, never the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissPolicy {
+    /// Every routed expert is computed.
+    #[default]
+    Off,
+    /// A non-resident expert under the threshold is dropped and the kept
+    /// gate weights are renormalized to the original sum.
+    Drop,
+    /// A non-resident expert under the threshold is replaced by the resident
+    /// expert with the highest router probability.
+    Substitute,
+}
+
+impl std::str::FromStr for MissPolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(Self::Off),
+            "drop" => Ok(Self::Drop),
+            "substitute" => Ok(Self::Substitute),
+            _ => Err(format!("want off, drop or substitute, got {s:?}")),
+        }
+    }
+}
+
 /// How the P2 slab picks its victim among a layer's non-routed slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VramOrder {
@@ -312,6 +349,10 @@ impl Default for EngineConfig {
             vram_order: VramOrder::default(),
             prefetch: PrefetchMode::default(),
             prefetch_lookahead: 1,
+            miss_policy: MissPolicy::Off,
+            miss_threshold: 0.0,
+            kld_dump: None,
+            kld_force: None,
             residency: Residency::default(),
             victim_ring_slots: 0,
             prefill_stream: false,

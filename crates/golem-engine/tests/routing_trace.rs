@@ -1,7 +1,7 @@
 //! Routing traces (issue #50, §2.3 step 4): with `routing_trace` set, the
 //! routing readback appends one record per (step, layer) to a preallocated
 //! ring flushed by `SessionHooks::write_routing_trace` under a
-//! `# golem-routing-trace v1` header; with it unset, nothing is written.
+//! `# golem-routing-trace v2` header; with it unset, nothing is written.
 //! Drives the engine-registered `routing` trampoline directly over the
 //! tiny-MoE fixture on the CPU backend (no GPU split needed — the trace
 //! records what the readback delivers, wherever the scheduler runs).
@@ -72,7 +72,7 @@ fn trace_records_one_row_per_layer_per_step_and_round_trips() {
     let mut lines = text.lines();
     let header = lines.next().expect("header line");
     assert!(
-        header.starts_with("# golem-routing-trace v1 model=") && header.contains("top_k=2"),
+        header.starts_with("# golem-routing-trace v2 model=") && header.contains("top_k=2"),
         "header must carry version/model/layers/top_k: {header}"
     );
     let rows: Vec<&str> = lines.collect();
@@ -85,10 +85,14 @@ fn trace_records_one_row_per_layer_per_step_and_round_trips() {
         let cols: Vec<&str> = row.split('\t').collect();
         assert_eq!(cols.len(), 4, "step/phase/layer/ids: {row}");
         assert_eq!(cols[1], "dc", "decode-phase records");
-        assert_eq!(
-            cols[3].split(',').count(),
-            2,
-            "ids = one per routed expert: {row}"
+        let ids: Vec<&str> = cols[3]
+            .split(',')
+            .map(|it| it.split(':').next().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "ids = one per routed expert: {row}");
+        assert!(
+            cols[3].split(',').all(|it| it.ends_with(":-:-")),
+            "no weight hook fired: {row}"
         );
         assert_eq!(
             cols[0].parse::<u32>().unwrap(),
@@ -102,7 +106,7 @@ fn trace_records_one_row_per_layer_per_step_and_round_trips() {
             want_step % xt::N_EXPERTS,
             (want_step + 1) % xt::N_EXPERTS
         );
-        assert_eq!(cols[3], want, "routed ids per step: {row}");
+        assert_eq!(ids.join(","), want, "routed ids per step: {row}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -135,4 +139,29 @@ fn engine_config_carries_the_trace_path() {
     assert_eq!(c.routing_trace.as_deref(), Some(p.as_path()));
     // Sanity: the default is off.
     assert!(EngineConfig::default().routing_trace.is_none());
+}
+
+#[test]
+fn gate_weights_attach_to_the_layers_decode_record() {
+    let hooks = p3_glue::enable(&cfg(Some(std::env::temp_dir().join("golem-gw.tsv"))))
+        .expect("pooled enable with trace");
+    hooks.set_scoring(true);
+    let ids: [i32; 2] = [3, 5];
+    p3_glue::routing(
+        hooks.payload_ptr(),
+        xt::BLK,
+        std::ptr::null(),
+        ids.as_ptr(),
+        2,
+        xt::N_EXPERTS,
+    );
+    let w: [f32; 2] = [0.75, 0.25];
+    p3_glue::gate_weights(hooks.payload_ptr(), xt::BLK, 0, w.as_ptr(), 2);
+    p3_glue::gate_weights(hooks.payload_ptr(), xt::BLK + 1, 0, w.as_ptr(), 2);
+    let mut out = Vec::new();
+    hooks.write_routing_trace(&mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.lines().next().unwrap().ends_with(" gate=norm"));
+    let row = text.lines().nth(1).expect("one record");
+    assert!(row.ends_with("\t3:0.75000:-,5:0.25000:-"), "{row}");
 }

@@ -2275,6 +2275,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
     cb(probs, "ffn_moe_probs", il);
+    if (golem_gate_outputs_on(golem_sched_get_ctx(sched))) {
+        ggml_set_output(probs);
+    }
 
     // add experts selection bias - introduced in DeepSeek V3
     // leave probs unbiased as it's later used to get expert weights
@@ -2339,6 +2342,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
+    if (golem_gate_outputs_on(golem_sched_get_ctx(sched))) {
+        ggml_set_output(weights); // golem: the host-side gate hooks read it after the router split
+    }
 
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
@@ -2346,6 +2352,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
         cb(weights, "ffn_moe_weights_softmax", il);
+    if (golem_gate_outputs_on(golem_sched_get_ctx(sched))) {
+        ggml_set_output(weights); // golem: the host-side gate hooks read it after the router split
+    }
     }
 
     if (norm_w) {
@@ -2365,12 +2374,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
         cb(weights, "ffn_moe_weights_norm", il);
+    if (golem_gate_outputs_on(golem_sched_get_ctx(sched))) {
+        ggml_set_output(weights); // golem: the host-side gate hooks read it after the router split
+    }
 
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
     }
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);
+        if (golem_gate_outputs_on(golem_sched_get_ctx(sched))) {
+            ggml_set_output(weights);
+        }
     }
 
     //call early so that topk-moe can be used

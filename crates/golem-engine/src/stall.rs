@@ -30,9 +30,10 @@ pub(crate) enum Hook {
     EvictAbandon,
     Predict,
     Routing,
+    GateWeights,
 }
 
-const HOOK_NAMES: [&str; 10] = [
+const HOOK_NAMES: [&str; 11] = [
     "none",
     "cpu_lease",
     "ensure_host_resident",
@@ -43,6 +44,7 @@ const HOOK_NAMES: [&str; 10] = [
     "evict_abandon",
     "predict",
     "routing",
+    "gate_weights",
 ];
 
 impl Hook {
@@ -237,8 +239,8 @@ mod tests {
     #[test]
     fn hook_ids_name_their_hook() {
         assert_eq!(Hook::CpuLease.name(), "cpu_lease");
-        assert_eq!(Hook::Routing.name(), "routing");
-        assert_eq!(Hook::Routing as usize, HOOK_NAMES.len() - 1);
+        assert_eq!(Hook::GateWeights.name(), "gate_weights");
+        assert_eq!(Hook::GateWeights as usize, HOOK_NAMES.len() - 1);
     }
 
     #[test]

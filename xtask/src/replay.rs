@@ -59,7 +59,7 @@ impl Geo {
 }
 
 /// The model's dense lead: trace blk numbers minus it are expert layers.
-fn lead_of(path: &Path) -> Result<u32, String> {
+pub(crate) fn lead_of(path: &Path) -> Result<u32, String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let kvs = golem_gguf::read_kvs(&mut f).map_err(|e| e.to_string())?;
     Ok(golem_gguf::live_layers(&kvs)
@@ -88,14 +88,17 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Parses a `# golem-routing-trace v1` file. Blk numbers map to expert
+    /// Parses a `# golem-routing-trace v1`/`v2` file (v2 `dc` items are
+    /// `id:weight:tier`; only the id is used here). Blk numbers map to expert
     /// layers by subtracting `lead`; a new compute starts whenever the blk
     /// number does not increase or the step/phase changes. `pr` rows attach
     /// to the decode step they were made in, never start a compute.
     pub fn parse(name: &str, text: &str, lead: u32, geo: &Geo) -> Result<Self, String> {
         let mut lines = text.lines();
         let header = lines.next().ok_or("empty trace")?;
-        if !header.starts_with("# golem-routing-trace v1") {
+        if !header.starts_with("# golem-routing-trace v1")
+            && !header.starts_with("# golem-routing-trace v2")
+        {
             return Err(format!("{name}: not a routing trace: {header}"));
         }
         let top_k = header
@@ -130,7 +133,10 @@ impl Trace {
             let mut ids = ids
                 .split(',')
                 .map(|s| {
-                    s.parse::<u16>()
+                    s.split(':')
+                        .next()
+                        .unwrap_or(s)
+                        .parse::<u16>()
                         .ok()
                         .filter(|&i| u32::from(i) < geo.n_experts)
                 })
@@ -1416,6 +1422,11 @@ mod tests {
             t.computes[1].layers[1],
             (1, vec![0, 7]),
             "sorted, deduplicated set"
+        );
+        let v2 = "# golem-routing-trace v2 model=x layers=2 top_k=2\n0\tdc\t3\t1:0.60000:v,2:-:d\n";
+        assert_eq!(
+            Trace::parse("t", v2, 3, &g).unwrap().computes[0].layers[0],
+            (0, vec![1, 2])
         );
         assert!(Trace::parse("t", "# golem-routing-trace v1\n0\tdc\t9\t1\n", 3, &g).is_err());
         assert!(Trace::parse("t", "# golem-routing-trace v1\n0\tdc\t3\t8\n", 3, &g).is_err());
