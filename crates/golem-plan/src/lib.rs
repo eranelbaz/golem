@@ -319,7 +319,7 @@ impl ModelFacts {
         // qwen35 family (llama hparams is_recr): recurrent_layers wins, else
         // every interval-th layer is attention, interval defaulting to 4.
         let qwen35 = golem_gguf::kv_str(kvs, "general.architecture")
-            .is_some_and(|a| matches!(a, "qwen35moe" | "qwen35" | "qwen3next"));
+            .is_some_and(|a| matches!(a, "qwen35moe" | "qwen35" | "qwen3next" | "qwen4exp"));
         if qwen35 {
             let recr: Vec<bool> =
                 match arch_kv_per_layer(kvs, "attention.recurrent_layers", n_layer) {
@@ -360,7 +360,25 @@ impl ModelFacts {
         } else {
             arch_kv_int(kvs, "attention.value_length").unwrap_or(k_len)
         };
-        let idx_heads = if opt("attention.indexer.kpool") > 0 {
+        // qwen4exp pools indexer keys by its compress ratio and caches
+        // `raw key | pooled key` per cell (llama-memory-hybrid-idx.cpp).
+        let qwen4_ratios = golem_gguf::arch_kv_int_arr(kvs, "attention.compress_ratios")
+            .filter(|_| golem_gguf::kv_str(kvs, "general.architecture") == Some("qwen4exp"))
+            .unwrap_or_default();
+        let qwen4_kpool = qwen4_ratios.iter().copied().max().unwrap_or(0);
+        if qwen4_ratios.iter().any(|&r| r != 0 && r != qwen4_kpool) {
+            return Err(PlanError::Invalid(
+                "qwen4exp attention.compress_ratios mix non-zero ratios".into(),
+            ));
+        }
+        let kpool = if qwen4_kpool > 0 {
+            qwen4_kpool
+        } else {
+            opt("attention.indexer.kpool")
+        };
+        let idx_heads = if qwen4_kpool > 0 {
+            2
+        } else if kpool > 0 {
             3
         } else {
             1
@@ -376,7 +394,6 @@ impl ModelFacts {
         } else {
             type_k
         };
-        let kpool = opt("attention.indexer.kpool");
         self.dense_below_ctx = if kpool > 0 {
             u32::try_from(opt("attention.indexer.top_k") + kpool).unwrap_or(u32::MAX)
         } else {
@@ -423,6 +440,23 @@ impl ModelFacts {
                 ))
             })
         };
+        // qwen4exp PLE layers also carry a conv history of
+        // (kernel - 1) * ngram * hc * n_embd f32 (llama_hparams::ple_conv_state).
+        if golem_gguf::kv_str(kvs, "general.architecture") == Some("qwen4exp")
+            && opt("ple.heads_per_ngram") > 0
+        {
+            let ple_layers = golem_gguf::arch_kv_int_arr(kvs, "ple.layers").map_or(0, |l| l.len());
+            let state = opt("ple.conv_kernel")
+                .saturating_sub(1)
+                .saturating_mul(opt("ple.ngram_size"))
+                .saturating_mul(opt("hyper_connection.count"))
+                .saturating_mul(opt("embedding_length"));
+            self.rs_bytes = self.rs_bytes.saturating_add(
+                state
+                    .saturating_mul(ple_layers as u64)
+                    .saturating_mul(RS_ELEM),
+            );
+        }
         for &h in &heads_kv {
             if h == 0 {
                 self.rs_bytes += (conv + ssm) * RS_ELEM;
@@ -1642,6 +1676,39 @@ mod tests {
                 .sparse_attn_layers,
             1
         );
+    }
+
+    #[test]
+    fn qwen4exp_prices_attention_gdn_and_pooled_indexer() {
+        // Qwen4-35B-A3B: 41 blocks, 1 NextN, every 4th layer attention with
+        // a QSA indexer (key 128, compress ratio 4, top_k 2048).
+        let mut ratios = vec![0u64; 40];
+        for r in ratios.iter_mut().skip(3).step_by(4) {
+            *r = 4;
+        }
+        let q = qwen_kvs(
+            "qwen4exp",
+            &[
+                ("full_attention_interval", KvVal::Int(4)),
+                ("attention.indexer.key_length", KvVal::Int(128)),
+                ("attention.indexer.top_k", KvVal::Int(2048)),
+                ("attention.compress_ratios", KvVal::IntArr(ratios)),
+                ("ple.layers", KvVal::IntArr(vec![1])),
+                ("ple.heads_per_ngram", KvVal::Int(8)),
+                ("ple.ngram_size", KvVal::Int(3)),
+                ("ple.conv_kernel", KvVal::Int(4)),
+                ("hyper_connection.count", KvVal::Int(4)),
+                ("embedding_length", KvVal::Int(2048)),
+            ],
+        );
+        let f = facts_kv(&q, 40, KvCacheType::F16, KvCacheType::F16).unwrap();
+        // 10 × (2 × 2 × 256 × 2 B + 2 × 128 × 2 B).
+        assert_eq!(f.kv_per_token, 10 * (2_048 + 512));
+        assert_eq!(f.sparse_attn_layers, 10);
+        // 30 GDN layers + one PLE conv history (3 * 3 * 4 * 2048 * 4 B),
+        // llama's logged 63.09 MiB.
+        assert_eq!(f.rs_bytes, 65_863_680 + 294_912);
+        assert_eq!(f.dense_below_ctx, 2052);
     }
 
     #[test]

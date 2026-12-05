@@ -64,6 +64,8 @@ struct common_chat_template {
     chat_template_caps caps;
     // Dedicated handler picked once from the source, null when the differential autoparser is used
     common_chat_params_init_fn params_init = nullptr;
+    // Qwen3-Coder handler only: the no-think generation prompt ends "<think></think>" (Qwen4), probed once here
+    bool compact_think = false;
 
     // Differential analysis, run once here when there is no dedicated handler. Null when there
     // is one, or when the analysis failed, in which case analysis_error says why.
