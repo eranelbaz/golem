@@ -542,7 +542,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tracing",
- "uuid",
 ]
 
 [[package]]
