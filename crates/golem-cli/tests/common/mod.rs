@@ -34,6 +34,9 @@ pub fn golem_cmd(rt: &std::path::Path) -> std::process::Command {
         .env("XDG_CONFIG_HOME", rt.join("config"))
         .env_remove("GOLEM_CONFIG_DIR")
         .env_remove("GOLEM_MODEL")
+        // Isolation is total: a shell GOLEM_HOST (e.g. a URL, not an IP) must
+        // not leak into a spawned golem and break its IpAddr parse.
+        .env("GOLEM_HOST", "127.0.0.1")
         .env("GOLEM_DATA_DIR", rt.join("data"));
     c
 }

@@ -1350,6 +1350,9 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
 
     this->params_init = common_chat_template_detect_params_init(this->src);
     if (this->params_init) {
+        if (this->params_init == common_chat_params_init_qwen3_coder) {
+            this->compact_think = common_chat_qwen3_coder_compact_think(*this);
+        }
         return;
     }
 

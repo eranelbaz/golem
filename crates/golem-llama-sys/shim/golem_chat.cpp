@@ -7,7 +7,9 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
+#include <new>
 #include <regex>
 #include <string>
 #include <vector>
@@ -124,7 +126,26 @@ int golem_chat_apply(golem_chat * chat, const char * messages_json, const char *
             in.tools = std::move(only);
         }
         in.parallel_tool_calls = false;
-        auto params            = common_chat_templates_apply(chat->tmpls.get(), in);
+        common_chat_params params;
+        try {
+            params = common_chat_templates_apply(chat->tmpls.get(), in);
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::exception &) {
+            // Qwen4 rejects enable_thinking=false beside a reasoning_effort other
+            // than "off"; with no explicit effort the no-think flag alone suffices.
+            if (!no_think || (reasoning_effort && *reasoning_effort) ||
+                !in.chat_template_kwargs.count("reasoning_effort")) {
+                throw;
+            }
+            const auto first = std::current_exception();
+            in.chat_template_kwargs.erase("reasoning_effort");
+            try {
+                params = common_chat_templates_apply(chat->tmpls.get(), in);
+            } catch (const std::exception &) {
+                std::rethrow_exception(first);
+            }
+        }
         if (no_think) {
             // GLM-5.3-Flash and Qwen3.x: no-think is the template's own empty-think
             // form, compared ignoring Qwen's trailing whitespace. The

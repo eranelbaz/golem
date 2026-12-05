@@ -681,6 +681,9 @@ pub(crate) struct SessionInner {
     /// −∞ logit biases on every EOG token when `config.ignore_eos`, else
     /// empty; built once at load, copied into each turn's sampler chain.
     eog_bias: Vec<raw::llama_logit_bias>,
+    /// Per token id: a control token whose text is a chat-parser tag
+    /// ([`PARSER_TAGS`]), rendered as text; other control tokens stay empty.
+    parser_tags: Vec<bool>,
 }
 
 impl Drop for Session {
@@ -929,6 +932,7 @@ impl Session {
         }
         let (batch, batch_cap, abort) = shared_batch(&loaded, config);
         let eog_bias = eog_bias(&loaded, config);
+        let parser_tags = parser_tags(&loaded);
         let kld = open_kld(&loaded, config)?;
 
         Ok({
@@ -966,6 +970,7 @@ impl Session {
                     cpu_expert_total: Default::default(),
                     victim_ring_total: Default::default(),
                     eog_bias,
+                    parser_tags,
                 },
             }
         })
@@ -985,6 +990,7 @@ impl Session {
         let chat = probe_templates(&loaded, config)?;
         let (batch, batch_cap, abort) = shared_batch(&loaded, config);
         let eog_bias = eog_bias(&loaded, config);
+        let parser_tags = parser_tags(&loaded);
         let kld = open_kld(&loaded, config)?;
         Ok({
             p3_glue::session_opened();
@@ -1021,6 +1027,7 @@ impl Session {
                     cpu_expert_total: Default::default(),
                     victim_ring_total: Default::default(),
                     eog_bias,
+                    parser_tags,
                 },
             }
         })
@@ -2216,8 +2223,12 @@ impl SessionInner {
         tok: raw::llama_token,
         out: &mut Vec<u8>,
     ) -> Result<(), EngineError> {
+        let special = usize::try_from(tok)
+            .ok()
+            .and_then(|i| self.parser_tags.get(i))
+            .is_some_and(|&t| t);
         // SAFETY: vocab is live; tok is a valid token id from the sampler.
-        unsafe { token_piece_into(self.loaded.model().vocab(), tok, out) }
+        unsafe { token_piece_into(self.loaded.model().vocab(), tok, special, out) }
     }
 
     fn offloaded(&self) -> bool {
@@ -2431,10 +2442,9 @@ unsafe fn tokenize_prompt(
     Ok(tokens)
 }
 
-/// Detokenizes one token into `out`'s capacity (the `lstrip = 0, special =
-/// false` call pinned for the emitter — special tokens render as empty
-/// pieces and are skipped). A too-small buffer grows to the demanded size
-/// and retries once.
+/// Detokenizes one token into `out`'s capacity (`lstrip = 0`; `special` renders
+/// a control token's text, else it is an empty piece). A too-small buffer
+/// grows to the demanded size and retries once.
 ///
 /// # Safety
 /// `vocab` must be a live llama_vocab owned by the loaded model; `token` must be
@@ -2442,6 +2452,7 @@ unsafe fn tokenize_prompt(
 unsafe fn token_piece_into(
     vocab: *const raw::llama_vocab,
     token: raw::llama_token,
+    special: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), EngineError> {
     out.clear();
@@ -2449,7 +2460,7 @@ unsafe fn token_piece_into(
         let cap = i32::try_from(out.capacity()).unwrap_or(i32::MAX);
         // SAFETY: llama writes at most `cap` bytes into out's spare capacity.
         let n = unsafe {
-            raw::llama_token_to_piece(vocab, token, out.as_mut_ptr().cast(), cap, 0, false)
+            raw::llama_token_to_piece(vocab, token, out.as_mut_ptr().cast(), cap, 0, special)
         };
         if n >= 0 {
             // SAFETY: llama initialized the first n ≤ cap bytes.
@@ -2810,6 +2821,32 @@ fn eog_bias(loaded: &LoadedModel, config: &EngineConfig) -> Vec<raw::llama_logit
         .map(|token| raw::llama_logit_bias {
             token,
             bias: f32::NEG_INFINITY,
+        })
+        .collect()
+}
+
+/// Control-token texts the chat output parser matches, for vocabs that mark
+/// them control (user-defined tags render regardless of `special`); every
+/// other control token renders as an empty piece. Qwen tags only: a template
+/// with other control tags must extend this list.
+const PARSER_TAGS: [&[u8]; 4] = [b"<think>", b"</think>", b"<tool_call>", b"</tool_call>"];
+
+/// Per token id: true for a control token whose text is in [`PARSER_TAGS`].
+fn parser_tags(loaded: &LoadedModel) -> Vec<bool> {
+    let vocab = loaded.model().vocab();
+    // SAFETY: vocab is live (the model outlives this call).
+    let n_vocab = unsafe { raw::llama_vocab_n_tokens(vocab) };
+    (0..n_vocab)
+        .map(|t| {
+            // SAFETY: as above; every id in 0..n_vocab is a valid token, and
+            // llama_vocab_get_text returns a NUL-terminated string the vocab owns.
+            unsafe {
+                raw::llama_vocab_is_control(vocab, t) && {
+                    let text = raw::llama_vocab_get_text(vocab, t);
+                    !text.is_null()
+                        && PARSER_TAGS.contains(&std::ffi::CStr::from_ptr(text).to_bytes())
+                }
+            }
         })
         .collect()
 }

@@ -821,6 +821,73 @@ mod tests {
         }
     }
 
+    /// Tensor names of the real Qwen4-35B-A3B qwen4exp GGUF (41 blocks: 40
+    /// live plus the NextN block, all MoE; merged `*_inject`/`attn_qkv_gate`/
+    /// `ssm_beta_alpha` weights). The stem set is the union over both shards
+    /// of the published file.
+    #[test]
+    fn qwen4exp_real_tensor_names() {
+        let stems = [
+            "attn_k.weight",
+            "attn_k_norm.weight",
+            "attn_output.weight",
+            "attn_q.weight",
+            "attn_q_norm.weight",
+            "attn_qkv_gate.weight",
+            "attn_v.weight",
+            "ffn_down_exps.weight",
+            "ffn_down_shexp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_inp_shexp.weight",
+            "ffn_gate_shexp.weight",
+            "ffn_up_exps.weight",
+            "ffn_up_shexp.weight",
+            "hc_attn_down_inject.weight",
+            "hc_attn_norm.weight",
+            "hc_attn_up.weight",
+            "hc_ffn_down_inject.weight",
+            "hc_ffn_norm.weight",
+            "hc_ffn_up.weight",
+            "indexer.k_norm.weight",
+            "indexer.k_proj.weight",
+            "indexer.q_norm.weight",
+            "indexer.q_proj.weight",
+            "ple_conv1d.weight",
+            "ple_key.weight",
+            "ple_norm_conv.weight",
+            "ple_norm_key.weight",
+            "ple_norm_query.weight",
+            "ple_value.weight",
+            "ssm_a",
+            "ssm_beta_alpha.weight",
+            "ssm_conv1d.weight",
+            "ssm_dt.bias",
+            "ssm_norm.weight",
+            "ssm_out.weight",
+        ];
+        let mut planes = 0;
+        for l in 0..41 {
+            for s in stems {
+                let got = ExpertKind::from_tensor_name(&format!("blk.{l}.{s}"));
+                let want = ExpertKind::ALL
+                    .into_iter()
+                    .find(|k| s == format!("{}.weight", k.stem()));
+                assert_eq!(got, want, "blk.{l}.{s}");
+                planes += usize::from(got.is_some());
+            }
+        }
+        assert_eq!(planes, 41 * 3);
+        for s in [
+            "token_embd.weight",
+            "per_layer_token_embd.weight",
+            "output.weight",
+            "output_hc_down.weight",
+        ] {
+            assert_eq!(ExpertKind::from_tensor_name(s), None);
+        }
+    }
+
     #[test]
     fn expert_name_matcher_exact_stem_and_weight() {
         assert_eq!(
