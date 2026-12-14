@@ -20,7 +20,7 @@ use crate::p3_glue;
 use crate::parity::{self, ParityStep};
 use crate::sanity;
 use crate::slot::{self, FinishReason, SamplingParams, SlotState, TurnOutcome, TurnRequest};
-use crate::snapshot::{SnapshotCache, SnapshotStats};
+use crate::snapshot::{SnapshotCache, SnapshotShape, SnapshotStats};
 
 /// Owned `llama_model` handle; `Drop` calls `llama_model_free`.
 pub(crate) struct Model {
@@ -744,6 +744,18 @@ impl Session {
     /// `TemplateUnavailable`. A pooled config's hooks are created BEFORE the
     /// model loads and attach to the model inside `load_with_hooks`.
     pub fn new(config: &EngineConfig) -> Result<Self, EngineError> {
+        Self::with_snapshots(config, &mut None)
+    }
+
+    /// [`Session::new`] that adopts `snapshots` (from [`Session::take_snapshots`])
+    /// when it was built with the arena size, `n_ctx`, KV cache types and
+    /// `parallel` this config asks for; otherwise it is dropped before a fresh
+    /// cache is allocated. The cache is taken only once nothing can fail any
+    /// more: on `Err` a matching cache is still in `snapshots`.
+    pub fn with_snapshots(
+        config: &EngineConfig,
+        snapshots: &mut Option<SnapshotCache>,
+    ) -> Result<Self, EngineError> {
         // Serializes construction so the pooled-concurrent refusal cannot
         // race a concurrent `new` that has not yet counted.
         let _construct = construction_lock();
@@ -910,8 +922,14 @@ impl Session {
         // (ruling R3).
         let rest = cpu_expert_math_offload(&loaded, config)
             .and_then(|()| p3.as_mut().map_or(Ok(()), |p| p.fit_device_cache()))
-            .and_then(|()| Ok((probe_templates(&loaded, config)?, snapshot_cache(config)?)));
-        let (chat, snapshots) = match rest {
+            .and_then(|()| {
+                Ok((
+                    probe_templates(&loaded, config)?,
+                    open_kld(&loaded, config)?,
+                    snapshot_cache(config, snapshots)?,
+                ))
+            });
+        let (chat, kld, snapshots) = match rest {
             Ok(r) => r,
             Err(e) => {
                 if let Some(p) = p3.as_mut() {
@@ -933,7 +951,6 @@ impl Session {
         let (batch, batch_cap, abort) = shared_batch(&loaded, config);
         let eog_bias = eog_bias(&loaded, config);
         let parser_tags = parser_tags(&loaded);
-        let kld = open_kld(&loaded, config)?;
 
         Ok({
             p3_glue::session_opened();
@@ -1182,6 +1199,15 @@ impl Session {
     /// (process-cumulative, process-global like [`expert_placement`]).
     pub fn expert_mul_mat_id_on_gpu(&self) -> u64 {
         expert_placement().on_gpu
+    }
+
+    /// Moves the snapshot cache out (e.g. to outlive this session's idle
+    /// unload), parked: no pending reservation, counters zeroed. The session
+    /// then prefills every turn cold.
+    pub fn take_snapshots(&mut self) -> Option<SnapshotCache> {
+        let mut c = self.inner.snapshots.take()?;
+        c.park();
+        Some(c)
     }
 
     /// Locked RAM: expert pool (mlocked + GPU-registered) plus the
@@ -2743,8 +2769,12 @@ fn load_plan(
 /// Floor = `parallel × snapshot_bytes(n_ctx)`: one full-context snapshot per
 /// slot — below it long chats silently lose reuse, so smaller budgets are
 /// refused. Target: 145.56 MiB + 19,712 B × 100k ≈ 2.0 GiB at parallel 1.
-fn snapshot_cache(config: &EngineConfig) -> Result<Option<SnapshotCache>, EngineError> {
+fn snapshot_cache(
+    config: &EngineConfig,
+    reuse: &mut Option<SnapshotCache>,
+) -> Result<Option<SnapshotCache>, EngineError> {
     if config.snapshot_ram_bytes == Some(0) {
+        reuse.take();
         return Ok(None);
     }
     let facts = match config.model_facts {
@@ -2769,9 +2799,22 @@ fn snapshot_cache(config: &EngineConfig) -> Result<Option<SnapshotCache>, Engine
     };
     let len = usize::try_from(bytes)
         .map_err(|_| EngineError::InvalidConfig("snapshot_ram_bytes > usize".into()))?;
+    let shape = SnapshotShape {
+        n_ctx: config.n_ctx as usize,
+        cache_type_k: config.cache_type_k,
+        cache_type_v: config.cache_type_v,
+        parallel: config.parallel,
+    };
+    if reuse.as_ref().is_some_and(|c| c.built_for(len, &shape)) {
+        tracing::info!(arena_bytes = len, "reusing parked snapshot cache");
+        return Ok(reuse.take());
+    }
+    if reuse.take().is_some() {
+        tracing::info!("dropping parked snapshot cache: arena size or build shape changed");
+    }
     Ok(Some(SnapshotCache::new(
         p3_glue::PinnedArena::new(len)?,
-        config.n_ctx as usize,
+        shape,
     )))
 }
 

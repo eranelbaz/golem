@@ -55,6 +55,7 @@ async fn experts_lists_decode_tiers_then_prefill_then_idle() {
         spawn_worker_models(
             vec![("tiny-moe".into(), cfg)],
             Some(Duration::from_millis(500)),
+            None,
             true,
             false,
             TurnSinks::default(),
@@ -90,7 +91,11 @@ async fn experts_lists_decode_tiers_then_prefill_then_idle() {
     #[cfg(golem_backend_hip)]
     decode_rows_then_prefill(&app, &e).await;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while w.health.get().as_str() != "idle" {
+        assert!(std::time::Instant::now() < deadline, "model never unloaded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         w.health.get().as_str(),
         "idle",
