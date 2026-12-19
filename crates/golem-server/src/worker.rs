@@ -836,11 +836,11 @@ fn load_for(
 ) -> bool {
     h.swap_state(ServeState::Loading);
     tracing::info!("loading model `{}`", models[next].0);
-    // Another model's or a changed file's cache is dropped before the load:
-    // it never coexists with another model's weights.
     // Stamped before the weights are read, so a file replaced while loaded
     // never matches the state it produced.
     let stamp = file_stamp(&models[next].1);
+    // Another model's or a changed file's cache is dropped before the load:
+    // it never coexists with another model's weights.
     let reason = parked.as_ref().and_then(|p| {
         if p.model != next {
             Some("another model is loading")
@@ -853,7 +853,6 @@ fn load_for(
     if let Some(reason) = reason {
         drop_parked(parked, h, reason);
     }
-    stamps[next] = stamp;
     let mut reuse = parked.as_mut().and_then(|p| p.cache.take());
     let mut loaded = Session::with_snapshots(&models[next].1, &mut reuse).and_then(Scheduler::new);
     if loaded.is_err() && pool.iter().any(Option::is_some) {
@@ -870,7 +869,8 @@ fn load_for(
             h.loaded.store(next, Ordering::SeqCst);
             h.set_experts(Some((&mut s, &models[next].0)));
             h.swap_state(ServeState::Healthy);
-            drop_parked(parked, h, "cache consumed by load");
+            stamps[next] = stamp;
+            *parked = None;
             pool[next] = Some(s);
             true
         }
@@ -1808,7 +1808,7 @@ mod tests {
         ));
         assert!(matches!(ev.try_recv(), Ok(Event::Failed(_))));
         assert_eq!(parked.as_ref().map(Parked::arena_bytes), Some(4096));
-        assert!(stamps[0].is_some(), "load did not record the file stamp");
+        assert!(stamps[0].is_none(), "failed load recorded a stamp");
     }
 
     /// A parked cache of another model or of a touched file never survives
@@ -1840,7 +1840,7 @@ mod tests {
         ));
         assert!(parked.is_none(), "another model's cache kept");
         assert_eq!(h.metrics.lock().unwrap().locked_ram_bytes, 0, "gauge stale");
-        assert!(stamps[1].is_some(), "load did not record the file stamp");
+        assert!(stamps[1].is_none(), "failed load recorded a stamp");
         let mut stale = parked_for(&cfg);
         stale.stamp[0].mtime.0 -= 1;
         parked = Some(stale);

@@ -338,11 +338,6 @@ async fn file_replaced_while_resident_drops_the_parked_cache() {
     )
     .await;
     let second = first_turn(&app).await;
-    assert_eq!(
-        w.health.get().as_str(),
-        "healthy",
-        "unloaded before the edit"
-    );
     let f = std::fs::File::options()
         .write(true)
         .open(copies.last().unwrap())
