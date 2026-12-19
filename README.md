@@ -138,7 +138,21 @@ a top-level `model`, `serve` starts with nothing loaded (`/health` → `idle`)
 and the first request loads its model (`/health` reports `null` while it
 loads); with `idle_unload_min` the model is unloaded again after that many
 idle minutes (only with every slot free and nothing queued, so any `parallel`
-works).
+works). The state-snapshot arena (§7.1) stays in RAM while idle (mlocked,
+reported in `golem_locked_ram_bytes`; ≈ 4 GiB at GLM-5.3-Flash 100k ctx) and the
+next load of the same model reuses it, so a returning chat restores its prefix
+instead of re-prefilling. That RAM is held until the next load, shutdown, or
+`snapshot_idle_release_min` (`golem.toml` key or `--snapshot-idle-release-min`)
+minutes after the unload, whichever comes first; 0/unset never releases on a
+timer, and `snapshot_ram_gib = 0` keeps nothing. The cache is dropped instead of
+reused when another model loads, when any shard's size, inode, mtime or ctime
+changed, or when the arena size, `n_ctx`, KV cache types or `parallel` differ.
+Caveat: a replacement GGUF of the same shape that keeps every stamp field
+(same inode, size, mtime and ctime) is not detected. Peak RAM during the reload
+(GLM-5.3-Flash UD-IQ3_XXS, 100k ctx): parked arena ≈ 4.0 GiB + `ram_experts_gib`
+pool 50 GiB + KV ≈ 2.0 GiB (19,712 B × 100k + 145.56 MiB) ≈ 56 GiB of 93 GiB RAM;
+the parked arena is host-only, so the 24 GiB VRAM is unaffected.
+Snapshot counters restart at zero with each load.
 With `coresident = true` (top level) the models stay loaded together and a switch costs no load; it is refused with `ram_experts_gib`/`cpu_moe_layers` (one pooled session per process), and a failed load drops the others and retries once. Each model gets its own `golem optimize` profile. `parallel` applies to every model; a request for another
 model waits (strict arrival order) until the running turns finish, then the
 model swaps; several models, idle unload or no top-level `model` need no
