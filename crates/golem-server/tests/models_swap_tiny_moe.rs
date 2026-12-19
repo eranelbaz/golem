@@ -318,6 +318,51 @@ async fn changed_model_file_drops_the_parked_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn file_replaced_while_resident_drops_the_parked_cache() {
+    let dir = std::env::temp_dir().join(format!("golem-park-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copies: Vec<_> = golem_gguf::shards(&xtask::tiny_hybrid::cached_fixture())
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let to = dir.join(p.file_name().unwrap());
+            std::fs::copy(p, &to).unwrap();
+            to
+        })
+        .collect();
+    let (app, w) = app_with(
+        Some(REUSE_IDLE),
+        None,
+        copies[0].clone(),
+        test_engine_config(),
+    )
+    .await;
+    let second = first_turn(&app).await;
+    assert_eq!(
+        w.health.get().as_str(),
+        "healthy",
+        "unloaded before the edit"
+    );
+    let f = std::fs::File::options()
+        .write(true)
+        .open(copies.last().unwrap())
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    drop(f);
+    wait_idle(&w).await;
+    turn(&app, "tiny-hybrid", second).await;
+    assert_eq!(
+        snapshot_hits(&app, 0.0).await,
+        0.0,
+        "cache built from the old file was reused"
+    );
+    drop(app);
+    close(w).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn swap_to_another_model_drops_the_parked_cache() {
     let moe = EngineConfig {
         snapshot_ram_bytes: Some(0),

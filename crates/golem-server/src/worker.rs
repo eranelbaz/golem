@@ -521,11 +521,13 @@ fn spawn(
             let mut pool: Vec<Option<Scheduler>> = models.iter().map(|_| None).collect();
             let mut cur: Option<usize> = None;
             let mut parked: Option<Parked> = None;
+            let mut stamps: Vec<Option<Vec<FileStamp>>> = models.iter().map(|_| None).collect();
             let mut first = None;
             if idle_unload.is_some() || !preload {
                 h.set(ServeState::Idle);
                 let _ = loaded_tx.send(Ok(None));
             } else {
+                stamps[0] = file_stamp(&cfg);
                 let loaded = Session::new(&cfg)
                     .and_then(Scheduler::new)
                     .and_then(|mut s| {
@@ -584,7 +586,16 @@ fn spawn(
                         let _ = job.events.try_send(Event::Failed(draining()));
                         continue;
                     }
-                    if load_for(&models, &mut pool, &mut parked, next, &job, &rx, &h) {
+                    if load_for(
+                        &models,
+                        &mut pool,
+                        &mut parked,
+                        &mut stamps,
+                        next,
+                        &job,
+                        &rx,
+                        &h,
+                    ) {
                         cur = Some(next);
                         first = Some(job);
                     }
@@ -620,7 +631,8 @@ fn spawn(
                         cur = None;
                         h.loaded.store(usize::MAX, Ordering::SeqCst);
                         if matches!(exit, Exit::Idle) {
-                            parked = Parked::new(i, &models[i].1, sch.session().take_snapshots());
+                            let cache = sch.session().take_snapshots();
+                            parked = stamps[i].clone().and_then(|st| Parked::new(i, st, cache));
                         }
                         // Per-load counters restart at zero (the parked cache's
                         // too); only its locked arena outlives the session.
@@ -648,7 +660,16 @@ fn spawn(
                                 h.set_experts(Some((s, names[next])));
                                 true
                             } else {
-                                load_for(&models, &mut pool, &mut parked, next, &job, &rx, &h)
+                                load_for(
+                                    &models,
+                                    &mut pool,
+                                    &mut parked,
+                                    &mut stamps,
+                                    next,
+                                    &job,
+                                    &rx,
+                                    &h,
+                                )
                             };
                             if ready {
                                 cur = Some(next);
@@ -768,10 +789,10 @@ struct Parked {
 }
 
 impl Parked {
-    fn new(model: usize, cfg: &EngineConfig, cache: Option<SnapshotCache>) -> Option<Self> {
+    fn new(model: usize, stamp: Vec<FileStamp>, cache: Option<SnapshotCache>) -> Option<Self> {
         Some(Self {
             model,
-            stamp: file_stamp(cfg)?,
+            stamp,
             since: Instant::now(),
             cache: Some(cache?),
         })
@@ -802,10 +823,12 @@ fn drop_parked(parked: &mut Option<Parked>, h: &HealthState, reason: &str) {
 /// On final failure answers `job` and every job already queued behind it (they
 /// leave the queue, so `parallel` > 1 never retries a minutes-long failing
 /// load per job) and stays `idle`.
+#[allow(clippy::too_many_arguments)]
 fn load_for(
     models: &[(String, EngineConfig)],
     pool: &mut [Option<Scheduler>],
     parked: &mut Option<Parked>,
+    stamps: &mut [Option<Vec<FileStamp>>],
     next: usize,
     job: &Job,
     rx: &Receiver<Job>,
@@ -815,10 +838,13 @@ fn load_for(
     tracing::info!("loading model `{}`", models[next].0);
     // Another model's or a changed file's cache is dropped before the load:
     // it never coexists with another model's weights.
+    // Stamped before the weights are read, so a file replaced while loaded
+    // never matches the state it produced.
+    let stamp = file_stamp(&models[next].1);
     let reason = parked.as_ref().and_then(|p| {
         if p.model != next {
             Some("another model is loading")
-        } else if file_stamp(&models[next].1).as_ref() != Some(&p.stamp) {
+        } else if stamp.as_ref() != Some(&p.stamp) {
             Some("model file changed")
         } else {
             None
@@ -827,6 +853,7 @@ fn load_for(
     if let Some(reason) = reason {
         drop_parked(parked, h, reason);
     }
+    stamps[next] = stamp;
     let mut reuse = parked.as_mut().and_then(|p| p.cache.take());
     let mut loaded = Session::with_snapshots(&models[next].1, &mut reuse).and_then(Scheduler::new);
     if loaded.is_err() && pool.iter().any(Option::is_some) {
@@ -843,7 +870,7 @@ fn load_for(
             h.loaded.store(next, Ordering::SeqCst);
             h.set_experts(Some((&mut s, &models[next].0)));
             h.swap_state(ServeState::Healthy);
-            *parked = None;
+            drop_parked(parked, h, "cache consumed by load");
             pool[next] = Some(s);
             true
         }
@@ -851,7 +878,7 @@ fn load_for(
             // A cache the failed load did not consume stays parked.
             match (parked.as_mut(), reuse) {
                 (Some(p), cache @ Some(_)) => p.cache = cache,
-                _ => *parked = None,
+                _ => drop_parked(parked, h, "load failed"),
             }
             h.set_experts(None);
             tracing::error!("loading `{}`: {e}", models[next].0);
@@ -1744,7 +1771,12 @@ mod tests {
                 parallel: 1,
             },
         );
-        Parked::new(0, cfg, Some(cache)).expect("fixture is stat-able")
+        Parked::new(
+            0,
+            file_stamp(cfg).expect("fixture is stat-able"),
+            Some(cache),
+        )
+        .expect("cache given")
     }
 
     /// A load that fails keeps the parked cache for the next attempt.
@@ -1763,9 +1795,20 @@ mod tests {
         let h = HealthState::new();
         h.queued.store(1, Ordering::SeqCst);
         let mut pool: Vec<Option<Scheduler>> = vec![None];
-        assert!(!load_for(&models, &mut pool, &mut parked, 0, &j, &rx, &h));
+        let mut stamps = vec![None];
+        assert!(!load_for(
+            &models,
+            &mut pool,
+            &mut parked,
+            &mut stamps,
+            0,
+            &j,
+            &rx,
+            &h
+        ));
         assert!(matches!(ev.try_recv(), Ok(Event::Failed(_))));
         assert_eq!(parked.as_ref().map(Parked::arena_bytes), Some(4096));
+        assert!(stamps[0].is_some(), "load did not record the file stamp");
     }
 
     /// A parked cache of another model or of a touched file never survives
@@ -1780,16 +1823,38 @@ mod tests {
         let (_tx, rx) = channel::<Job>();
         let h = HealthState::new();
         let mut pool: Vec<Option<Scheduler>> = vec![None, None];
+        let mut stamps = vec![None, None];
         let mut parked = Some(parked_for(&cfg)); // parked for model 0
+        h.metrics.lock().unwrap().locked_ram_bytes = 4096;
         let (j, _ev) = job("hi", 1);
         h.queued.store(1, Ordering::SeqCst);
-        assert!(!load_for(&models, &mut pool, &mut parked, 1, &j, &rx, &h));
+        assert!(!load_for(
+            &models,
+            &mut pool,
+            &mut parked,
+            &mut stamps,
+            1,
+            &j,
+            &rx,
+            &h
+        ));
         assert!(parked.is_none(), "another model's cache kept");
+        assert_eq!(h.metrics.lock().unwrap().locked_ram_bytes, 0, "gauge stale");
+        assert!(stamps[1].is_some(), "load did not record the file stamp");
         let mut stale = parked_for(&cfg);
         stale.stamp[0].mtime.0 -= 1;
         parked = Some(stale);
         h.queued.store(1, Ordering::SeqCst);
-        assert!(!load_for(&models, &mut pool, &mut parked, 0, &j, &rx, &h));
+        assert!(!load_for(
+            &models,
+            &mut pool,
+            &mut parked,
+            &mut stamps,
+            0,
+            &j,
+            &rx,
+            &h
+        ));
         assert!(parked.is_none(), "changed file's cache kept");
     }
 
