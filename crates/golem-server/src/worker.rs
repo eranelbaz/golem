@@ -1844,6 +1844,7 @@ mod tests {
         let mut stale = parked_for(&cfg);
         stale.stamp[0].mtime.0 -= 1;
         parked = Some(stale);
+        h.metrics.lock().unwrap().locked_ram_bytes = 4096;
         h.queued.store(1, Ordering::SeqCst);
         assert!(!load_for(
             &models,
@@ -1856,6 +1857,7 @@ mod tests {
             &h
         ));
         assert!(parked.is_none(), "changed file's cache kept");
+        assert_eq!(h.metrics.lock().unwrap().locked_ram_bytes, 0, "gauge stale");
     }
 
     /// `--parallel 2`: a job sent while slot 0 generates starts (first piece)
