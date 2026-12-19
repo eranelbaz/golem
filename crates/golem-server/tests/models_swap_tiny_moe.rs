@@ -317,10 +317,19 @@ async fn changed_model_file_drops_the_parked_cache() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+struct RmDir(std::path::PathBuf);
+
+impl Drop for RmDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn file_replaced_while_resident_drops_the_parked_cache() {
     let dir = std::env::temp_dir().join(format!("golem-park-live-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let _guard = RmDir(dir.clone());
     let copies: Vec<_> = golem_gguf::shards(&xtask::tiny_hybrid::cached_fixture())
         .unwrap()
         .iter()
@@ -354,7 +363,6 @@ async fn file_replaced_while_resident_drops_the_parked_cache() {
     );
     drop(app);
     close(w).await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]

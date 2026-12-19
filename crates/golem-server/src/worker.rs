@@ -633,6 +633,9 @@ fn spawn(
                         if matches!(exit, Exit::Idle) {
                             let cache = sch.session().take_snapshots();
                             parked = stamps[i].clone().and_then(|st| Parked::new(i, st, cache));
+                            if parked.is_none() {
+                                tracing::warn!("snapshot cache not parked: no file stamp or cache");
+                            }
                         }
                         // Per-load counters restart at zero (the parked cache's
                         // too); only its locked arena outlives the session.
