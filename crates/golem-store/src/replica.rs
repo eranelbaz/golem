@@ -302,7 +302,9 @@ impl ReplicaRegistry {
                         // offset (allocation addresses are never aligned
                         // themselves).
                         let mut scratch = vec![0u8; DIRECT_ALIGN as usize * 2];
-                        let skip = scratch.as_ptr() as usize % DIRECT_ALIGN as usize;
+                        let skip = (DIRECT_ALIGN as usize
+                            - scratch.as_ptr() as usize % DIRECT_ALIGN as usize)
+                            % DIRECT_ALIGN as usize;
                         let probe = &mut scratch[skip..skip + DIRECT_ALIGN as usize];
                         match f.read_full(0, probe) {
                             Ok(()) => Some(f),
