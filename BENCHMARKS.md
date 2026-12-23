@@ -38,8 +38,8 @@ Community benchmark table for GoLeM. Add your machine, send a PR.
 
 | GPU | RAM | Storage | Model / quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
 |---|---|---|---|---|---|---|
-| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | GLM-5.3-Flash UD-IQ3_XXS | 32768 | 17.5 s / 17.4 s | 8.25 / 8.16 |
-| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS | 32768 | 17.9 s / 17.8 s | 7.61 / 7.79 |
+| AMD RX 7900 XTX | 96 GB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | GLM-5.3-Flash UD-IQ3_XXS | 32768 | 17.5 s / 17.4 s | 8.25 / 8.16 |
+| AMD RX 7900 XTX | 96 GB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS | 32768 | 17.9 s / 17.8 s | 7.61 / 7.79 |
 
 The RX 7900 XTX IQ3_XXS rows: 64 GiB expert pool, engine at `4d2e6d2` plus the
 `ttft_ms` log line. `golem optimize` kept the default knobs for both models.

@@ -25,8 +25,8 @@ Road-tested on one machine; smaller configs work, larger ones just add headroom:
 | Component | Spec |
 |---|---|
 | GPU | AMD RX 7900 XTX, 24 GiB VRAM (ROCm/HIP) |
-| RAM | 93 GiB DDR5 |
-| Storage | Samsung 990 PRO 4TB NVMe SSD (expert streaming is SSD-bound) |
+| RAM | 96 GB DDR5 |
+| Storage | 2 × 4TB NVMe SSD: Samsung 990 PRO + 9100 PRO (expert streaming is SSD-bound) |
 
 Any OpenAI-compatible client talks to `http://127.0.0.1:8080/v1`.
 
@@ -45,7 +45,7 @@ Measured results and the method are in [`BENCHMARKS.md`](BENCHMARKS.md). Run
 | GPU | AMD with ROCm/HIP, ROCm ≥ 7.2.4 (advisory pin in `engine/llama-cpp.lock`) |
 | Toolchain | Rust ≥ 1.99 (`rust-toolchain.toml` pins 1.99.1 under rustup), cmake, a C++ compiler, OpenMP (libgomp), libclang (bindgen) |
 | Tools | [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) CLI for pulling models; `cargo-nextest` for the tests |
-| VRAM / RAM | Tested at 24 GiB VRAM / 93 GiB RAM; experts that fit neither stream from SSD |
+| VRAM / RAM | Tested at 24 GiB VRAM / 96 GB RAM; experts that fit neither stream from SSD |
 | Disk | Fast NVMe; GLM-5.3-Flash UD-IQ4_XS is 100+ GiB, DeepSeek-V4.1-Flash UD-IQ2_XXS ≈ 280 GiB |
 
 Sizing against the target (reference quant UD-Q4_K_XL, MB = 10⁶ bytes):
