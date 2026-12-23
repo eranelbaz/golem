@@ -25,7 +25,8 @@ Community benchmark table for GoLeM. Add your machine, send a PR.
 - Cold = page cache evicted before the run; warm = immediate re-run.
 - Decode tok/s = tokens ÷ Σ wall_ms from the `--timing-csv` rows of the leg
   (`benchmarks/bench.sh` does this for you).
-- Prefill TTFT from `golem serve` request logs or `golem optimize` output.
+- Prefill = time to first token of a 3000-word prompt, measured by
+  `benchmarks/bench.sh` in its own cold and warm legs.
 - Any A/B claim runs in both orders (A→B and B→A) so run position doesn't
   masquerade as a win.
 - Cite the commit you measured (`bench.sh` records it in the leg's
@@ -35,6 +36,10 @@ Community benchmark table for GoLeM. Add your machine, send a PR.
 
 `Prefill` is TTFT cold/warm; `token/s` is decode cold/warm.
 
-| GPU | RAM | Storage | Quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
+| GPU | RAM | Storage | Model / quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
 |---|---|---|---|---|---|---|
-| AMD RX 7900 XTX (reference) | 93 GiB DDR5 | Samsung 990 PRO 4TB NVMe | UD-Q4_K_XL | 262144 | 11.1 s / 13.4 s | 2.42 / 2.12 |
+| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | GLM-5.3-Flash UD-IQ3_XXS | 32768 | 17.5 s / 17.4 s | 8.25 / 8.16 |
+| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS | 32768 | 17.9 s / 17.8 s | 7.61 / 7.79 |
+
+The RX 7900 XTX IQ3_XXS rows: 64 GiB expert pool, engine at `4d2e6d2` plus the
+`ttft_ms` log line. `golem optimize` kept the default knobs for both models.

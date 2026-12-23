@@ -34,12 +34,13 @@ Anthropic clients (Claude Code, the SDKs) use the same port via `POST /v1/messag
 
 ## Benchmarks
 
-Measured on the target machine — GLM-5.3-Flash UD-Q4_K_XL, ctx 262144, greedy,
-release HIP build:
+Measured on an RX 7900 XTX with a 64 GiB expert pool, greedy, release HIP
+build:
 
-| GPU | RAM | Storage | Quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
+| GPU | RAM | Storage | Model / quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
 |---|---|---|---|---|---|---|
-| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB NVMe | UD-Q4_K_XL | 262144 | 11.1 s / 13.4 s | 2.42 / 2.12 |
+| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | GLM-5.3-Flash UD-IQ3_XXS | 32768 | 17.5 s / 17.4 s | 8.25 / 8.16 |
+| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS | 32768 | 17.9 s / 17.8 s | 7.61 / 7.79 |
 
 Run [`benchmarks/bench.sh`](benchmarks/bench.sh) on your machine and add a
 row to [`BENCHMARKS.md`](BENCHMARKS.md).
