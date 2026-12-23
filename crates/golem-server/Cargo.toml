@@ -21,6 +21,7 @@ axum = { workspace = true }
 golem-api = { path = "../golem-api" }
 golem-engine = { path = "../golem-engine" }
 golem-llama-sys = { path = "../golem-llama-sys" }
+golem-gguf = { path = "../golem-gguf" }
 golem-registry = { path = "../golem-registry" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -35,7 +36,6 @@ tower = { workspace = true, optional = true }
 golem-store = { path = "../golem-store" }
 
 [dev-dependencies]
-golem-gguf = { path = "../golem-gguf" }
 golem-server = { path = ".", features = ["test-support"] }
 http = { workspace = true }
 tower = { workspace = true }

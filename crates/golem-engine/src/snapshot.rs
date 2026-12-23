@@ -43,9 +43,24 @@ struct Entry {
     last_used: u64,
 }
 
+/// What a cache was built for. A snapshot is raw `llama_state_seq` bytes, so
+/// it is reusable only by a context with the same KV layout and slot count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotShape {
+    /// Context length; sizes the key arena.
+    pub n_ctx: usize,
+    /// K cache element type.
+    pub cache_type_k: golem_plan::KvCacheType,
+    /// V cache element type.
+    pub cache_type_v: golem_plan::KvCacheType,
+    /// Decode slots the arena was sized for.
+    pub parallel: u32,
+}
+
 /// LRU snapshot cache over one pinned arena.
 pub struct SnapshotCache {
     arena: PinnedArena,
+    shape: SnapshotShape,
     keys: Vec<i32>,
     entries: Vec<Entry>,
     pending: Option<Entry>,
@@ -56,12 +71,13 @@ pub struct SnapshotCache {
 impl SnapshotCache {
     /// Empty cache over `arena`, owned by one session: its states come from
     /// and return to that session's context only. The key arena holds
-    /// `MAX_ENTRIES × max_tokens` tokens (the session passes `n_ctx`), allocated
-    /// once. Target: 64 × 100k × 4 B = 25.6 MB at 100k ctx.
-    pub fn new(arena: PinnedArena, max_tokens: usize) -> Self {
+    /// `MAX_ENTRIES × shape.n_ctx` tokens, allocated once. Target: 64 × 100k
+    /// × 4 B = 25.6 MB at 100k ctx.
+    pub fn new(arena: PinnedArena, shape: SnapshotShape) -> Self {
         Self {
             arena,
-            keys: vec![0; MAX_ENTRIES * max_tokens],
+            shape,
+            keys: vec![0; MAX_ENTRIES * shape.n_ctx],
             entries: Vec::with_capacity(MAX_ENTRIES),
             pending: None,
             tick: 0,
@@ -167,6 +183,22 @@ impl SnapshotCache {
         }
     }
 
+    /// Whether this cache was built with exactly this arena size and shape.
+    pub fn built_for(&self, arena_len: usize, shape: &SnapshotShape) -> bool {
+        self.arena.len() == arena_len && self.shape == *shape
+    }
+
+    /// Readies the cache to outlive its session: drops an unpublished
+    /// reservation and zeroes the counters (they restart with the next
+    /// session, like every other per-load metric); entries are kept.
+    pub fn park(&mut self) {
+        self.pending = None;
+        self.stats = SnapshotStats {
+            used_bytes: self.stats.used_bytes,
+            ..SnapshotStats::default()
+        };
+    }
+
     /// Arena bytes (mlocked when pinned).
     pub fn arena_bytes(&self) -> u64 {
         self.arena.len() as u64
@@ -222,6 +254,15 @@ fn first_fit(
 mod tests {
     use super::*;
 
+    fn shape(n_ctx: usize) -> SnapshotShape {
+        SnapshotShape {
+            n_ctx,
+            cache_type_k: golem_plan::KvCacheType::F16,
+            cache_type_v: golem_plan::KvCacheType::F16,
+            parallel: 1,
+        }
+    }
+
     fn put(c: &mut SnapshotCache, t: &[i32], n: usize) {
         if c.reserve(t, n).is_some() {
             c.commit();
@@ -230,7 +271,7 @@ mod tests {
 
     #[test]
     fn longest_prefix_and_lru_eviction() {
-        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(10), 256);
+        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(10), shape(256));
         put(&mut c, &[1, 2], 4);
         put(&mut c, &[1, 2, 3], 4);
         assert!(
@@ -247,14 +288,14 @@ mod tests {
 
     #[test]
     fn uncommitted_reserve_is_invisible() {
-        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(10), 256);
+        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(10), shape(256));
         let _ = c.reserve(&[1, 2], 4); // cancelled prefill: no commit
         assert!(c.longest_prefix(&[1, 2, 3]).is_none());
     }
 
     #[test]
     fn stored_bytes_round_trip_and_invalidate_drops_entry() {
-        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(16), 256);
+        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(16), shape(256));
         c.reserve(&[4, 5], 3).unwrap().copy_from_slice(&[7, 8, 9]);
         c.commit();
         assert_eq!(c.longest_prefix(&[4, 5, 6]).unwrap().1, &[7, 8, 9]);
@@ -266,7 +307,7 @@ mod tests {
 
     #[test]
     fn failed_rewrite_keeps_same_key_entry() {
-        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(16), 256);
+        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(16), shape(256));
         c.reserve(&[4, 5], 3).unwrap().copy_from_slice(&[7, 8, 9]);
         c.commit();
         let _ = c.reserve(&[4, 5], 3); // short write: never committed
@@ -277,5 +318,36 @@ mod tests {
         assert_eq!(c.longest_prefix(&[4, 5, 6]).unwrap().1, &[1, 2, 3]);
         let s = c.stats();
         assert_eq!((s.short_writes, s.used_bytes), (1, 3));
+    }
+
+    #[test]
+    fn built_for_checks_arena_and_every_shape_field() {
+        let c = SnapshotCache::new(PinnedArena::heap_for_test(16), shape(256));
+        assert!(c.built_for(16, &shape(256)));
+        assert!(!c.built_for(32, &shape(256)));
+        assert!(!c.built_for(16, &shape(512)));
+        let mut other = shape(256);
+        other.cache_type_k = golem_plan::KvCacheType::Q8_0;
+        assert!(!c.built_for(16, &other));
+        other = shape(256);
+        other.cache_type_v = golem_plan::KvCacheType::Q8_0;
+        assert!(!c.built_for(16, &other));
+        other = shape(256);
+        other.parallel = 2;
+        assert!(!c.built_for(16, &other));
+    }
+
+    #[test]
+    fn park_drops_pending_and_counters_but_keeps_entries() {
+        let mut c = SnapshotCache::new(PinnedArena::heap_for_test(16), shape(256));
+        put(&mut c, &[1, 2], 4);
+        assert!(c.longest_prefix(&[1, 2, 3]).is_some());
+        let _ = c.reserve(&[7, 8], 4);
+        c.park();
+        c.commit(); // the reservation is gone: nothing publishes
+        let s = c.stats();
+        assert_eq!((s.hits, s.misses, s.used_bytes), (0, 0, 4));
+        assert_eq!(c.longest_prefix(&[1, 2, 3]).unwrap().1.len(), 4);
+        assert!(c.longest_prefix(&[7, 8, 9]).is_none());
     }
 }

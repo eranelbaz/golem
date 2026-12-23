@@ -66,6 +66,11 @@ pub struct ServeArgs {
     /// (`$GOLEM_DATA_DIR/journals/<instance>/scores-<fp>.txt`).
     #[arg(long)]
     pub no_warm_start: bool,
+    /// Minutes after an idle unload at which the kept snapshot cache is
+    /// released (its RAM freed); 0/unset keeps it until the next load or
+    /// shutdown. Also `snapshot_idle_release_min` in `golem.toml`.
+    #[arg(long, value_name = "MIN")]
+    pub snapshot_idle_release_min: Option<u64>,
     #[command(flatten)]
     pub engine: EngineArgs,
 }
@@ -85,6 +90,7 @@ impl std::fmt::Debug for ServeArgs {
             .field("allow_overcommit", &self.allow_overcommit)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("no_warm_start", &self.no_warm_start)
+            .field("snapshot_idle_release_min", &self.snapshot_idle_release_min)
             .field("engine", &self.engine)
             .finish()
     }
@@ -532,10 +538,21 @@ pub fn serve(
         .opt::<u64>(None, "idle_unload_min")?
         .filter(|m| *m > 0)
         .map(|m| std::time::Duration::from_secs(m * 60));
+    let snapshot_release = base
+        .opt::<u64>(args.snapshot_idle_release_min, "snapshot_idle_release_min")?
+        .filter(|m| *m > 0)
+        .map(|m| std::time::Duration::from_secs(m * 60));
     let coresident = base.get(None, "coresident", false)?;
     let model_limits: Vec<(u32, u32)> =
         models.iter().map(|(_, c)| (c.n_ctx, c.n_predict)).collect();
-    let worker = spawn_worker_models(models, idle_unload, preload, coresident, sinks)?;
+    let worker = spawn_worker_models(
+        models,
+        idle_unload,
+        snapshot_release,
+        preload,
+        coresident,
+        sinks,
+    )?;
     tracing::info!(
         device_cache_experts = worker.device_cache_experts,
         "resolved device expert cache K"

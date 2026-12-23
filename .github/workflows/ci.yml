@@ -48,6 +48,7 @@ jobs:
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           echo "memlock limit: $(ulimit -l)"
+          mkdir -p .test-cache && df -T .test-cache /tmp
           cargo nextest run --workspace --success-output=immediate
       # Unfiltered: tests that cannot run under loom are #[cfg(not(loom))],
       # so every test compiled in must pass; a name filter once hid 8 failures.
