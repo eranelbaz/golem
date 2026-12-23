@@ -13,10 +13,10 @@ Supported models:
 | Model | `general.architecture` | Status |
 |---|---|---|
 | [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | `glm5next` / `glm5-next` | target, measured |
-| [DeepSeek-V4.1-Flash](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | `deepseek41` | experimental (serves UD-IQ2_XXS; no baseline yet) |
-| [GLM-4.7-Flash](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | `deepseek2` | experimental (lazy expert planes + lookahead patched; exercised only on a synthetic fixture so far; no baseline yet) |
-| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `qwen35moe` | experimental (lazy expert planes + lookahead patched; hybrid gated-delta-net plan arithmetic; follow-up turns re-prefill — the template drops prior think blocks; `reasoning_effort` levels other than `none` are ignored by the template; MTP expert planes, if a quant ships them and MTP loading is enabled, are not lazy; UD-Q4_K_XL, ctx 16384, 20 GiB RAM pool, end-to-end incl. prefill: 22 / 59 tok/s cold / warm with prefetch off, 26 / 52 with `--prefetch protect`; lookahead prediction recall 92.8% over 128 tokens; `scripts/check-qwen35moe.sh`) |
-| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | experimental (lazy expert planes + lookahead patched; hybrid gated-delta-net plus pooled-indexer plan arithmetic; merged hc/qkv/beta-alpha tensors loaded; compact `<think>` template; UD-Q4_K_XL, ctx 16384, 24 GiB RAM pool (4,097 slots needed; the 20 GiB default is too small): KV 400 MiB + RS 63.09 MiB = planner, 15.28 GiB device expert cache; single-run short-chat 17-19 / 30 tok/s cold / warm incl. prefill with `--prefetch protect` (no A/B yet); lookahead prediction recall 87.3% (39,624 routed ids); `RAM_GIB=24 scripts/check-qwen35moe.sh`) |
+| [DeepSeek-V4.1-Flash](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | `deepseek41` | target, measured |
+| [GLM-4.7-Flash](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | `deepseek2` | experimental |
+| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `qwen35moe` | experimental |
+| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | experimental |
 
 ## Target hardware
 
@@ -34,19 +34,8 @@ Anthropic clients (Claude Code, the SDKs) use the same port via `POST /v1/messag
 
 ## Benchmarks
 
-Measured on an RX 7900 XTX with a 64 GiB expert pool, greedy, release HIP
-build:
-
-| GPU | RAM | Storage | Model / quant | Context | Prefill (cold/warm) | token/s (cold/warm) |
-|---|---|---|---|---|---|---|
-| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | GLM-5.3-Flash UD-IQ3_XXS | 32768 | 17.5 s / 17.4 s | 8.25 / 8.16 |
-| AMD RX 7900 XTX | 93 GiB DDR5 | Samsung 990 PRO 4TB + 9100 PRO 4TB | DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS | 32768 | 17.9 s / 17.8 s | 7.61 / 7.79 |
-
-Run [`benchmarks/bench.sh`](benchmarks/bench.sh) on your machine and add a
-row to [`BENCHMARKS.md`](BENCHMARKS.md).
-
-Community results from other machines live in
-[`BENCHMARKS.md`](BENCHMARKS.md).
+Measured results and the method are in [`BENCHMARKS.md`](BENCHMARKS.md). Run
+[`benchmarks/bench.sh`](benchmarks/bench.sh) on your machine and add a row.
 
 ## Requirements
 
