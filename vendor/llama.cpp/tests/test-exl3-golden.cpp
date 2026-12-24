@@ -1,10 +1,16 @@
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "golem-hooks.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -105,12 +111,189 @@ static int test_decode(const golden & g) {
     return 0;
 }
 
+static int32_t take_error(ggml_backend_t backend) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const auto * iface = (const golem_had_error_iface *) ggml_backend_reg_get_proc_address(reg, "golem_had_error_iface");
+    GGML_ASSERT(iface && "the backend cannot report invalid expert ids");
+    return iface->take(backend);
+}
+
+static ggml_context_ptr new_context() {
+    return ggml_context_ptr(ggml_init({ 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+}
+
+static std::vector<float> compute(ggml_backend_t backend, ggml_context * ctx, ggml_tensor * out) {
+    GGML_ASSERT(ggml_prec_set_src(out, GGML_PREC_F32, 1));
+    GGML_ASSERT(ggml_backend_supports_op(backend, out));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> res(ggml_nelements(out));
+    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    return res;
+}
+
+static double nmse(const float * a, const float * ref, int64_t n) {
+    double err = 0.0;
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        err += ((double) a[i] - ref[i])*((double) a[i] - ref[i]);
+        sum += (double) ref[i]*ref[i];
+    }
+    return err/sum;
+}
+
+static int test_op(ggml_backend_t backend, const golden & g) {
+    ggml_context_ptr ctx = new_context();
+    ggml_tensor * w       = ggml_new_tensor_2d(ctx.get(), g.type, g.k, g.n);
+    ggml_tensor * x       = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, g.k, g.n_x);
+    ggml_tensor * rot_in  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, g.k);
+    ggml_tensor * rot_out = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F16, g.n);
+    ggml_tensor * out     = ggml_mul_mat_had(ctx.get(), w, x, rot_in, rot_out, nullptr, 128);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    ggml_backend_tensor_set(w, to_ggml(g).data(), 0, ggml_nbytes(w));
+    ggml_backend_tensor_set(x, g.x.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(rot_in, g.suh.data(), 0, ggml_nbytes(rot_in));
+    ggml_backend_tensor_set(rot_out, g.svh.data(), 0, ggml_nbytes(rot_out));
+
+    const std::vector<float> y = compute(backend, ctx.get(), out);
+    const double err = nmse(y.data(), g.y.data(), g.n_x*g.n);
+    double err_row = 0.0;
+    for (int64_t i = 0; i < g.n_x; ++i) {
+        err_row = std::max(err_row, nmse(y.data() + i*g.n, g.y.data() + i*g.n, g.n));
+    }
+    const bool ok = err <= 1e-9 && err_row <= 1e-8 && take_error(backend) == 0;
+    printf("%s: op on %s: nmse %.2e, worst row %.2e %s\n", g.name.c_str(), ggml_backend_name(backend), err, err_row, ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// 288 experts, of which a slab of N_SLOTS planes (and one padding plane) holds the routed ones
+struct slot_test {
+    static constexpr int64_t DIM     = 128;
+    static constexpr int64_t N_EXP   = 288;
+    static constexpr int64_t N_SLOTS = 16;
+    static constexpr int64_t N_USED  = 8;
+
+    ggml_backend_t backend;
+    ggml_type      type;
+    size_t         plane = DIM*ggml_row_size(type, DIM);
+
+    std::mt19937             rng{ 252 };
+    std::vector<uint8_t>     w       = std::vector<uint8_t>(N_EXP*plane);
+    std::vector<ggml_fp16_t> rot_in  = std::vector<ggml_fp16_t>(N_EXP*DIM);
+    std::vector<ggml_fp16_t> rot_out = std::vector<ggml_fp16_t>(N_EXP*DIM);
+    std::vector<int32_t>     expert_of_slot = { 0, 16, 17, 287, 1, 15, 18, 100, 101, 143, 144, 200, 255, 256, 285, 286 };
+
+    slot_test(ggml_backend_t backend, ggml_type type) : backend(backend), type(type) {
+        for (uint8_t & b : w) {
+            b = (uint8_t) rng();
+        }
+        std::uniform_real_distribution<float> scale(0.5f, 1.5f);
+        for (auto * rot : { &rot_in, &rot_out }) {
+            for (ggml_fp16_t & v : *rot) {
+                v = ggml_fp32_to_fp16(rng() % 2 ? scale(rng) : -scale(rng));
+            }
+        }
+        std::shuffle(expert_of_slot.begin(), expert_of_slot.end(), rng);
+    }
+
+    // expert ids and slots are [N_USED, n_tokens]; no slots: the full-size weight
+    std::vector<float> run(const std::vector<float> & x, const std::vector<int32_t> & ids, const std::vector<int32_t> * slots) {
+        const int64_t n_tokens = ids.size()/N_USED;
+        ggml_context_ptr ctx = new_context();
+        ggml_tensor * t_w   = ggml_new_tensor_3d(ctx.get(), type, DIM, DIM, N_EXP);
+        ggml_tensor * t_x   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, DIM, N_USED, n_tokens);
+        ggml_tensor * t_in  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, DIM, N_EXP);
+        ggml_tensor * t_out = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, DIM, N_EXP);
+        ggml_tensor * t_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, N_EXP, n_tokens); // as argsort leaves them
+        ggml_tensor * view  = ggml_view_2d(ctx.get(), t_ids, N_USED, n_tokens, t_ids->nb[1], 0);
+        ggml_tensor * out   = ggml_mul_mat_had(ctx.get(), t_w, t_x, t_in, t_out, view, 128);
+        ggml_tensor * slab    = nullptr;
+        ggml_tensor * t_slots = nullptr;
+        if (slots) {
+            slab    = ggml_new_tensor_3d(ctx.get(), type, DIM, DIM, N_SLOTS + 1);
+            t_slots = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, N_USED, n_tokens);
+            ggml_mul_mat_had_set_slots(out, slab, t_slots, N_SLOTS);
+        }
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        ggml_backend_tensor_set(t_w, w.data(), 0, w.size());
+        ggml_backend_tensor_set(t_x, x.data(), 0, ggml_nbytes(t_x));
+        ggml_backend_tensor_set(t_in, rot_in.data(), 0, ggml_nbytes(t_in));
+        ggml_backend_tensor_set(t_out, rot_out.data(), 0, ggml_nbytes(t_out));
+        std::vector<int32_t> rows(N_EXP*n_tokens, 7);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            std::copy_n(ids.begin() + i*N_USED, N_USED, rows.begin() + i*N_EXP);
+        }
+        ggml_backend_tensor_set(t_ids, rows.data(), 0, ggml_nbytes(t_ids));
+        if (slots) {
+            ggml_backend_tensor_set(t_slots, slots->data(), 0, ggml_nbytes(t_slots));
+            for (int64_t s = 0; s <= N_SLOTS; ++s) {
+                const int64_t e = s < N_SLOTS ? expert_of_slot[s] : 50;
+                ggml_backend_tensor_set(slab, w.data() + e*plane, s*plane, plane);
+            }
+        }
+        return compute(backend, ctx.get(), out);
+    }
+
+    int run_all() {
+        int n_fail = 0;
+        auto check = [&](bool ok, const char * what, int n) {
+            if (!ok) {
+                fprintf(stderr, "%s on %s: %s (%d) FAIL\n", ggml_type_name(type), ggml_backend_name(backend), what, n);
+                n_fail++;
+            }
+        };
+        std::normal_distribution<float> normal;
+        for (int n_tokens : { 1, 2, 8, 9, 64 }) {
+            std::vector<float> x(DIM*N_USED*n_tokens);
+            for (float & v : x) {
+                v = normal(rng);
+            }
+            std::vector<int32_t> ids;
+            std::vector<int32_t> slots;
+            std::vector<int32_t> perm(N_SLOTS);
+            for (int i = 0; i < N_SLOTS; ++i) {
+                perm[i] = i;
+            }
+            for (int i = 0; i < n_tokens; ++i) {
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (int j = 0; j < N_USED; ++j) {
+                    slots.push_back(perm[j]);
+                    ids.push_back(expert_of_slot[perm[j]]);
+                }
+            }
+            const std::vector<float> full = run(x, ids, nullptr);
+            check(run(x, ids, &slots) == full && take_error(backend) == 0, "slots differ from the full weight, tokens", n_tokens);
+
+            for (int32_t bad : { -1, (int) N_EXP }) {
+                std::vector<int32_t> ids_bad = ids;
+                ids_bad.back() = bad;
+                run(x, ids_bad, nullptr);
+                check(take_error(backend) == 1, "bad expert id not reported", bad);
+            }
+            for (int32_t bad : { -1, (int) N_SLOTS }) {
+                std::vector<int32_t> slots_bad = slots;
+                slots_bad.back() = bad;
+                run(x, ids, &slots_bad);
+                check(take_error(backend) == 2, "bad slot not reported", bad);
+            }
+            check(run(x, ids, &slots) == full && take_error(backend) == 0, "error or output not restored, tokens", n_tokens);
+        }
+        printf("slots: %s on %s %s\n", ggml_type_name(type), ggml_backend_name(backend), n_fail ? "FAIL" : "OK");
+        return n_fail;
+    }
+};
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s GOLDEN_DIR...\n", argv[0]);
         return 1;
     }
     int n_fail = test_codebook();
+    ggml_backend_ptr backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    for (ggml_type t : { GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6, GGML_TYPE_EXL3_M2H }) {
+        n_fail += slot_test(backend.get(), t).run_all();
+    }
     for (int i = 1; i < argc; ++i) {
         int n_files = 0;
         for (const auto & entry : std::filesystem::directory_iterator(argv[i])) {
@@ -124,7 +307,7 @@ int main(int argc, char ** argv) {
             }
             const int failed = test_decode(g);
             printf("%s: %s %s\n", g.name.c_str(), ggml_type_name(g.type), failed ? "FAIL" : "OK");
-            n_fail += failed;
+            n_fail += failed + test_op(backend.get(), g);
             n_files++;
         }
         if (n_files == 0) {

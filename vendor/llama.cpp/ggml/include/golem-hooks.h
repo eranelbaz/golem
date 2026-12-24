@@ -59,6 +59,7 @@ extern "C" {
 
 struct ggml_backend_sched;
 struct ggml_backend_device;
+struct ggml_backend;
 struct golem_ctx;
 /* Opaque per-model hook context (state defined cpp-side in
  * ggml/src/golem-hook-context.hpp; shared by ggml-backend.cpp and the vendor
@@ -586,6 +587,14 @@ GOLEM_API void llama_golem_context_detach(struct llama_context *ctx);
 GOLEM_API int32_t golem_tensor_expert_count(const void *tensor);
 /* 0 when count is 0; else bytes per expert (one ne[0]×ne[1] plane stride, nb[2]). */
 GOLEM_API int32_t golem_tensor_expert_stride_bytes(const void *tensor);
+
+/* Invalid MUL_MAT_HAD ids, exported by the backend registry as
+ * "golem_had_error_iface". A bad id is clamped, so the compute finishes with a
+ * wrong result; `take` reads and clears the error of the finished computes of
+ * `backend` (synchronize first). Bit 0: expert id, bit 1: slot. */
+struct golem_had_error_iface {
+    int32_t (*take)(struct ggml_backend *backend);
+};
 
 #ifdef __cplusplus
 }
