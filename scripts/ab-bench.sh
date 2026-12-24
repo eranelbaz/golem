@@ -47,7 +47,7 @@ case "${GOLEM_AB_MANIFEST:-1}" in
   *) echo "FATAL: GOLEM_AB_MANIFEST must be 0 or 1" >&2; exit 2 ;;
 esac
 {
-  echo "leg=$LEG temp=$TEMP date=$(date -Is) host=$(hostname)"
+  echo "leg=$LEG temp=$TEMP date=$(date -Is) host=$(uname -n)"
   echo "flags=${flags[*]}"
   echo "git=$(git -C "$REPO" rev-parse HEAD) bin_sha256=$(sha256sum "$BIN" | cut -c1-16)"
   echo "avail_kib_before=$(awk '/MemAvailable/{print $2}' /proc/meminfo)"

@@ -936,14 +936,22 @@ fn one_shot(
     timing_out: &mut Option<std::fs::File>,
     trace_out: &mut Option<std::fs::File>,
 ) -> Result<(), Box<dyn Error>> {
+    let t0 = std::time::Instant::now();
+    let mut ttft = None;
     let out = session.turn(
         &TurnRequest::new(&[ChatTurn {
             role: "user",
             content: prompt,
         }])
         .cancel(Some(shutdown.cancel.clone())),
-        &mut emit_stdout,
+        &mut |piece| {
+            ttft.get_or_insert_with(|| t0.elapsed());
+            emit_stdout(piece);
+        },
     )?;
+    if let Some(ttft) = ttft {
+        eprintln!("golem: ttft_ms={:.0}", ttft.as_secs_f64() * 1e3);
+    }
     // Timing CSV is best-effort post-streaming: log, don't fail the run
     // (matches the REPL path).
     if let Err(e) = flush_timing(session, timing_out) {
