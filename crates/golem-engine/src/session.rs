@@ -436,6 +436,21 @@ unsafe extern "C" fn llama_log(
     }
 }
 
+/// Waits for the decodes of `ctx` and takes their invalid expert or slot id
+/// error (`golem_had_error_iface`), so that it cannot fail a later decode.
+fn synchronize(ctx: &Context) -> Result<(), EngineError> {
+    // SAFETY: ctx is live, and idle after the synchronize.
+    let err = unsafe {
+        raw::llama_synchronize(ctx.as_ptr());
+        raw::llama_golem_take_compute_error(ctx.as_ptr())
+    };
+    if err == 0 {
+        Ok(())
+    } else {
+        Err(EngineError::Decode(-3))
+    }
+}
+
 /// The lightweight §4.3-item-4 probe: one decode must produce finite logits, and —
 /// on CPU only, where reduction order is bit-deterministic — a cleared-memory
 /// re-decode of the identical batch must agree on the argmax. On HIP the equality
@@ -468,8 +483,7 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
     if code != 0 {
         // Synchronize first: the failed decode may have launched a compute whose
         // expert-copy leases release only at the next compute (§2.4).
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+        let _ = synchronize(ctx);
         return Err(EngineError::Decode(code));
     }
     // The lease-release contract: llama_decode is async w.r.t. the GPU —
@@ -477,8 +491,7 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
     // next compute can never outlive an in-flight DMA. Sampling reads logits
     // through getters that synchronize, but decode paths without sampling
     // (probes, future draft loops) must not rely on that.
-    // SAFETY: ctx is live.
-    unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+    synchronize(ctx)?;
     drop(stall);
 
     // SAFETY: vocab is live; n_vocab is the loaded vocab size (non-negative).
@@ -515,14 +528,12 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
         let code = unsafe { raw::llama_decode(ctx.as_ptr(), batch.inner) };
         if code != 0 {
             // Synchronize first: see the first decode's error path above.
-            // SAFETY: ctx is live.
-            unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+            let _ = synchronize(ctx);
             return Err(EngineError::Decode(code));
         }
         // synchronize before the logits getter and the next compute's lease
         // release (the first decode of decode_self_check establishes this).
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+        synchronize(ctx)?;
 
         // SAFETY: successful decode with one output token; n floats valid.
         let logits_ptr = unsafe { raw::llama_get_logits_ith(ctx.as_ptr(), 0) };
@@ -2012,12 +2023,14 @@ impl SessionInner {
         let ctx = self.loaded.ctx();
         let stall = crate::stall::DecodeScope::enter(n as u32, n_gen, stream.is_some());
         // SAFETY: ctx is a live context; batch slots 0..n_tokens fully written.
-        let code = unsafe { raw::llama_decode(ctx.as_ptr(), self.batch.inner) };
+        let mut code = unsafe { raw::llama_decode(ctx.as_ptr(), self.batch.inner) };
+        // The lease-release contract: synchronize before the next compute, also
+        // after a failed decode, which may have launched one.
+        let synced = synchronize(ctx);
+        if code == 0 && synced.is_err() {
+            code = -3;
+        }
         if code != 0 {
-            // Synchronize first: the failed decode may have launched a compute
-            // whose expert-copy leases release only at the next compute.
-            // SAFETY: ctx is live.
-            unsafe { raw::llama_synchronize(ctx.as_ptr()) };
             // Role-major page-in: settle the failed compute's down reads
             // (no DMA in flight after the synchronize).
             if let Some(p3) = self.p3.as_ref() {
@@ -2054,9 +2067,6 @@ impl SessionInner {
         if n_gen > 0 {
             p3_glue::advance_decode_step();
         }
-        // The lease-release contract: synchronize before the next compute.
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
         drop(stall);
         if n_gen as usize == n
             && let Some(p3) = self.p3.as_ref()

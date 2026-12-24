@@ -557,6 +557,9 @@ extern "C" {
     // Explicit detach of a live context's scheduler attachment (decrements
     // the ctx's attach refcount). Null-guarded.
     LLAMA_API void llama_golem_context_detach(struct llama_context * ctx);
+    // Read and clear the invalid-id error of the finished computes (0 = none,
+    // bit 0 expert id, bit 1 slot). Call llama_synchronize first. Null-guarded.
+    LLAMA_API int32_t llama_golem_take_compute_error(struct llama_context * ctx);
 
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,

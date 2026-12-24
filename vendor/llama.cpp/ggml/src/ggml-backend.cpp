@@ -6088,6 +6088,22 @@ golem_ctx_t golem_sched_get_ctx(struct ggml_backend_sched *sched) {
     return sched == NULL ? NULL : sched->golem_ctx;
 }
 
+int32_t golem_sched_take_compute_error(struct ggml_backend_sched *sched) {
+    int32_t err = 0;
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[i]);
+        if (dev == NULL) {
+            continue;
+        }
+        const auto * iface = (const golem_had_error_iface *)
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "golem_had_error_iface");
+        if (iface != NULL) {
+            err |= iface->take(sched->backends[i]);
+        }
+    }
+    return err;
+}
+
 const int32_t *golem_policy_order(golem_ctx_t ctx, const void *tensor, int32_t n_experts) {
     if (ctx == NULL || tensor == NULL) {
         return NULL;

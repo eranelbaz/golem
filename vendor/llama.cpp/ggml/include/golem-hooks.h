@@ -71,7 +71,7 @@ typedef struct golem_hook_handle *golem_hook_handle_t;
 /* Hook ABI revision: bump on any change to the hook signatures or to the
  * golem_* queries; the Rust bindings assert their header constant equals the
  * compiled library's golem_hooks_abi_version(). */
-#define GOLEM_HOOKS_ABI_VERSION 24
+#define GOLEM_HOOKS_ABI_VERSION 25
 GOLEM_API int golem_hooks_abi_version(void);
 
 /* Hook: ensure the listed expert-plane misses are resident in the host expert
@@ -573,6 +573,9 @@ GOLEM_API void golem_sched_set_ctx(struct ggml_backend_sched *sched, golem_ctx_t
 GOLEM_API void golem_sched_detach_ctx(struct ggml_backend_sched *sched);
 /* The ctx attached to `sched` (ABI v16); NULL for a NULL or unattached sched. */
 GOLEM_API golem_ctx_t golem_sched_get_ctx(struct ggml_backend_sched *sched);
+/* golem_had_error_iface over every backend of `sched` (ABI v25): read and clear,
+ * after a synchronize. */
+GOLEM_API int32_t golem_sched_take_compute_error(struct ggml_backend_sched *sched);
 
 /* libllama seam: store `ctx` on the model before llama_init_from_model;
  * llama_context stores it and re-applies golem_sched_set_ctx to every sched

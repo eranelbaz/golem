@@ -4744,3 +4744,11 @@ void llama_golem_context_detach(struct llama_context * ctx) {
     }
     ctx->golem_detach();
 }
+
+int32_t llama_context::golem_take_compute_error() {
+    return golem_sched_take_compute_error(sched.get());
+}
+
+int32_t llama_golem_take_compute_error(struct llama_context * ctx) {
+    return ctx == NULL ? 0 : ctx->golem_take_compute_error();
+}
