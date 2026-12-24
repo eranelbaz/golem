@@ -1478,6 +1478,7 @@ mod tests {
             rs_bytes: 152_630_000,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
+            exl3_k_max: 0,
         }
     }
 

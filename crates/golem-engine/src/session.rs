@@ -2988,6 +2988,7 @@ mod tests {
             rs_bytes: 152_633_344,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
+            exl3_k_max: 0,
         }
     }
 
@@ -3116,6 +3117,7 @@ mod tests {
             rs_bytes: 0,
             sparse_attn_layers: 4,
             dense_below_ctx: 0,
+            exl3_k_max: 0,
         };
         let mut cfg = EngineConfig {
             n_ctx: 4096,

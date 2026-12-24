@@ -911,6 +911,7 @@ mod tests {
                 rs_bytes: 152_633_344,
                 sparse_attn_layers: 11,
                 dense_below_ctx: 2_052,
+                exl3_k_max: 0,
             },
             golem_plan::Machine {
                 vram_total: 24 << 30,

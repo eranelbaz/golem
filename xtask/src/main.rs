@@ -3,8 +3,8 @@
 use std::io::Write;
 
 use xtask::{
-    gate_miss, kld, parity, parity_compare, replay, shape_moe, tiny_deepseek2, tiny_hybrid,
-    tiny_moe, tiny_qwen35moe,
+    gate_miss, kld, parity, parity_compare, replay, shape_moe, tiny_deepseek2, tiny_exl3,
+    tiny_hybrid, tiny_moe, tiny_qwen35moe,
 };
 
 fn main() {
@@ -19,6 +19,7 @@ fn main() {
             }
         }
         Some("gen-tiny-hybrid") => println!("{}", tiny_hybrid::cached_fixture().display()),
+        Some("gen-tiny-exl3") => println!("{}", tiny_exl3::cached_fixture().display()),
         Some("gen-tiny-deepseek2") => println!("{}", tiny_deepseek2::cached_fixture().display()),
         Some("gen-tiny-qwen35moe") => println!("{}", tiny_qwen35moe::cached_fixture().display()),
         Some("parity") => parity::run(args.collect()),

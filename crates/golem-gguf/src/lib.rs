@@ -232,6 +232,22 @@ pub const GGML_TYPE_BF16: u32 = 30;
 pub const GGML_TYPE_MXFP4: u32 = 39;
 /// 8-bit microscaling float (E4M3, E8M0 scale), block 32.
 pub const GGML_TYPE_MXFP8: u32 = 43;
+/// EXL3 trellis, 5 bits, block 128. A plane is whole at 128-row boundaries.
+pub const GGML_TYPE_EXL3_M5: u32 = 260;
+/// EXL3 trellis, 6 bits, block 128.
+pub const GGML_TYPE_EXL3_M6: u32 = 261;
+/// EXL3 trellis, 2.5 bits, block 128.
+pub const GGML_TYPE_EXL3_M2H: u32 = 265;
+
+/// Whether the type is an EXL3 trellis, whose matmul needs the tensor's
+/// rotations (`<base>.rot_in`, `<base>.rot_out`).
+#[must_use]
+pub fn is_exl3(ggml_type: u32) -> bool {
+    matches!(
+        ggml_type,
+        GGML_TYPE_EXL3_M5 | GGML_TYPE_EXL3_M6 | GGML_TYPE_EXL3_M2H
+    )
+}
 
 /// (`elements_per_block`, `bytes_per_block`) for the types the pool reads.
 /// `None` for types without a fixed block layout.
@@ -263,6 +279,9 @@ pub fn ggml_type_block(ggml_type: u32) -> Option<(u64, u64)> {
         GGML_TYPE_BF16 => (1, 2),
         GGML_TYPE_MXFP4 => (32, 17),
         GGML_TYPE_MXFP8 => (32, 33),
+        GGML_TYPE_EXL3_M5 => (128, 80),
+        GGML_TYPE_EXL3_M6 => (128, 96),
+        GGML_TYPE_EXL3_M2H => (128, 40),
         _ => return None,
     };
     Some((blck, size))
@@ -719,6 +738,29 @@ mod tests {
         for kind in ExpertKind::ALL {
             let name = format!("blk.3.{}.weight", kind.stem());
             assert_eq!(ExpertKind::from_tensor_name(&name), Some(kind));
+        }
+    }
+
+    #[test]
+    fn exl3_blocks_and_rotation_names() {
+        for (t, block) in [
+            (GGML_TYPE_EXL3_M5, (128, 80)),
+            (GGML_TYPE_EXL3_M6, (128, 96)),
+            (GGML_TYPE_EXL3_M2H, (128, 40)),
+        ] {
+            assert!(is_exl3(t));
+            assert_eq!(ggml_type_block(t), Some(block));
+        }
+        assert!(!is_exl3(GGML_TYPE_MXFP8));
+        assert_eq!(
+            ggml_row_bytes(GGML_TYPE_EXL3_M2H, 4096).unwrap() * 2048,
+            2_621_440
+        );
+        for rot in ["rot_in", "rot_out"] {
+            assert_eq!(
+                ExpertKind::from_tensor_name(&format!("blk.3.ffn_gate_exps.{rot}")),
+                None
+            );
         }
     }
 
