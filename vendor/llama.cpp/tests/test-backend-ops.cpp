@@ -5712,6 +5712,180 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT_HAD (from ranma.cpp, MIT license)
+// The output holds the op and, behind it on dim 3, the same product built from ordinary ops:
+// mul(rot_in) -> Hadamard matmul -> mul_mat(_id) of the decoded F32 weight -> Hadamard matmul -> mul(rot_out).
+// err() compares the tested op with the composite and with the op of the reference backend.
+struct test_mul_mat_had : public test_case {
+    static constexpr int had = 128;
+
+    const ggml_type type_a;
+    const ggml_type type_rot;
+    const int64_t k;
+    const int64_t n;
+    const int64_t m;       // rows of b (no ids) or tokens (ids)
+    const int n_exp;       // experts of a (1 = 2D)
+    const int n_used;      // 0 = no ids
+    const bool bcast;      // ids: one b row per token, as for the gate and up experts
+    const ggml_prec prec;  // src1 precision
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_a, type_rot, k, n, m, n_exp, n_used, bcast, prec);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT_HAD);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // 4.8e-7 is the bound of the 6 fp16 roundings of the ExLlamaV3 path; larger F16 batches run the F32 kernel
+    double max_nmse_err() override {
+        const bool fp16_kernel = prec == GGML_PREC_F16 && m <= 8 && (n_used > 0 || m > 1);
+        return fp16_kernel ? 4.8e-7 : 1e-9;
+    }
+
+    // the whole output within the limit, and every row within 10x of it: one input row is much larger than the others
+    double err(const float * a, const float * b, size_t n_all) override {
+        const size_t half = n_all/2;
+        double res = 0.0;
+        for (const float * ref : { b + half, b }) {
+            res = std::max(res, nmse(a, ref, half));
+            for (size_t i = 0; i < half; i += n) {
+                res = std::max(res, nmse(a + i, ref + i, n)/10.0);
+            }
+        }
+        return res;
+    }
+
+    test_mul_mat_had(ggml_type type_a, ggml_type type_rot, int64_t k, int64_t n, int64_t m, int n_exp, int n_used, bool bcast, ggml_prec prec)
+        : type_a(type_a), type_rot(type_rot), k(k), n(n), m(m), n_exp(n_exp), n_used(n_used), bcast(bcast), prec(prec) {
+        GGML_ASSERT(ggml_is_exl3(type_a) && (n_used > 0 || (n_exp == 1 && !bcast)));
+    }
+
+    ggml_tensor * hadamard(ggml_context * ctx, ggml_tensor * hm, ggml_tensor * cur) {
+        ggml_tensor * res = ggml_mul_mat(ctx, hm, ggml_reshape_2d(ctx, cur, had, ggml_nelements(cur)/had));
+        return ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, n, n_exp);
+        ggml_set_name(a, "a");
+        // EXL3 has no row API, initialize_tensors() decodes the weight for the composite
+        ggml_tensor * af = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n_exp);
+        ggml_set_name(af, "a_f32");
+        ggml_tensor * rot_in = ggml_new_tensor_2d(ctx, type_rot, k, n_exp);
+        ggml_set_name(rot_in, "rot_in");
+        ggml_tensor * rot_out = ggml_new_tensor_2d(ctx, type_rot, n, n_exp);
+        ggml_set_name(rot_out, "rot_out");
+        ggml_tensor * hm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, had, had);
+        ggml_set_name(hm, "hadamard");
+
+        ggml_tensor * ids = nullptr;
+        ggml_tensor * b;
+        if (n_used > 0) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, m);
+            ggml_set_name(ids, "ids");
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, bcast ? 1 : n_used, m);
+        } else {
+            b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        }
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat_had(ctx, a, b, rot_in, rot_out, ids, had);
+        ggml_set_name(out, "out_had");
+        GGML_ASSERT(ggml_prec_set_src(out, prec, 1));
+
+        ggml_tensor * rin  = ggml_cast(ctx, rot_in, GGML_TYPE_F32);
+        ggml_tensor * rout = ggml_cast(ctx, rot_out, GGML_TYPE_F32);
+        ggml_tensor * ref;
+        if (ids) {
+            ggml_tensor * ids_1d  = ggml_reshape_1d(ctx, ids, n_used*m);
+            ggml_tensor * rin_sel = ggml_reshape_3d(ctx, ggml_get_rows(ctx, rin, ids_1d), k, n_used, m);
+            ggml_tensor * x = ggml_mul(ctx, bcast ? ggml_repeat(ctx, b, rin_sel) : b, rin_sel);
+            ref = ggml_mul_mat_id(ctx, af, hadamard(ctx, hm, x), ids);
+            ref = ggml_mul(ctx, hadamard(ctx, hm, ref), ggml_reshape_3d(ctx, ggml_get_rows(ctx, rout, ids_1d), n, n_used, m));
+        } else {
+            ref = ggml_mul_mat(ctx, af, hadamard(ctx, hm, ggml_mul(ctx, b, rin)));
+            ref = ggml_mul(ctx, hadamard(ctx, hm, ref), rout);
+        }
+        ggml_set_name(ref, "out_ref");
+
+        out = ggml_concat(ctx, out, ref, 3);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(std::random_device{}());
+
+        for (const char * name : { "rot_in", "rot_out", "b" }) {
+            init_tensor_uniform(ggml_get_tensor(ctx, name));
+        }
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        std::vector<float> row(k);
+        for (float & v : row) {
+            v = 1e4f*std::normal_distribution<float>()(rng);
+        }
+        ggml_backend_tensor_set(b, row.data(), ggml_nbytes(b) - k*sizeof(float), k*sizeof(float));
+
+        std::vector<float> h(had*had);
+        for (int r = 0; r < had; r++) {
+            for (int i = 0; i < had; i++) {
+                int pop = 0;
+                for (int v = r & i; v; v >>= 1) {
+                    pop += v & 1;
+                }
+                h[r*had + i] = (pop % 2 ? -1.0f : 1.0f) / sqrtf((float) had);
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "hadamard"), h.data(), 0, h.size()*sizeof(float));
+
+        if (n_used > 0) {
+            std::vector<int32_t> perm(n_exp);
+            std::iota(perm.begin(), perm.end(), 0);
+            std::vector<int32_t> ids;
+            for (int64_t t = 0; t < m; t++) {
+                std::shuffle(perm.begin(), perm.end(), rng);
+                ids.insert(ids.end(), perm.begin(), perm.begin() + n_used);
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), ids.data(), 0, ids.size()*sizeof(int32_t));
+        }
+
+        // random trellis bytes, and their decoded values for the composite
+        ggml_tensor * a  = ggml_get_tensor(ctx, "a");
+        ggml_tensor * af = ggml_get_tensor(ctx, "a_f32");
+        std::vector<uint8_t> bytes(ggml_nbytes(a));
+        for (auto & v : bytes) {
+            v = (uint8_t) rng();
+        }
+        ggml_backend_tensor_set(a, bytes.data(), 0, bytes.size());
+        std::vector<ggml_fp16_t> raw(128*k);
+        std::vector<float> rawf(128*k);
+        for (int64_t g = 0; g < n_exp*n/128; g++) {
+            ggml_exl3_decode_group(type_a, bytes.data() + g*128*a->nb[1], k, raw.data());
+            ggml_fp16_to_fp32_row(raw.data(), rawf.data(), 128*k);
+            ggml_backend_tensor_set(af, rawf.data(), g*128*af->nb[1], rawf.size()*sizeof(float));
+        }
+    }
+};
+
+static void add_mul_mat_had_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    const std::array<int64_t, 2> shapes[] = { {4096, 2048}, {2048, 4096}, {256, 384} };
+    for (ggml_type t : { GGML_TYPE_EXL3_M2H, GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6 }) {
+        for (const auto & s : shapes) {
+            for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_F16 }) {
+                for (int m : { 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 64 }) {
+                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 1, 0, false, prec));  // ordinary
+                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 16, 8, false, prec)); // down
+                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 16, 8, true, prec));  // gate, up
+                }
+            }
+        }
+    }
+}
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -9661,6 +9835,8 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
+
+    add_mul_mat_had_cases(test_cases);
 
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
