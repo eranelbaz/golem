@@ -431,7 +431,11 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_MXFP8   = 43, // MXFP8 (E4M3, E8M0 scale), gather-only
-        GGML_TYPE_COUNT   = 44,
+        // EXL3 trellis types with the mul1 codebook. The ids are ranma.cpp's; the ids in between are unsupported.
+        GGML_TYPE_EXL3_M5  = 260, // 5 bits
+        GGML_TYPE_EXL3_M6  = 261, // 6 bits
+        GGML_TYPE_EXL3_M2H = 265, // 2.5 bits
+        GGML_TYPE_COUNT    = 266,
     };
 
     // [TAG_GGML_PREC]
@@ -776,6 +780,10 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+
+    // EXL3 weights are decoded in groups of 128 rows (output channels): dst is [128][k]
+    GGML_API bool    ggml_is_exl3(enum ggml_type type);
+    GGML_API void    ggml_exl3_decode_group(enum ggml_type type, const void * group, int64_t k, ggml_fp16_t * dst);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

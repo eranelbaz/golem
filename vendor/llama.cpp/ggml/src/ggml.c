@@ -776,6 +776,25 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mxfp8,
         .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp8_ref,
     },
+    // no to_float: a row cannot be decoded without the rest of its tiles
+    [GGML_TYPE_EXL3_M5] = {
+        .type_name                = "exl3_m5",
+        .blck_size                = 128,
+        .type_size                = 80,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_EXL3_M6] = {
+        .type_name                = "exl3_m6",
+        .blck_size                = 128,
+        .type_size                = 96,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_EXL3_M2H] = {
+        .type_name                = "exl3_m2h",
+        .blck_size                = 128,
+        .type_size                = 40,
+        .is_quantized             = true,
+    },
     [GGML_TYPE_NVFP4] = {
         .type_name                = "nvfp4",
         .blck_size                = QK_NVFP4,
