@@ -5534,7 +5534,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     if (op->op == GGML_OP_MUL_MAT_HAD) {
         return ggml_cuda_mul_mat_had_supported(op, ggml_cuda_info().devices[dev_ctx->device].warp_size);
     }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
+    const bool is_view = op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
+    for (int i = 0; i < GGML_MAX_SRC && !is_view; i++) {
         if (op->src[i] && ggml_is_exl3(op->src[i]->type)) {
             return false;
         }

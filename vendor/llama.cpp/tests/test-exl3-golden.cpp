@@ -243,6 +243,12 @@ struct slot_test {
                 n_fail++;
             }
         };
+        {
+            ggml_context_ptr ctx = new_context();
+            ggml_tensor * t_w = ggml_new_tensor_2d(ctx.get(), type, DIM, DIM);
+            ggml_tensor * view = ggml_view_2d(ctx.get(), t_w, DIM, 128, t_w->nb[1], 0);
+            check(ggml_backend_supports_op(backend, view), "view of a weight not supported, rows", 128);
+        }
         std::normal_distribution<float> normal;
         for (int n_tokens : { 1, 2, 8, 9, 64 }) {
             std::vector<float> x(DIM*N_USED*n_tokens);
