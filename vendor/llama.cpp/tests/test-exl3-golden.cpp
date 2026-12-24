@@ -290,9 +290,19 @@ int main(int argc, char ** argv) {
         return 1;
     }
     int n_fail = test_codebook();
-    ggml_backend_ptr backend(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
-    for (ggml_type t : { GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6, GGML_TYPE_EXL3_M2H }) {
-        n_fail += slot_test(backend.get(), t).run_all();
+    std::vector<ggml_backend_ptr> backends;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        backends.emplace_back(ggml_backend_dev_init(ggml_backend_dev_get(i), nullptr));
+    }
+    ggml_backend_reg_t hip = ggml_backend_reg_by_name("ROCm");
+    if (hip && ggml_backend_reg_dev_count(hip) == 0) {
+        fprintf(stderr, "HIP build without a GPU device\n");
+        return 1;
+    }
+    for (const auto & backend : backends) {
+        for (ggml_type t : { GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6, GGML_TYPE_EXL3_M2H }) {
+            n_fail += slot_test(backend.get(), t).run_all();
+        }
     }
     for (int i = 1; i < argc; ++i) {
         int n_files = 0;
@@ -307,7 +317,10 @@ int main(int argc, char ** argv) {
             }
             const int failed = test_decode(g);
             printf("%s: %s %s\n", g.name.c_str(), ggml_type_name(g.type), failed ? "FAIL" : "OK");
-            n_fail += failed + test_op(backend.get(), g);
+            n_fail += failed;
+            for (const auto & backend : backends) {
+                n_fail += test_op(backend.get(), g);
+            }
             n_files++;
         }
         if (n_files == 0) {

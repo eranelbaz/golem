@@ -1455,6 +1455,10 @@ struct ggml_backend_cuda_context {
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
 
+    // MUL_MAT_HAD
+    int     * mmh_tickets[GGML_CUDA_MAX_STREAMS] = {}; // zero between ops
+    int32_t * mmh_err = nullptr; // pinned host words: [0] invalid expert id, [1] invalid slot
+
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
