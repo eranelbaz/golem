@@ -18,7 +18,7 @@ Supported models:
 | [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `qwen35moe` | experimental |
 | [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | target, measured |
 
-## Target hardware
+## My hardware
 
 Road-tested on one machine; smaller configs work, larger ones just add headroom:
 
@@ -39,20 +39,23 @@ Measured results and the method are in [`BENCHMARKS.md`](BENCHMARKS.md). Run
 
 ## Requirements
 
-| | |
+| Component | Requirement |
 |---|---|
 | OS | Linux only (`golem-llama-sys` refuses to build elsewhere) |
 | GPU | AMD with ROCm/HIP, ROCm ≥ 7.2.4 (advisory pin in `engine/llama-cpp.lock`) |
 | Toolchain | Rust ≥ 1.99 (`rust-toolchain.toml` pins 1.99.1 under rustup), cmake, a C++ compiler, OpenMP (libgomp), libclang (bindgen) |
 | Tools | [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) CLI for pulling models; `cargo-nextest` for the tests |
-| VRAM / RAM | Tested at 24 GiB VRAM / 96 GB RAM; experts that fit neither stream from SSD |
-| Disk | Fast NVMe; GLM-5.3-Flash UD-IQ4_XS is 100+ GiB, DeepSeek-V4.1-Flash UD-IQ2_XXS ≈ 280 GiB |
 
-Sizing against the target (reference quant UD-Q4_K_XL, MB = 10⁶ bytes):
-GLM-5.3-Flash experts are 42 layers × 288 experts × (4.7 + 4.7 + 5.8) MB
-≈ 184 GB ≈ 171 GiB, more than 24 GiB VRAM + 93 GiB RAM = 117 GiB, so the cold
-set is read from SSD.
-After downloading, `golem plan` reports whether a given context fits.
+No minimum VRAM or RAM is required: experts that do not fit in VRAM or RAM
+are streamed from disk. After downloading, `golem plan` reports how a given
+context is laid out on your machine.
+
+### More hardware and models
+
+Support for more GPUs, platforms and models is welcome. Open a PR: for a new
+GPU, set `GOLEM_LLAMA_SYS_AMDGPU_TARGET` and add a benchmark row to
+[`BENCHMARKS.md`](BENCHMARKS.md); for a new model, add it to the model table
+with its status.
 
 **Not supported yet:** NVIDIA/CUDA, macOS, Windows. Linux only for now: the
 substrate link table, `O_DIRECT`/`posix_fadvise` expert streaming and the ROCm
@@ -82,13 +85,13 @@ cargo build --release                        # release build → target/release/
 
 # 1. Pull the model from Hugging Face (example: unsloth dynamic UD-IQ4_XS)
 hf download unsloth/GLM-5.3-Flash-GGUF \
-  --include "UD-IQ4_XS/*" --local-dir ~/models/glm-5.3-flash-ud-iq4-xs
+  --include "UD-IQ4_XS/*" --local-dir <model-dir>
 
 # 2. Plan memory (exit 2 = does not fit; run from the repo root)
-target/release/golem plan ~/models/glm-5.3-flash-ud-iq4-xs/UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf --ctx 32768
+target/release/golem plan <model-dir>/UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf --ctx 32768
 
 # 3. Serve
-target/release/golem serve ~/models/glm-5.3-flash-ud-iq4-xs/UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf \
+target/release/golem serve <model-dir>/UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf \
   --port 8080 --ctx 32768 --n-predict 4096 --prefill-stream
 ```
 
@@ -104,50 +107,38 @@ serve its first shard. Until the hybrid snapshot restore is fixed, serve with
 
 ### Several models, one endpoint
 
-`[models.<name>]` tables in `golem.toml` add served models. Each lists in
-`/v1/models`; a request's `model` picks one. At most one is loaded: a
-request naming another waits while the loaded one is dropped and the other
-loads (warm-start scores are kept per model). Sampling stays with the
-client.
+Add `[models.<name>]` tables to `golem.toml`. Each one is listed in `/v1/models`, and the request's `model` field picks which one runs.
+
+Only one model is loaded at a time. A request for a different model waits, the loaded model is unloaded, and the requested one loads.
 
 ```toml
-model = "~/models/glm/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf"
+model = "<path-to>/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf"
 model_name = "glm-5.3-flash"
-idle_unload_min = 30   # unload after 30 min without a request; 0/unset keeps it
+idle_unload_min = 30   # unload after 30 idle minutes; 0/unset keeps it loaded
 
 [models."deepseek-v4.1-flash"]
-path = "~/models/ds/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
+path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
 snapshot_ram_gib = 0   # any engine key here overrides golem.toml for this model
 ```
 
-There is no default model: every request must name a served one, and a
-missing or unknown `model` is refused with the served names, loading nothing.
-`model_name` only names the top-level `model` path. `/health` reports the
-loaded model, or `null` when none is. With `idle_unload_min` set, or without
-a top-level `model`, `serve` starts with nothing loaded (`/health` → `idle`)
-and the first request loads its model (`/health` reports `null` while it
-loads); with `idle_unload_min` the model is unloaded again after that many
-idle minutes (only with every slot free and nothing queued, so any `parallel`
-works). The state-snapshot arena (§7.1) stays in RAM while idle (mlocked,
-reported in `golem_locked_ram_bytes`; ≈ 4 GiB at GLM-5.3-Flash 100k ctx) and the
-next load of the same model reuses it, so a returning chat restores its prefix
-instead of re-prefilling. That RAM is held until the next load, shutdown, or
-`snapshot_idle_release_min` (`golem.toml` key or `--snapshot-idle-release-min`)
-minutes after the unload, whichever comes first; 0/unset never releases on a
-timer, and `snapshot_ram_gib = 0` keeps nothing. The cache is dropped instead of
-reused when another model loads, when any shard's size, inode, mtime or ctime
-changed, or when the arena size, `n_ctx`, KV cache types or `parallel` differ.
-Caveat: a replacement GGUF of the same shape that keeps every stamp field
-(same inode, size, mtime and ctime) is not detected. Peak RAM during the reload
-(GLM-5.3-Flash UD-IQ3_XXS, 100k ctx): parked arena ≈ 4.0 GiB + `ram_experts_gib`
-pool 50 GiB + KV ≈ 2.0 GiB (19,712 B × 100k + 145.56 MiB) ≈ 56 GiB of 93 GiB RAM;
-the parked arena is host-only, so the 24 GiB VRAM is unaffected.
-Snapshot counters restart at zero with each load.
-With `coresident = true` (top level) the models stay loaded together and a switch costs no load; it is refused with `ram_experts_gib`/`cpu_moe_layers` (one pooled session per process), and a failed load drops the others and retries once. Each model gets its own `golem optimize` profile. `parallel` applies to every model; a request for another
-model waits (strict arrival order) until the running turns finish, then the
-model swaps; several models, idle unload or no top-level `model` need no
-`timing_csv`/`routing_trace`, and all models must agree on setting `ram_experts_gib`/`cpu_moe_layers`. Engine
-flags and `GOLEM_*` env apply to every model and beat per-model keys.
+**Loading**
+
+- A request must name a served model. A missing or unknown name is refused with the list of served names, and nothing loads.
+- `/health` shows the loaded model, or `null` when none is loaded.
+- With `idle_unload_min` set, or with no top-level `model`, `serve` starts empty and the first request loads its model.
+- Idle unload only happens when all slots are free and nothing is queued.
+
+**Snapshots** (the state-snapshot arena, §7.1)
+
+- The arena stays in RAM after unload, so the next load of the same model restores a returning chat's prefix.
+- It is freed after `snapshot_idle_release_min` minutes, at shutdown, or at the next load. `snapshot_ram_gib = 0` keeps nothing.
+- It is discarded when another model loads, when a shard's size, inode, mtime or ctime changes, or when the arena size, `n_ctx`, KV cache types or `parallel` change.
+- Caveat: a replacement GGUF that keeps all four stamps is not detected.
+
+**Other**
+
+- `coresident = true` (top level) keeps models loaded together, so switching costs nothing. It is refused with `ram_experts_gib` or `cpu_moe_layers`.
+- `parallel` applies to all models. Engine flags and `GOLEM_*` env vars apply to all models and override per-model keys.
 
 Anthropic clients:
 
@@ -166,32 +157,24 @@ prompt and tool schemas, so `--ctx` must exceed that plus the conversation.
 
 ## Reasoning control
 
-Reasoning (thinking) output can be turned off per request:
+Turn reasoning (thinking) off per request:
 
-- OpenAI protocol (`/v1/chat/completions`): `"reasoning_effort": "none"`.
-- Anthropic protocol (`/v1/messages`): `"thinking": {"type": "disabled"}`.
+| Protocol | Endpoint | Setting |
+|---|---|---|
+| OpenAI | `/v1/chat/completions` | `"reasoning_effort": "none"` |
+| Anthropic | `/v1/messages` | `"thinking": {"type": "disabled"}` |
 
-The GLM-5.3-Flash template has no `enable_thinking` switch, so no-think is
-rendered as the template's own empty-think prefill (`<think></think>`): the
-model emits content directly, with no reasoning tokens.
+Accepted values are case-sensitive:
 
-Honoured `reasoning_effort` values are exactly `low`, `high` and `none`
-(case-sensitive); `thinking.type` accepts `enabled`, `adaptive` and
-`disabled`. Unknown values of any type are rejected with a 400, never
-silently mapped to the maximum effort. Omitting the field keeps the
-template default (`max`). Combining `thinking: disabled` with
-`output_config.effort` is a 400 conflict; `output_config.effort: "max"`
-maps to the template default.
+- `reasoning_effort`: `low`, `high`, `none`
+- `thinking.type`: `enabled`, `adaptive`, `disabled`
 
-## Research: gate weights and weak-gate misses
+Any other value is rejected with a 400. It is never silently mapped to the maximum effort. Leaving the field out uses the template default, `max`.
 
-Opt-in, off by default (design: `docs/tech-design.md`, "Weak-gate miss policy").
+- Don't combine `thinking: disabled` with `output_config.effort`. That is a 400 conflict.
+- `output_config.effort: "max"` is the template default.
 
-- `golem run --routing-trace FILE` records each routed expert's normalized gate weight and tier (`id:weight:tier`); `cargo xtask gate-miss --model <shard-1.gguf> [--base-tps N] FILE...` reports weight by rank and the miss bytes saved per threshold.
-- `--miss-policy drop|substitute --miss-threshold W` (needs `--ram-experts-gib`) skips decode misses whose gate weight is below `W`: `drop` renormalizes the kept weights, `substitute` uses the resident expert with the highest router probability.
-- `--kld-dump FILE` / `--kld-force FILE` (with `--ignore-eos`) dump logits and teacher-force a baseline's tokens; `cargo xtask kld base.gkld policy.gkld` prints mean/p99 KLD and top-1 agreement. `scripts/m81-kld.sh` runs a prompt set end to end.
-
-GLM-5.3-Flash UD-IQ3_XXS, 4 prompts x 256 tokens, decode tok/s vs 6.29 baseline: substitute at `W` = 0.10 gives +50% with mean KLD 0.089 and 92% top-1 agreement; drop at 0.10 gives +49.5% at KLD 0.156 (90%). Quality falls off quickly above 0.15.
+GLM-5.3-Flash's template has no `enable_thinking` switch. Turning thinking off renders the template's empty-think prefill (`<think></think>`), so the model answers with no reasoning tokens.
 
 ## Repository layout
 
