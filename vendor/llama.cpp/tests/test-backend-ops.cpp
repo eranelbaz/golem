@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1575,7 +1576,7 @@ struct test_case {
         static const size_t graph_nodes = 8192;
 
         ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead_custom(graph_nodes, false),
+            /* .mem_size = */ ggml_tensor_overhead()*1024 + ggml_graph_overhead_custom(graph_nodes, false),
             /* .mem_base = */ NULL,
             /* .no_alloc = */ true,
         };
@@ -5867,6 +5868,108 @@ struct test_mul_mat_had : public test_case {
             ggml_exl3_decode_group(type_a, bytes.data() + g*128*a->nb[1], k, raw.data());
             ggml_fp16_to_fp32_row(raw.data(), rawf.data(), 128*k);
             ggml_backend_tensor_set(af, rawf.data(), g*128*af->nb[1], rawf.size()*sizeof(float));
+        }
+    }
+};
+
+// Decode speed of EXL3 weights (ggml_mul_mat_had) against block quants (ggml_mul_mat), one token. The weights are random
+// bytes: only the time counts.
+struct test_decode_perf : public test_case {
+    // y = W x or, with ids, W[ids] x
+    ggml_tensor * mul_mat(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) {
+        if (!ggml_is_exl3(w->type)) {
+            return ids ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x);
+        }
+        ggml_tensor *& rot_in  = rotations[w].first;
+        ggml_tensor *& rot_out = rotations[w].second;
+        if (rot_in == nullptr) {
+            rot_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, w->ne[0], w->ne[2]);
+            rot_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, w->ne[1], w->ne[2]);
+        }
+        return ggml_mul_mat_had(ctx, w, x, rot_in, rot_out, ids, 128);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<uint32_t> bytes(4*1024*1024);
+        for (uint32_t & v : bytes) {
+            v = rng();
+        }
+        const size_t chunk = bytes.size()*sizeof(uint32_t);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->type == GGML_TYPE_I32) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            for (size_t offs = 0; offs < ggml_nbytes(t); offs += chunk) {
+                ggml_backend_tensor_set(t, bytes.data(), offs, std::min(chunk, ggml_nbytes(t) - offs));
+            }
+        }
+        reinit_perf_iter(ctx);
+    }
+
+    std::mt19937 rng{0};
+    std::map<ggml_tensor *, std::pair<ggml_tensor *, ggml_tensor *>> rotations;
+};
+
+struct test_mul_mat_decode : public test_decode_perf {
+    const ggml_type type;
+    const int64_t k;
+    const int64_t n;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_DECODE"; }
+    std::string vars() override { return VARS_TO_STR3(type, k, n); }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2*k*n; }
+
+    test_mul_mat_decode(ggml_type type, int64_t k, int64_t n) : type(type), k(k), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, n), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1), nullptr);
+    }
+};
+
+// the routed experts of a whole decode step of GLM-5.3-Flash: 42 layers, 8 of 288 experts, gate and up -> GLU -> down.
+// All layers use the experts of one weight set; the reported time is that of the 42 layers.
+struct test_moe_ffn_decode : public test_decode_perf {
+    static constexpr int n_layer = 42, n_exp = 288, n_used = 8, n_embd = 4096, n_ff = 2048;
+
+    const ggml_type type_gate_up;
+    const ggml_type type_down;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_FFN_DECODE"; }
+    std::string vars() override { return VARS_TO_STR2(type_gate_up, type_down); }
+    // eval_perf() repeats the last node up to 100 GFLOP: this keeps it at one
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 200'000'000'000; }
+
+    test_moe_ffn_decode(ggml_type type_gate_up, ggml_type type_down) : type_gate_up(type_gate_up), type_down(type_down) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type_gate_up, n_embd, n_ff, n_exp);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type_gate_up, n_embd, n_ff, n_exp);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_exp);
+        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, 1);
+        for (int il = 0; il < n_layer; il++) {
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+            ggml_tensor * u = mul_mat(ctx, up, cur, ids);
+            ggml_tensor * g = mul_mat(ctx, gate, cur, ids);
+            cur = mul_mat(ctx, down, ggml_swiglu_split(ctx, g, u), ids);
+            if (il < n_layer - 1) {
+                cur = ggml_view_3d(ctx, cur, n_embd, 1, 1, cur->nb[1], cur->nb[2], 0);
+            }
+        }
+        return cur;
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        std::vector<int32_t> ids(n_exp);
+        std::iota(ids.begin(), ids.end(), 0);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::shuffle(ids.begin(), ids.end(), rng);
+                ggml_backend_tensor_set(t, ids.data(), 0, n_used*sizeof(int32_t));
+            }
         }
     }
 };
@@ -12267,6 +12370,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // GLM-5.3-Flash decode: EXL3 2.5bpw against the types of UD-IQ3_XXS
+    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_EXL3_M2H, GGML_TYPE_EXL3_M2H));
+    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S));
+    const struct { int64_t k, n; ggml_type exl3, gguf; } decode_weights[] = {
+        {  4096,   8192, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // KDA q, k, v
+        {  8192,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // KDA output
+        { 16384,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // MLA output
+        {  4096,   2048, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // shared experts gate, up
+        {  2048,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // shared experts down
+        {  4096,  12288, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // dense FFN gate, up
+        { 12288,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // dense FFN down
+        {  4096,   1536, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // MLA q_a
+        {  1536,  16384, GGML_TYPE_EXL3_M5, GGML_TYPE_Q8_0 }, // MLA q_b
+        {  4096,    512, GGML_TYPE_EXL3_M5, GGML_TYPE_Q8_0 }, // MLA kv_a
+        {  1536,   4096, GGML_TYPE_EXL3_M6, GGML_TYPE_Q8_0 }, // indexer q_b
+        {  4096, 154880, GGML_TYPE_EXL3_M6, GGML_TYPE_Q6_K }, // output
+    };
+    for (const auto & w : decode_weights) {
+        test_cases.emplace_back(new test_mul_mat_decode(w.exl3, w.k, w.n));
+        test_cases.emplace_back(new test_mul_mat_decode(w.gguf, w.k, w.n));
+    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
