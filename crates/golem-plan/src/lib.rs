@@ -582,11 +582,17 @@ impl WsModel {
 
 /// Scratch of the largest EXL3 expert matmul: the rotated input as F32, one
 /// row per routed (token, expert), plus the device pool's 5% margin. Target,
-/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B.
-fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
+/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B. The op measured
+/// 289,406,976 B there and 564,133,888 B at 4096 (RX 7900 XTX): up to 7.5 MB
+/// more for its routing table, 2 MiB rounding and first use, hence the 8 MiB.
+#[must_use]
+pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
+    if m.exl3_k_max == 0 {
+        return 0;
+    }
     let rows = u64::from(ubatch) * u64::from(m.top_k);
     let bytes = rows * u64::from(m.exl3_k_max) * 4;
-    (bytes * 21).div_ceil(20)
+    (bytes * 21).div_ceil(20) + (8 << 20)
 }
 
 /// Fitted on RX 7900 XTX, GLM-5.3-Flash UD-IQ3_XXS, flash attention on, KV
@@ -1187,7 +1193,7 @@ mod tests {
             exl3_k_max: 4096,
             ..glm()
         };
-        for (ubatch, scratch) in [(2048, 281_857_229), (4096, 563_714_458)] {
+        for (ubatch, scratch) in [(2048, 290_245_837), (4096, 572_103_066)] {
             let i = PlanInput {
                 prefill_ubatch: ubatch,
                 ..PlanInput::default()

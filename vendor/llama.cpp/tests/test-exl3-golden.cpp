@@ -290,6 +290,37 @@ struct slot_test {
     }
 };
 
+// Device memory an expert matmul of the GLM-5.3-Flash shape takes beyond its tensors, against what
+// golem-plan reserves for it (exl3_scratch_bytes): F32 rotated input per routed row, plus 5% and 8 MiB.
+static int test_scratch(ggml_backend_dev_t dev, int64_t n_tokens) {
+    const int64_t K = 4096, N = 2048, n_expert = 8;
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    ggml_context_ptr ctx = new_context();
+    ggml_tensor * w       = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_EXL3_M2H, K, N, n_expert);
+    ggml_tensor * x       = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, K, 1, n_tokens);
+    ggml_tensor * ids     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert, n_tokens);
+    ggml_tensor * rot_in  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, K, n_expert);
+    ggml_tensor * rot_out = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, N, n_expert);
+    ggml_tensor * out     = ggml_mul_mat_had(ctx.get(), w, x, rot_in, rot_out, ids, 128);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    ggml_backend_buffer_clear(buf.get(), 0);
+    std::vector<int32_t> rows(n_expert*n_tokens);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        rows[i] = i % n_expert;
+    }
+    ggml_backend_tensor_set(ids, rows.data(), 0, ggml_nbytes(ids));
+
+    size_t before, after, total;
+    ggml_backend_dev_memory(dev, &before, &total);
+    compute(backend.get(), ctx.get(), out);
+    ggml_backend_dev_memory(dev, &after, &total);
+    const int64_t used    = (int64_t) before - (int64_t) after;
+    const int64_t planned = n_tokens*n_expert*K*4*21/20 + (8 << 20);
+    const bool ok = used > 0 && used <= planned;
+    printf("scratch: %d tokens: %lld B used, %lld B planned %s\n", (int) n_tokens, (long long) used, (long long) planned, ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s GOLDEN_DIR...\n", argv[0]);
@@ -308,6 +339,11 @@ int main(int argc, char ** argv) {
     for (const auto & backend : backends) {
         for (ggml_type t : { GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6, GGML_TYPE_EXL3_M2H }) {
             n_fail += slot_test(backend.get(), t).run_all();
+        }
+    }
+    if (hip) {
+        for (int64_t n_tokens : { 2048, 4096 }) {
+            n_fail += test_scratch(ggml_backend_reg_dev_get(hip, 0), n_tokens);
         }
     }
     for (int i = 1; i < argc; ++i) {
