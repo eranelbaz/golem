@@ -512,15 +512,24 @@ fn walk_table(r: &mut (impl Read + Seek), n_tensors: u64) -> Result<Vec<TensorEn
     let mut out = Vec::new();
     for _ in 0..n_tensors {
         let name = read_string(r)?;
-        let n_dims = read_u32(r)?;
-        if n_dims == 0 || n_dims > 3 {
+        let mut n_dims = read_u32(r)?;
+        if n_dims == 0 || n_dims > 4 {
             return Err(Error::Invalid(format!(
-                "tensor {name}: unsupported rank {n_dims} (expected 1..=3)"
+                "tensor {name}: unsupported rank {n_dims} (expected 1..=4)"
             )));
         }
         let mut dims = [0u64; 3];
         for d in dims.iter_mut().take(n_dims as usize) {
             *d = read_u64(r)?;
+        }
+        if n_dims == 4 {
+            let last = read_u64(r)?;
+            if last != 1 {
+                return Err(Error::Invalid(format!(
+                    "tensor {name}: unsupported fourth dimension {last} (expected 1)"
+                )));
+            }
+            n_dims = 3;
         }
         let ggml_type = read_u32(r)?;
         let offset = read_u64(r)?;
@@ -720,8 +729,8 @@ pub fn data_section_offset(r: &mut (impl Read + Seek)) -> Result<u64, Error> {
 /// first.
 ///
 /// # Errors
-/// GGUF parse failures, or a tensor with rank outside 1..=3 (the table is
-/// projected onto three dims).
+/// GGUF parse failures, or a tensor with rank outside 1..=4 or a fourth
+/// dimension other than 1 (the table is projected onto three dims).
 pub fn tensor_entries(r: &mut (impl Read + Seek)) -> Result<Vec<TensorEntry>, Error> {
     r.rewind().map_err(short_read)?;
     let (_, n_tensors, n_kv) = read_header(r)?;
@@ -1160,8 +1169,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tensor_walk_rejects_rank_4() {
+    fn rank_4_entries(last: u64) -> Result<Vec<TensorEntry>, Error> {
         let mut b = sample_gguf(32);
         // Drop the tensor row (name-len prefix .. offset) and re-append it as 4-dim.
         let row_len = 8 + 4 + 4 + 8 + 8 + 4 + 8; // len + "w.gt" + n_dims + 2 dims + type + offset
@@ -1169,13 +1177,19 @@ mod tests {
         b.extend_from_slice(4u64.to_le_bytes().as_slice());
         b.extend_from_slice(b"w.gt");
         b.extend_from_slice(&4u32.to_le_bytes());
-        for _ in 0..4 {
-            b.extend_from_slice(&8u64.to_le_bytes());
+        for d in [8, 8, 8, last] {
+            b.extend_from_slice(&d.to_le_bytes());
         }
         b.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
         b.extend_from_slice(&0u64.to_le_bytes());
-        let mut cur = std::io::Cursor::new(&b);
-        assert!(tensor_entries(&mut cur).is_err());
+        tensor_entries(&mut std::io::Cursor::new(&b))
+    }
+
+    #[test]
+    fn tensor_walk_drops_a_fourth_dimension_of_one() {
+        assert!(rank_4_entries(8).is_err());
+        let t = &rank_4_entries(1).unwrap()[0];
+        assert_eq!((t.n_dims, t.dims), (3, [8, 8, 8]));
     }
 
     #[test]
