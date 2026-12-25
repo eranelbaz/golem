@@ -899,16 +899,24 @@ impl Session {
                 )));
             }
         }
-        if config.ram_experts_gib > 0 && model_facts(config)?.exl3_k_max > 0 {
+        let per_token;
+        let config = if (config.cpu_expert_math || config.prefill_stream)
+            && model_facts(config)?.exl3_k_max > 0
+        {
             if config.cpu_expert_math {
                 return Err(EngineError::InvalidConfig(
                     "cpu_expert_math does not support EXL3 experts".into(),
                 ));
             }
-            return Err(EngineError::InvalidConfig(
-                "ram_experts_gib: the RAM expert pool does not support EXL3 experts".into(),
-            ));
-        }
+            tracing::warn!("prefill_stream does not support EXL3 experts yet: off");
+            per_token = EngineConfig {
+                prefill_stream: false,
+                ..config.clone()
+            };
+            &per_token
+        } else {
+            config
+        };
         // P3 (§3.4): build the RAM expert pool + create the per-model ctx
         // BEFORE the model loads — the ctx must attach to the llama_model
         // before `llama_init_from_model` so its first `sched_reserve` sees

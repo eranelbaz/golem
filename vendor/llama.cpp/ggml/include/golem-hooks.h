@@ -60,6 +60,7 @@ extern "C" {
 struct ggml_backend_sched;
 struct ggml_backend_device;
 struct ggml_backend;
+struct ggml_tensor;
 struct golem_ctx;
 /* Opaque per-model hook context (state defined cpp-side in
  * ggml/src/golem-hook-context.hpp; shared by ggml-backend.cpp and the vendor
@@ -348,6 +349,14 @@ GOLEM_API uint64_t golem_slab_alloc_failures(golem_ctx_t ctx);
 /* Test seam (ABI v15; every seam is declared only under GOLEM_TEST_SUPPORT): the next n
  * slab (re)allocations fail as if out of VRAM. */
 GOLEM_API void golem_inject_slab_alloc_failure(golem_ctx_t ctx, int32_t n);
+/* Test seam (ABI v25): until cleared with GOLEM_PLANE_FAULT_NONE, every slab
+ * step of the plane (blk; kind 1 gate, 2 up, 3 down) uploads slot K for its
+ * first routed expert (BAD_SLOT) or finds no matmul to redirect (HIDDEN).
+ * Returns how often the previous fault fired. Call between computes. */
+#define GOLEM_PLANE_FAULT_NONE 0
+#define GOLEM_PLANE_FAULT_BAD_SLOT 1
+#define GOLEM_PLANE_FAULT_HIDDEN 2
+GOLEM_API int32_t golem_inject_plane_fault(golem_ctx_t ctx, int32_t fault, int32_t blk, int32_t kind);
 /* Test seam (ABI v21): the next victim-ring device allocation fails. */
 GOLEM_API void golem_inject_victim_ring_alloc_failure(golem_ctx_t ctx);
 /* Test seam (ABI v22): 1 when expert id of blk has an assigned device slab
@@ -573,6 +582,9 @@ GOLEM_API void golem_sched_set_ctx(struct ggml_backend_sched *sched, golem_ctx_t
 GOLEM_API void golem_sched_detach_ctx(struct ggml_backend_sched *sched);
 /* The ctx attached to `sched` (ABI v16); NULL for a NULL or unattached sched. */
 GOLEM_API golem_ctx_t golem_sched_get_ctx(struct ggml_backend_sched *sched);
+/* Whether node multiplies routed experts: MUL_MAT_ID, or MUL_MAT_HAD with expert
+ * ids. Both read the ids from src[2]. */
+GOLEM_API int32_t golem_is_expert_matmul(const struct ggml_tensor *node);
 /* golem_had_error_iface over every backend of `sched` (ABI v25): read and clear,
  * after a synchronize. */
 GOLEM_API int32_t golem_sched_take_compute_error(struct ggml_backend_sched *sched);

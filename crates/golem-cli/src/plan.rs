@@ -201,13 +201,18 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
         )
         .into());
     }
+    // EXL3 experts have no streamed prefill: the engine turns it off.
+    let stream = m.exl3_k_max == 0;
     let mut input = PlanInput {
         ctx,
         parallel,
-        prefill_ubatch: l
-            .get(args.prefill_ubatch, "prefill_ubatch", d.prefill_ubatch)?
-            .min(ctx),
-        prefill_stream: true,
+        prefill_ubatch: if stream {
+            l.get(args.prefill_ubatch, "prefill_ubatch", d.prefill_ubatch)?
+        } else {
+            d.batch_tokens
+        }
+        .min(ctx),
+        prefill_stream: stream,
         vram_experts: bytes(args.vram_experts_gib),
         experts: golem_plan::ExpertResidency::Pooled {
             ram_experts: bytes(ram_experts.map(|Gib(g)| g.floor())),

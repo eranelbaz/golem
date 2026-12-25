@@ -2808,7 +2808,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    if (!golem_is_expert_matmul(node) || node->src[0] != dst) {
         return false;
     }
 

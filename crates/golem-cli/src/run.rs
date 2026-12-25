@@ -480,6 +480,10 @@ pub fn engine_config(
     }
     let facts =
         golem_plan::ModelFacts::from_gguf_kv(model, config.cache_type_k, config.cache_type_v)?;
+    if config.prefill_stream && facts.exl3_k_max > 0 {
+        eprintln!("golem: prefill streaming does not support EXL3 experts yet: off");
+        config.prefill_stream = false;
+    }
     let (snap, pool) = fit_ram(&facts, ram_free, &config)?;
     if pool != config.ram_experts_gib {
         eprintln!(

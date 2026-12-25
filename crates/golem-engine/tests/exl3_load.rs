@@ -1,9 +1,8 @@
-//! EXL3 models load and decode with the RAM pool off, and unusable ones are
+//! EXL3 models load and decode with the RAM pool off (exl3_t3.rs has it on), and unusable ones are
 //! refused.
 mod common;
 
 use golem_engine::config::EngineConfig;
-use golem_engine::error::EngineError;
 use golem_engine::session::{ChatTurn, Session};
 use xtask::tiny_exl3::{Broken, cached_broken, cached_fixture};
 
@@ -62,34 +61,25 @@ fn refuses_dims_off_the_block() {
     refused(Broken::Dim);
 }
 
-fn pool_error(cpu_expert_math: bool) -> String {
-    let cfg = EngineConfig {
-        ram_experts_gib: 1,
-        cpu_expert_math,
-        ..config()
-    };
-    match Session::new(&cfg) {
-        Err(EngineError::InvalidConfig(e)) => e,
-        Err(e) => panic!("unexpected error: {e}"),
-        Ok(_) => panic!("EXL3 loaded with the pool"),
-    }
-}
-
-#[test]
-fn refuses_the_ram_pool() {
-    assert!(pool_error(false).contains("does not support EXL3"));
-}
-
 #[cfg(feature = "hip-tests")]
 mod hip {
     use super::*;
+    use golem_engine::error::EngineError;
 
     #[test]
     fn refuses_cpu_expert_math() {
-        assert_eq!(
-            pool_error(true),
-            "cpu_expert_math does not support EXL3 experts"
-        );
+        let cfg = EngineConfig {
+            ram_experts_gib: 1,
+            cpu_expert_math: true,
+            ..config()
+        };
+        match Session::new(&cfg) {
+            Err(EngineError::InvalidConfig(e)) => {
+                assert_eq!(e, "cpu_expert_math does not support EXL3 experts");
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("EXL3 loaded with CPU expert math"),
+        }
     }
 
     /// Experts in VRAM, and experts in host memory with their rotations in VRAM:
