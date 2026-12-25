@@ -23,7 +23,7 @@ sys.path.insert(0, GGUF_PY)
 
 import gguf  # noqa: E402
 
-MOE_RE = re.compile(r"ffn_(up|down|gate|gate_up)_(ch|)exps")
+MOE_RE = re.compile(r"ffn_(up|down|gate|gate_up)_(ch|)exps\.weight$")
 BLK_RE = re.compile(r"blk\.(\d+)\.")
 SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
 CHUNK = 1024 * 1024
@@ -64,7 +64,7 @@ def main():
     readers = {f: gguf.GGUFReader(f) for f in files}
     first = files[0]
     arch = field_str(readers[first], "general.architecture")
-    if arch != EXPECT_ARCH:
+    if arch is None or arch.replace("-", "") != EXPECT_ARCH:
         sys.exit(f"GATE FAILED: arch is {arch!r}, expected {EXPECT_ARCH!r}")
     # Every shard that carries general.architecture must agree (GGUF continuation
     # shards legally omit it) — a mixed-in wrong-quant shard must not pass.

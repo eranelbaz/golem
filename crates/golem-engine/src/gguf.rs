@@ -94,7 +94,7 @@ pub struct GgufMetadata {
     pub version: u32,
     /// KV metadata records in file order.
     pub kvs: Vec<(String, GgufValue)>,
-    /// Tensor infos in file order.
+    /// Tensor infos in file order, shard by shard.
     pub tensors: Vec<TensorMeta>,
 }
 
@@ -183,10 +183,21 @@ pub struct TensorMeta {
     pub offset: u64,
 }
 
-/// Reads GGUF v3 metadata (header, KVs, tensor infos) from `path`.
+/// Reads GGUF v3 metadata from `path`: its KVs and the tensor infos of every
+/// shard of the model.
 ///
 /// Never maps tensor data — tensor `offset`s are recorded, not followed.
 pub fn read_metadata(path: &Path) -> Result<GgufMetadata, EngineError> {
+    let mut shards = raw_gguf::shards(path)?.into_iter();
+    let first = shards.next().unwrap_or_else(|| path.to_path_buf());
+    let mut metadata = read_file(&first)?;
+    for shard in shards {
+        metadata.tensors.extend(read_file(&shard)?.tensors);
+    }
+    Ok(metadata)
+}
+
+fn read_file(path: &Path) -> Result<GgufMetadata, EngineError> {
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
 
@@ -276,6 +287,39 @@ mod tests {
         let mut b = Vec::new();
         write_gguf(&mut b, &kvs, &tensors).unwrap();
         b
+    }
+
+    #[test]
+    fn reads_the_tensors_of_every_shard() {
+        let dir = std::env::temp_dir().join("golem-engine-gguf-split-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for no in 0..2u16 {
+            let kvs = [
+                GgufKv {
+                    key: "split.no".into(),
+                    value: XValue::U16(no),
+                },
+                GgufKv {
+                    key: "split.count".into(),
+                    value: XValue::U16(2),
+                },
+            ];
+            let tensors = [(
+                GgufTensorMeta {
+                    name: format!("t{no}"),
+                    dims: vec![2, 3],
+                    ggml_type: 0,
+                },
+                vec![0u8; 24],
+            )];
+            let mut b = Vec::new();
+            write_gguf(&mut b, &kvs, &tensors).unwrap();
+            std::fs::write(dir.join(format!("m-0000{}-of-00002.gguf", no + 1)), b).unwrap();
+        }
+        let m = read_metadata(&dir.join("m-00001-of-00002.gguf")).unwrap();
+        let names: Vec<_> = m.tensors.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["t0", "t1"]);
+        assert_eq!(m.kv_u64("split.no"), Some(0));
     }
 
     #[test]
