@@ -9,8 +9,7 @@ const T975: [f64; 31] = [
     2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
     2.052, 2.048, 2.045, 2.042, 2.040,
 ];
-/// An interval that contains 0 and stays within this many nats per token is a
-/// tie; one that excludes 0 is a win or loss however small.
+/// An interval within this many nats per token of 0 is a tie.
 const TIE: f64 = 0.01;
 /// Documents of the full run; the half-width is projected to it.
 const FULL: usize = 32;
@@ -41,12 +40,12 @@ fn interval(d: &[f64]) -> Option<(f64, f64, f64)> {
 }
 
 fn verdict(lo: f64, hi: f64) -> &'static str {
-    if hi < 0.0 {
+    if lo >= -TIE && hi <= TIE {
+        "tie"
+    } else if hi < 0.0 {
         "A wins"
     } else if lo > 0.0 {
         "A loses"
-    } else if lo >= -TIE && hi <= TIE {
-        "tie"
     } else {
         "inconclusive"
     }
@@ -160,6 +159,8 @@ mod tests {
         assert_eq!(verdict(-0.03, -0.01), "A wins");
         assert_eq!(verdict(0.01, 0.03), "A loses");
         assert_eq!(verdict(-0.005, 0.005), "tie");
+        assert_eq!(verdict(-0.0021, -0.002), "tie");
+        assert_eq!(verdict(0.002, 0.0021), "tie");
         assert_eq!(verdict(-0.02, 0.005), "inconclusive");
     }
 
