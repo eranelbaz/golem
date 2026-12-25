@@ -65,6 +65,18 @@ fn documents_do_not_affect_each_other() {
     assert_ne!(a, b);
 }
 
+/// A replayed decode neither drops nor repeats a value.
+#[test]
+fn a_failed_decode_is_replayed() {
+    let mut sch = Scheduler::new(Session::new(&config()).unwrap()).unwrap();
+    let want = score(&mut sch, &doc(5));
+    sch.session().fail_generation_step_for_test(30);
+    let got = score(&mut sch, &doc(5));
+    assert_eq!(got.len(), 63);
+    assert_ne!(got, want, "the injected failure did not fire");
+    assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2));
+}
+
 #[test]
 fn refuses_documents_it_cannot_score_in_full() {
     let mut sch = Scheduler::new(Session::new(&config()).unwrap()).unwrap();

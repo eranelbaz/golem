@@ -629,6 +629,9 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     let (mut config, requested_snapshot) =
         engine_config(&args.engine, &model, 1, &layers, ram_free)?;
     config.ignore_eos = args.ignore_eos;
+    if args.nll_tokens.is_some() && config.kld_force.is_some() {
+        return Err("--nll-tokens and --kld-force both choose the next token".into());
+    }
     let eff = crate::serve::effective(&config, requested_snapshot)?;
     let reg = golem_registry::Registry::open()?;
     // A served instance samples with its own chain and was loaded with its
@@ -712,24 +715,35 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         f.flush()?;
     }
 
-    if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
-        return score_documents(session, input, out, &shutdown);
-    }
-    let result = match (&args.prompt, &args.parity_dump) {
-        (Some(prompt), Some(dump)) => {
-            one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
-        }
-        (Some(prompt), None) => one_shot(
-            &mut session,
-            prompt,
+    let result = if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
+        let mut sch = golem_engine::Scheduler::new(session)?;
+        let scored = score_documents(
+            &mut sch,
+            &model,
+            (input, out),
             &shutdown,
             &mut timing_out,
             &mut trace_out,
-        ),
-        // The dump records exactly one prompt (header `prompt_tokens`), so a
-        // multi-turn REPL dump would be ill-defined — refuse it up front.
-        (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
-        (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
+        );
+        session = sch.into_session();
+        scored
+    } else {
+        match (&args.prompt, &args.parity_dump) {
+            (Some(prompt), Some(dump)) => {
+                one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
+            }
+            (Some(prompt), None) => one_shot(
+                &mut session,
+                prompt,
+                &shutdown,
+                &mut timing_out,
+                &mut trace_out,
+            ),
+            // The dump records exactly one prompt (header `prompt_tokens`), so a
+            // multi-turn REPL dump would be ill-defined — refuse it up front.
+            (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
+            (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
+        }
     };
     if let Err(e) = session.finish_kld() {
         eprintln!("error: kld dump: {e}");
@@ -953,22 +967,39 @@ struct NllDoc {
     tokens: Vec<i32>,
 }
 
-/// One `--nll-out` line.
+/// One `--nll-out` line. `model` and `tokens` tie the values to what was
+/// scored.
 #[derive(Serialize, serde::Deserialize)]
 struct NllRow {
     id: String,
     domain: String,
+    model: String,
+    tokens: Vec<i32>,
     nll: Vec<f64>,
 }
 
 /// Scores the documents of `input` that `out` does not hold yet, one flushed
 /// line each. A partial last line (interrupted write) is dropped first.
 fn score_documents(
-    session: Session,
-    input: &Path,
-    out: &Path,
+    sch: &mut golem_engine::Scheduler,
+    model: &Path,
+    (input, out): (&Path, &Path),
     shutdown: &crate::sys::Shutdown,
+    timing_out: &mut Option<std::fs::File>,
+    trace_out: &mut Option<std::fs::File>,
 ) -> Result<(), Box<dyn Error>> {
+    let docs = std::fs::read_to_string(input)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<NllDoc>, _>>()?;
+    let mut ids = std::collections::HashSet::new();
+    for d in &docs {
+        if !ids.insert(&d.id) {
+            return Err(format!("{}: appears twice in {}", d.id, input.display()).into());
+        }
+        golem_engine::nll::check_document(sch, &d.tokens).map_err(|e| format!("{}: {e}", d.id))?;
+    }
+
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -977,26 +1008,44 @@ fn score_documents(
         .open(out)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let whole = text.rfind('\n').map_or(0, |i| i + 1);
-    file.set_len(whole as u64)?;
-    file.seek(std::io::SeekFrom::Start(whole as u64))?;
-    let done = text[..whole]
+    let (whole, partial) = text.split_at(text.rfind('\n').map_or(0, |i| i + 1));
+    let done = whole
         .lines()
-        .map(|l| Ok(serde_json::from_str::<NllRow>(l)?.id))
-        .collect::<Result<std::collections::HashSet<_>, serde_json::Error>>()?;
+        .map(|l| serde_json::from_str::<NllRow>(l).map(|r| (r.id.clone(), r)))
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+    if !partial.is_empty() && !partial.starts_with('{') {
+        return Err(format!("{}: not an --nll-out file", out.display()).into());
+    }
+    file.set_len(whole.len() as u64)?;
+    file.seek(std::io::SeekFrom::Start(whole.len() as u64))?;
 
-    let mut sch = golem_engine::Scheduler::new(session)?;
-    for line in std::fs::read_to_string(input)?.lines() {
-        let doc: NllDoc = serde_json::from_str(line)?;
-        if done.contains(&doc.id) {
+    let model = model.to_string_lossy();
+    let total = docs.len();
+    for (i, doc) in docs.into_iter().enumerate() {
+        if let Some(row) = done.get(&doc.id) {
+            if row.model != model || row.tokens != doc.tokens {
+                return Err(format!(
+                    "{}: {} holds it for another model or text",
+                    doc.id,
+                    out.display()
+                )
+                .into());
+            }
             continue;
         }
         let t0 = std::time::Instant::now();
-        let scored = golem_engine::nll::score_document(&mut sch, &doc.tokens, &shutdown.cancel);
+        let scored = golem_engine::nll::score_document(sch, &doc.tokens, &shutdown.cancel);
+        if let Err(e) = flush_timing(sch.session(), timing_out) {
+            eprintln!("error: timing csv: {e}");
+        }
+        if let Err(e) = flush_trace(sch.session(), trace_out) {
+            eprintln!("error: routing trace: {e}");
+        }
         shutdown.check()?;
         let nll = scored.map_err(|e| format!("{}: {e}", doc.id))?;
         eprintln!(
-            "golem: scored {} mean_nll={:.4} s={:.0}",
+            "golem: scored {}/{total} {} mean_nll={:.4} s={:.0}",
+            i + 1,
             doc.id,
             nll.iter().sum::<f64>() / nll.len() as f64,
             t0.elapsed().as_secs_f64()
@@ -1004,6 +1053,8 @@ fn score_documents(
         let row = NllRow {
             id: doc.id,
             domain: doc.domain,
+            model: model.to_string(),
+            tokens: doc.tokens,
             nll,
         };
         writeln!(file, "{}", serde_json::to_string(&row)?)?;

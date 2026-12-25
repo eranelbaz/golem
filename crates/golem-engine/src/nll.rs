@@ -11,17 +11,20 @@ use crate::slot::SamplingParams;
 /// `-log softmax(logits)[token]`.
 ///
 /// # Errors
-/// [`EngineError::Score`] if there are no logits or any is non-finite.
+/// [`EngineError::Score`] if `token` has no logit or any logit is non-finite.
 pub fn nll(logits: &[f32], token: usize) -> Result<f64, EngineError> {
-    if logits.is_empty() || logits.iter().any(|l| !l.is_finite()) {
+    let own = logits
+        .get(token)
+        .filter(|_| logits.iter().all(|l| l.is_finite()));
+    let Some(&own) = own else {
         return Err(EngineError::Score("missing or non-finite logits".into()));
-    }
+    };
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = logits
         .iter()
         .map(|&l| (f64::from(l) - f64::from(max)).exp())
         .sum();
-    Ok(sum.ln() - (f64::from(logits[token]) - f64::from(max)))
+    Ok(sum.ln() - (f64::from(own) - f64::from(max)))
 }
 
 /// The document being scored: tokens to force, and the values so far.
@@ -44,18 +47,12 @@ impl Forced {
     }
 }
 
-/// Feeds `tokens` through a fresh sequence one by one, without a chat
-/// template: the NLL of every token after the first.
+/// Whether [`score_document`] accepts `tokens`.
 ///
 /// # Errors
-/// [`EngineError::Score`] for a document that cannot be scored in full (too
-/// short or long, unknown or end-of-generation tokens, cancelled, non-finite
-/// logits), or the decode error that stopped it.
-pub fn score_document(
-    sch: &mut Scheduler,
-    tokens: &[i32],
-    cancel: &Arc<AtomicBool>,
-) -> Result<Vec<f64>, EngineError> {
+/// [`EngineError::Score`] if the document is too short or longer than the
+/// context, or has unknown or end-of-generation tokens.
+pub fn check_document(sch: &mut Scheduler, tokens: &[i32]) -> Result<(), EngineError> {
     let bad = |m: String| Err(EngineError::Score(m));
     let (inner, _) = sch.session().parts();
     let (n_ctx, n_vocab) = (inner.n_ctx_seq() as usize, inner.n_vocab());
@@ -67,6 +64,22 @@ pub fn score_document(
             return bad(format!("token {t} is unknown or ends the generation"));
         }
     }
+    Ok(())
+}
+
+/// Feeds `tokens` through a fresh sequence one by one, without a chat
+/// template: the NLL of every token after the first.
+///
+/// # Errors
+/// As [`check_document`]; [`EngineError::Score`] if cancelled or on non-finite
+/// logits; or the decode error that stopped it.
+pub fn score_document(
+    sch: &mut Scheduler,
+    tokens: &[i32],
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<f64>, EngineError> {
+    check_document(sch, tokens)?;
+    let (inner, _) = sch.session().parts();
     inner.nll = Some(Forced {
         tokens: tokens.to_vec(),
         nll: Ok(Vec::with_capacity(tokens.len() - 1)),
@@ -76,11 +89,11 @@ pub fn score_document(
     ran?;
     let values = scored.map_or_else(|| Ok(Vec::new()), |f| f.nll)?;
     if values.len() != tokens.len() - 1 {
-        return bad(format!(
+        return Err(EngineError::Score(format!(
             "stopped after {} of {} tokens",
             values.len(),
             tokens.len() - 1
-        ));
+        )));
     }
     Ok(values)
 }

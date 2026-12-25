@@ -77,8 +77,8 @@ fn nll_run_resumes_after_an_interruption() {
         })
         .collect();
     std::fs::write(&input, docs).unwrap();
-    let run = || {
-        let o = common::golem_isolated()
+    let try_run = || {
+        common::golem_isolated()
             .args(["run", "--greedy", "--allow-overcommit"])
             .arg(common::tiny_moe_path())
             .arg("--nll-tokens")
@@ -86,7 +86,10 @@ fn nll_run_resumes_after_an_interruption() {
             .arg("--nll-out")
             .arg(&out)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let run = || {
+        let o = try_run();
         let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
         assert!(o.status.success(), "stderr: {stderr}");
         (std::fs::read_to_string(&out).unwrap(), stderr)
@@ -96,6 +99,13 @@ fn nll_run_resumes_after_an_interruption() {
     std::fs::write(&out, &full[..full.len() - 9]).unwrap();
     let (again, stderr) = run();
     assert_eq!(again, full);
-    assert!(stderr.contains("scored b") && !stderr.contains("scored a"));
+    assert!(stderr.contains("scored 2/2 b") && !stderr.contains("scored 1/2"));
+
+    let docs = std::fs::read_to_string(&input).unwrap();
+    std::fs::write(&input, docs.replace("[40,", "[41,")).unwrap();
+    assert!(!try_run().status.success(), "resumed with another text");
+    std::fs::write(&out, "notes").unwrap();
+    assert!(!try_run().status.success(), "accepted an unrelated file");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "notes");
     std::fs::remove_dir_all(&dir).unwrap();
 }

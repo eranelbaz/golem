@@ -77,6 +77,11 @@ impl Scheduler {
         &mut self.session
     }
 
+    /// Hands the session back, dropping any unfinished job.
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+
     /// Tokenizes a rendered prompt exactly as `Session::turn` does.
     pub fn tokenize(&mut self, text: &str) -> Result<Vec<i32>, EngineError> {
         self.session.parts().0.tokenize(text)

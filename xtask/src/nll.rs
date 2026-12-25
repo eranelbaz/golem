@@ -9,7 +9,8 @@ const T975: [f64; 31] = [
     2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
     2.052, 2.048, 2.045, 2.042, 2.040,
 ];
-/// Differences within this many nats per token count as a tie.
+/// An interval that contains 0 and stays within this many nats per token is a
+/// tie; one that excludes 0 is a win or loss however small.
 const TIE: f64 = 0.01;
 /// Documents of the full run; the half-width is projected to it.
 const FULL: usize = 32;
@@ -20,6 +21,7 @@ const SPARSE_FROM: usize = 2048;
 struct Row {
     id: String,
     domain: String,
+    tokens: Vec<i32>,
     nll: Vec<f64>,
 }
 
@@ -92,7 +94,7 @@ pub fn compare(a: &str, b: &str) -> Result<String, String> {
     let mut all = Vec::new();
     let mut domains: BTreeMap<&str, Vec<Pair>> = BTreeMap::new();
     for (x, y) in a.values().zip(b.values()) {
-        if x.nll.is_empty() || x.nll.len() != y.nll.len() || x.domain != y.domain {
+        if x.nll.is_empty() || x.nll.len() != y.nll.len() || x.tokens != y.tokens {
             return Err(format!("{}: the two rows do not match", x.id));
         }
         all.push((&x.nll[..], &y.nll[..]));
@@ -100,7 +102,11 @@ pub fn compare(a: &str, b: &str) -> Result<String, String> {
     }
     let mut out = vec![line("overall", &all)?];
     for (d, pairs) in &domains {
-        out.push(line(d, pairs)?);
+        out.push(if pairs.len() < 2 {
+            format!("{d}: too few documents")
+        } else {
+            line(d, pairs)?
+        });
     }
     let late: Vec<_> = all
         .iter()
@@ -157,10 +163,11 @@ mod tests {
         assert_eq!(verdict(-0.02, 0.005), "inconclusive");
     }
 
-    fn file(rows: &[(&str, &[f64])]) -> String {
+    fn file(token: i32, rows: &[(&str, &[f64])]) -> String {
         rows.iter()
             .map(|(id, nll)| {
-                let row = serde_json::json!({"id": id, "domain": "code", "nll": nll});
+                let row = serde_json::json!({"id": id, "domain": if *id == "z" { "chat" } else { "code" },
+                    "tokens": [token], "nll": nll});
                 format!("{row}\n")
             })
             .collect()
@@ -168,12 +175,15 @@ mod tests {
 
     #[test]
     fn pairs_by_id_and_refuses_mismatches() {
-        let a = file(&[("x", &[1.0, 1.0]), ("y", &[2.0, 2.0])]);
-        let b = file(&[("y", &[3.0, 3.0]), ("x", &[2.0, 2.0])]);
+        let a = file(1, &[("x", &[1.0, 1.0]), ("y", &[2.0, 2.0])]);
+        let b = file(1, &[("y", &[3.0, 3.0]), ("x", &[2.0, 2.0])]);
         let r = compare(&a, &b).unwrap();
         assert!(r.starts_with("overall: documents 2 | A 1.5000 | B 2.5000 | A - B -1.0000"));
         assert!(r.contains("| A wins"));
-        assert!(compare(&a, &file(&[("x", &[1.0, 1.0])])).is_err());
-        assert!(compare(&a, &file(&[("x", &[1.0]), ("y", &[2.0, 2.0])])).is_err());
+        assert!(compare(&a, &file(2, &[("x", &[2.0, 2.0]), ("y", &[3.0, 3.0])])).is_err());
+        let z = file(1, &[("x", &[1.0]), ("y", &[2.0]), ("z", &[3.0])]);
+        assert!(compare(&z, &z).unwrap().contains("chat: too few documents"));
+        assert!(compare(&a, &file(1, &[("x", &[1.0, 1.0])])).is_err());
+        assert!(compare(&a, &file(1, &[("x", &[1.0]), ("y", &[2.0, 2.0])])).is_err());
     }
 }
