@@ -102,6 +102,9 @@ pub struct LoadedModel {
     ctx: Context,
     model: Model,
     arch: String,
+    /// Expert placement before the first decode: every graph a turn can
+    /// reuse was built after it.
+    placement_before: ExpertPlacement,
 }
 
 impl LoadedModel {
@@ -260,7 +263,12 @@ pub(crate) fn load_with_hooks(
         Context { ptr }
     };
 
-    let loaded = LoadedModel { ctx, model, arch };
+    let loaded = LoadedModel {
+        ctx,
+        model,
+        arch,
+        placement_before: expert_placement(),
+    };
     if let Err(e) = decode_self_check(loaded.ctx(), loaded.model().vocab()) {
         if let Some(ctx) = attach {
             // SAFETY: the self-check decode is synchronized; the backend
@@ -1558,7 +1566,6 @@ pub(crate) struct TurnFfi {
     pub(crate) streaming: bool,
     n_vocab: usize,
     pub(crate) verify: bool,
-    placement_before: ExpertPlacement,
     traffic_before: u64,
     /// Re-prefill of `prompt ++ generated` after a failed batch: no snapshot.
     pub(crate) replay: bool,
@@ -1774,7 +1781,6 @@ impl SessionInner {
                 streaming,
                 n_vocab: n_vocab_us,
                 verify: false,
-                placement_before: ExpertPlacement::default(),
                 traffic_before: 0,
                 replay: false,
                 prefill_t0: None,
@@ -1865,13 +1871,12 @@ impl SessionInner {
     /// Opens a slot's prefill (its first chunk): arms the I2 runtime-proof
     /// window and drops stale routing-trace records from a failed prior turn.
     pub(crate) fn prefill_begin(&self, ffi: &mut TurnFfi) {
-        // I2 runtime proof window: this turn's prefill and first batch-1 decode
-        // (the op-offload threshold is per ubatch, so both shapes are checked).
+        // I2 runtime proof: checked after this turn's prefill and first batch-1
+        // decode (the op-offload threshold is per ubatch, so both shapes count).
         ffi.verify = !self.pool_verified
             && self.p3.is_some()
             && self.offloaded()
             && substrate_backend() == Backend::Hip;
-        ffi.placement_before = expert_placement();
         ffi.traffic_before = self.p3.as_ref().map_or(0, prefill_traffic);
         ffi.prefill_t0 = Some(std::time::Instant::now());
         ffi.prefill_tokens = (ffi.prompt.len() - ffi.n_past) as u32;
@@ -1883,7 +1888,7 @@ impl SessionInner {
     /// Closes a slot's prefill (after its final chunk): the I2 checks.
     pub(crate) fn prefill_end(&self, ffi: &TurnFfi) -> Result<(), EngineError> {
         if ffi.verify {
-            check_experts_on_gpu(ffi.placement_before, expert_placement())?;
+            check_experts_on_gpu(self.loaded.placement_before, expert_placement())?;
             if let Some(p3) = &self.p3 {
                 check_pool_engaged(ffi.traffic_before, prefill_traffic(p3))?;
             }
@@ -1894,7 +1899,7 @@ impl SessionInner {
     /// After a slot's first generation step: the decode half of the I2 proof.
     pub(crate) fn verify_decode(&mut self, ffi: &TurnFfi) -> Result<(), EngineError> {
         if ffi.verify && !self.pool_verified {
-            check_experts_on_gpu(ffi.placement_before, expert_placement())?;
+            check_experts_on_gpu(self.loaded.placement_before, expert_placement())?;
             self.pool_verified = true;
         }
         Ok(())
@@ -2626,12 +2631,12 @@ fn check_experts_on_gpu(
     if on_cpu != 0 || on_gpu == 0 {
         return Err(EngineError::BackendUnavailable(format!(
             "the scheduler placed {on_cpu} expert MUL_MAT_ID node(s) on the CPU and {on_gpu} \
-             on the GPU since this pooled turn began (0 and 0 = no expert graph built); every \
+             on the GPU since the model loaded (0 and 0 = no expert graph built); every \
              expert op must run on the GPU \
              (design I2). Inspect split causes with GGML_SCHED_DEBUG=2 (1.off/1.wgt); a \
              flagless session loaded first in this process pins the op-offload threshold \
              at upstream's 32. The counts are process-global: another session decoding in \
-             this process during the turn is included in them"
+             this process since then is included in them"
         )));
     }
     Ok(())

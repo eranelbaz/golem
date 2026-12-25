@@ -77,6 +77,25 @@ fn a_failed_decode_is_replayed() {
     assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2));
 }
 
+/// The one-token prefill reuses the graph of the load's self-check decode;
+/// the pooled GPU placement check still has to see it.
+#[cfg(feature = "hip-tests")]
+#[test]
+fn scores_through_the_expert_pool() {
+    common::offload::require_process_per_test();
+    let cfg = EngineConfig {
+        n_gpu_layers: 99,
+        cpu_moe_layers: Some(99),
+        ram_experts_gib: 1,
+        ..config()
+    };
+    let mut sch = Scheduler::new(Session::new(&cfg).unwrap()).unwrap();
+    assert_eq!(score(&mut sch, &doc(7)).len(), 63);
+    let s = sch.session();
+    assert!(s.expert_mul_mat_id_on_gpu() > 0);
+    assert_eq!(s.expert_mul_mat_id_off_gpu(), 0);
+}
+
 #[test]
 fn refuses_documents_it_cannot_score_in_full() {
     let mut sch = Scheduler::new(Session::new(&config()).unwrap()).unwrap();
