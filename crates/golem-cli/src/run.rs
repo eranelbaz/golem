@@ -2,7 +2,7 @@
 //! one-shot via `--prompt` or as a stdin multi-turn chat REPL.
 
 use std::error::Error;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +55,14 @@ pub struct RunArgs {
     /// instance builds its own sampler chain.
     #[arg(long, conflicts_with = "keep")]
     pub ignore_eos: bool,
+    /// Research: score the documents of a JSONL FILE (`id`, `domain`,
+    /// `tokens`) into `--nll-out`; compare runs with `cargo xtask nll`.
+    #[arg(long, value_name = "FILE", requires = "nll_out", conflicts_with_all = ["prompt", "keep", "parity_dump"])]
+    pub nll_tokens: Option<PathBuf>,
+    /// Per-token NLL of `--nll-tokens`, one line per document. Documents
+    /// already in FILE are skipped, so an interrupted run continues.
+    #[arg(long, value_name = "FILE", requires = "nll_tokens")]
+    pub nll_out: Option<PathBuf>,
     #[command(flatten)]
     pub engine: EngineArgs,
 }
@@ -626,7 +634,8 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     // A served instance samples with its own chain and was loaded with its
     // own page-in mode: an EOG-suppressed or role-major run must load
     // in-process.
-    let needs_in_process = config.ignore_eos || config.role_major_pagein;
+    let needs_in_process =
+        config.ignore_eos || config.role_major_pagein || args.nll_tokens.is_some();
     if !args.new && args.parity_dump.is_none() && !needs_in_process {
         // Same layers as `serve`: the key a `--keep` server was started
         // with, or the operator's configured key for an existing one.
@@ -703,6 +712,9 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         f.flush()?;
     }
 
+    if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
+        return score_documents(session, input, out, &shutdown);
+    }
     let result = match (&args.prompt, &args.parity_dump) {
         (Some(prompt), Some(dump)) => {
             one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
@@ -931,6 +943,73 @@ pub(crate) fn fork_commit() -> String {
         .unwrap_or("unknown")
         .trim()
         .to_owned()
+}
+
+/// One `--nll-tokens` line.
+#[derive(serde::Deserialize)]
+struct NllDoc {
+    id: String,
+    domain: String,
+    tokens: Vec<i32>,
+}
+
+/// One `--nll-out` line.
+#[derive(Serialize, serde::Deserialize)]
+struct NllRow {
+    id: String,
+    domain: String,
+    nll: Vec<f64>,
+}
+
+/// Scores the documents of `input` that `out` does not hold yet, one flushed
+/// line each. A partial last line (interrupted write) is dropped first.
+fn score_documents(
+    session: Session,
+    input: &Path,
+    out: &Path,
+    shutdown: &crate::sys::Shutdown,
+) -> Result<(), Box<dyn Error>> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(out)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let whole = text.rfind('\n').map_or(0, |i| i + 1);
+    file.set_len(whole as u64)?;
+    file.seek(std::io::SeekFrom::Start(whole as u64))?;
+    let done = text[..whole]
+        .lines()
+        .map(|l| Ok(serde_json::from_str::<NllRow>(l)?.id))
+        .collect::<Result<std::collections::HashSet<_>, serde_json::Error>>()?;
+
+    let mut sch = golem_engine::Scheduler::new(session)?;
+    for line in std::fs::read_to_string(input)?.lines() {
+        let doc: NllDoc = serde_json::from_str(line)?;
+        if done.contains(&doc.id) {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let scored = golem_engine::nll::score_document(&mut sch, &doc.tokens, &shutdown.cancel);
+        shutdown.check()?;
+        let nll = scored.map_err(|e| format!("{}: {e}", doc.id))?;
+        eprintln!(
+            "golem: scored {} mean_nll={:.4} s={:.0}",
+            doc.id,
+            nll.iter().sum::<f64>() / nll.len() as f64,
+            t0.elapsed().as_secs_f64()
+        );
+        let row = NllRow {
+            id: doc.id,
+            domain: doc.domain,
+            nll,
+        };
+        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+        file.flush()?;
+    }
+    Ok(())
 }
 
 fn one_shot(

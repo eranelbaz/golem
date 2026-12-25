@@ -3,6 +3,7 @@
 pub mod gate_miss;
 pub mod gguf;
 pub mod kld;
+pub mod nll;
 pub mod parity;
 pub mod parity_compare;
 pub mod replay;

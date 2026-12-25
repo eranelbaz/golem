@@ -665,6 +665,8 @@ pub(crate) struct SessionInner {
     test_logits: Option<Vec<f32>>,
     /// KLD evaluation: logits dump and/or teacher-forced tokens.
     kld: Option<crate::parity::KldIo>,
+    /// The document being scored: forces its tokens.
+    pub(crate) nll: Option<crate::nll::Forced>,
     /// The one `llama_batch` every step fills (capacity `llama_n_batch`),
     /// allocated at load: no per-turn or per-step batch allocation.
     batch: Batch,
@@ -1007,6 +1009,7 @@ impl Session {
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
                     kld,
+                    nll: None,
                     batch,
                     batch_cap,
                     abort,
@@ -1064,6 +1067,7 @@ impl Session {
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
                     kld,
+                    nll: None,
                     batch,
                     batch_cap,
                     abort,
@@ -2225,6 +2229,17 @@ impl SessionInner {
         // SAFETY: sampler chain and ctx are live; the preceding successful
         // decode emitted logits for row idx.
         let mut token = unsafe { raw::llama_sampler_sample(sampler.as_ptr(), ctx.as_ptr(), idx) };
+        if let Some(doc) = self.nll.as_mut() {
+            // SAFETY: as above; a pure read of row idx (n_vocab f32).
+            let ptr = unsafe { raw::llama_get_logits_ith(ctx.as_ptr(), idx) };
+            let logits = if ptr.is_null() {
+                &[]
+            } else {
+                // SAFETY: non-null and valid for n_vocab f32 values (llama.h).
+                unsafe { std::slice::from_raw_parts(ptr, ffi.n_vocab) }
+            };
+            token = doc.step(position, logits);
+        }
         if let Some(kld) = self.kld.as_mut() {
             token = kld.forced(position, token);
             // SAFETY: as above; a pure read of row idx (n_vocab f32).
@@ -2266,6 +2281,11 @@ impl SessionInner {
             });
         }
         token
+    }
+
+    pub(crate) fn n_vocab(&self) -> i32 {
+        // SAFETY: vocab is live.
+        unsafe { raw::llama_vocab_n_tokens(self.loaded.model().vocab()) }
     }
 
     pub(crate) fn is_eog(&self, tok: raw::llama_token) -> bool {

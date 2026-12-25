@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use xtask::{
-    gate_miss, kld, parity, parity_compare, replay, shape_moe, tiny_deepseek2, tiny_exl3,
+    gate_miss, kld, nll, parity, parity_compare, replay, shape_moe, tiny_deepseek2, tiny_exl3,
     tiny_hybrid, tiny_moe, tiny_qwen35moe,
 };
 
@@ -27,6 +27,7 @@ fn main() {
         Some("replay") => replay::run(args.collect()),
         Some("gate-miss") => gate_miss::run(args.collect()),
         Some("kld") => kld::run(args.collect()),
+        Some("nll") => nll::run(args.collect()),
         Some(other) => {
             eprintln!("unknown xtask command: {other}");
             std::process::exit(2);

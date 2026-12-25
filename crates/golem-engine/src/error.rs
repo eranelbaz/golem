@@ -54,6 +54,9 @@ pub enum EngineError {
     /// substrate broke the logits-output FFI contract.
     #[error("llama_get_logits_ith returned null after a successful decode")]
     LogitsUnavailable,
+    /// A document could not be scored in full ([`crate::nll`]).
+    #[error("scoring failed: {0}")]
+    Score(String),
     /// T1 op-parity leg: raw ggml failure — `ggml_init` returned null,
     /// a tensor allocation failed, or the graph compute reported a
     /// non-success [`ggml_status`].
