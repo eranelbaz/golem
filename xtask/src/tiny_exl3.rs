@@ -17,6 +17,7 @@ use golem_gguf::{
 /// F16 0.02: keeps the decoded weights near the size of the F32 fixture's.
 const ROT_OUT_F16: u16 = 0x251f;
 const ONE_F16: u16 = 0x3c00;
+const BAD_TYPE_TENSOR: &str = "blk.1.ffn_gate_exps.weight";
 
 /// One defect per variant; none of them may load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +65,28 @@ fn cached(name: &str, broken: Option<Broken>) -> PathBuf {
                 "quantize.exl3.codebook",
                 GgufValue::Str(codebook.into()),
             ));
-            write_gguf_atomic(path, &kvs, shard).unwrap();
+            let bad_type = match broken {
+                Some(Broken::Type257) => 257,
+                Some(Broken::Type100) => 100,
+                _ => {
+                    write_gguf_atomic(path, &kvs, shard).unwrap();
+                    continue;
+                }
+            };
+            // The writer refuses these types: write a good file, then patch it.
+            let tmp = path.with_extension(format!("patch-{}", std::process::id()));
+            write_gguf_atomic(&tmp, &kvs, shard).unwrap();
+            if let Some((meta, _)) = shard.iter().find(|(m, _)| m.name == BAD_TYPE_TENSOR) {
+                let mut bytes = std::fs::read(&tmp).unwrap();
+                let name = meta.name.as_bytes();
+                let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+                // name, u32 rank, u64 dims, u32 type
+                let at = at + name.len() + 4 + 8 * meta.dims.len();
+                assert_eq!(bytes[at..at + 4], meta.ggml_type.to_le_bytes());
+                bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(bad_type));
+                std::fs::write(&tmp, bytes).unwrap();
+            }
+            std::fs::rename(&tmp, path).unwrap();
         }
     }
     paths[0].clone()
@@ -97,13 +119,6 @@ fn tensors(broken: Option<Broken>) -> Vec<(GgufTensorMeta, Vec<u8>)> {
         let n_bytes = ggml_row_bytes(ty, meta.dims[0]).unwrap() * rows;
         meta.ggml_type = ty;
         let base = meta.name.strip_suffix(".weight").unwrap().to_owned();
-        if base == "blk.1.ffn_gate_exps" {
-            match broken {
-                Some(Broken::Type257) => meta.ggml_type = 257,
-                Some(Broken::Type100) => meta.ggml_type = 100,
-                _ => {}
-            }
-        }
         let rot = |suffix: &str, axis: usize, value: u16, rng: &mut Xorshift| {
             let mut dims = meta.dims.clone();
             dims.remove(1 - axis);

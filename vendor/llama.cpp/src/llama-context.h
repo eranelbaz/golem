@@ -435,6 +435,7 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+    bool exl3_verified     = false;
 
     // perf
     mutable int64_t t_start_us  = 0;

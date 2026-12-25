@@ -319,7 +319,8 @@ fn n_gpu_layers_i32(n_gpu_layers: u32) -> i32 {
 /// `cpu_moe_layers = Some(n)`: the public-API equivalent of the vendor's
 /// `-ncmoe n` (common/common.h `llm_add_n_cpu_ffn_overrides` applying the
 /// `LLM_FFN_EXPS_REGEX` pattern per block — a common/arg.cpp path libllama
-/// callers cannot reach). One entry per layer block pins that block's expert
+/// callers cannot reach), narrowed to `.weight` so that EXL3 rotations stay on
+/// the device. One entry per layer block pins that block's expert
 /// tensors to `cpu_buft`; the NULL-`pattern` terminator is what the loader
 /// scans for (llama-model-loader.cpp). `None`/`Some(0)` → empty: the vendor
 /// maps an empty overrides vector back to `tensor_buft_overrides = NULL`
@@ -336,8 +337,10 @@ fn moe_buft_overrides(
     let mut patterns = Vec::with_capacity(n as usize);
     let mut overrides = Vec::with_capacity(n as usize + 1);
     for i in 0..n {
-        let pattern = CString::new(format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps"))
-            .expect("pattern cannot contain NUL");
+        let pattern = CString::new(format!(
+            r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps\.weight"
+        ))
+        .expect("pattern cannot contain NUL");
         overrides.push(raw::llama_model_tensor_buft_override {
             pattern: pattern.as_ptr(),
             buft: cpu_buft,
@@ -895,6 +898,16 @@ impl Session {
                     "{what}: supports a single GPU device"
                 )));
             }
+        }
+        if config.ram_experts_gib > 0 && model_facts(config)?.exl3_k_max > 0 {
+            if config.cpu_expert_math {
+                return Err(EngineError::InvalidConfig(
+                    "cpu_expert_math does not support EXL3 experts".into(),
+                ));
+            }
+            return Err(EngineError::InvalidConfig(
+                "ram_experts_gib: the RAM expert pool does not support EXL3 experts".into(),
+            ));
         }
         // P3 (§3.4): build the RAM expert pool + create the per-model ctx
         // BEFORE the model loads — the ctx must attach to the llama_model
@@ -2752,6 +2765,19 @@ pub fn device_vram() -> Option<(u64, u64)> {
     None
 }
 
+/// `config.model_facts`, else read from the model file.
+fn model_facts(config: &EngineConfig) -> Result<golem_plan::ModelFacts, EngineError> {
+    match config.model_facts {
+        Some(f) => Ok(f),
+        None => golem_plan::ModelFacts::from_gguf_kv(
+            &config.model_path,
+            config.cache_type_k,
+            config.cache_type_v,
+        )
+        .map_err(|e| EngineError::InvalidModel(format!("model facts: {e}"))),
+    }
+}
+
 /// Runs [`check_plan`] for a pooled or offloaded session on a GPU build;
 /// `None` for a CPU-only session or when no VRAM reading exists.
 fn load_plan(
@@ -2763,15 +2789,7 @@ fn load_plan(
     let Some((free, total)) = device_vram() else {
         return Ok(None);
     };
-    let facts = match config.model_facts {
-        Some(f) => f,
-        None => golem_plan::ModelFacts::from_gguf_kv(
-            &config.model_path,
-            config.cache_type_k,
-            config.cache_type_v,
-        )
-        .map_err(|e| EngineError::InvalidModel(format!("plan: {e}")))?,
-    };
+    let facts = model_facts(config)?;
     check_plan(config, &facts, free, total).map(Some)
 }
 
@@ -2787,15 +2805,7 @@ fn snapshot_cache(
         reuse.take();
         return Ok(None);
     }
-    let facts = match config.model_facts {
-        Some(f) => f,
-        None => golem_plan::ModelFacts::from_gguf_kv(
-            &config.model_path,
-            config.cache_type_k,
-            config.cache_type_v,
-        )
-        .map_err(|e| EngineError::InvalidModel(format!("snapshot sizing: {e}")))?,
-    };
+    let facts = model_facts(config)?;
     let (floor, default) = golem_plan::snapshot_arena(&facts, config.parallel, config.n_ctx);
     let bytes = match config.snapshot_ram_bytes {
         None => default,
@@ -3307,8 +3317,8 @@ mod tests {
         for (i, (pat, entry)) in patterns.iter().zip(overrides.iter()).enumerate() {
             assert_eq!(
                 pat.to_str().unwrap(),
-                format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps"),
-                "pattern must match the vendor's llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX)"
+                format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps\.weight"),
+                "the vendor's LLM_FFN_EXPS_REGEX, weights only: EXL3 rotations stay on the device"
             );
             assert_eq!(
                 entry.pattern,
