@@ -6283,9 +6283,6 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     MXFP8   = 43
-    EXL3_M5  = 260
-    EXL3_M6  = 261
-    EXL3_M2H = 265
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -6342,7 +6339,6 @@ class LlamaFileType(IntEnum):
     MOSTLY_NVFP4         = 39  # except 1d tensors
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
-    MOSTLY_EXL3          = 256 # ExLlamaV3 weights, other tensors in their source type
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -6506,10 +6502,6 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.MXFP8:   (32, 1 + 32),
-    # valid at 128-row boundaries only, see gguf/exl3.py
-    GGMLQuantizationType.EXL3_M5:  (128, 80),
-    GGMLQuantizationType.EXL3_M6:  (128, 96),
-    GGMLQuantizationType.EXL3_M2H: (128, 40),
 }
 
 

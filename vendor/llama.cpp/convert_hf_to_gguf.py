@@ -286,12 +286,6 @@ def main() -> None:
             if args.mtp:
                 model_class.mtp_only = True
 
-        if not is_mistral_format:
-            from conversion import exl3
-            if exl3.is_exl3(hparams):
-                exl3.check_args(args)
-                model_class = exl3.adapt(model_class)
-
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
                                      eager=args.no_lazy,
