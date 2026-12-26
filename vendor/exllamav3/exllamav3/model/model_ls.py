@@ -138,9 +138,14 @@ class Model_LSMixin(ABC):
                         # Pinned modules leave the arena alone: their slab slices would keep whole
                         # blocks resident after the weights move to host memory
                         config.stc.begin_deferred_load(arena = not pin)
-                    module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
-                    if defer:
-                        config.stc.end_deferred_load()
+                    try:
+                        module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                        if defer:
+                            config.stc.end_deferred_load()
+                    except BaseException:
+                        if defer:
+                            config.stc.abort_deferred_load()
+                        raise
                 if pin:
                     # After the deferred fills have landed: linear weights move to pinned host
                     # memory (zero-copy aliases), everything else stays put

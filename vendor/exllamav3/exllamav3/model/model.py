@@ -811,6 +811,8 @@ class Model(Model_TPMixin, Model_LSMixin):
                             f"CPU expert offload ({', '.join(cpu_modes)}) is not currently implemented for "
                             f"tensor-parallel loads; use layer-split mode or disable the offload."
                         )
+                    if self.config.infer_params.moe_stream_vram_gib:
+                        raise NotImplementedError("Expert streaming is not implemented for tensor-parallel loads")
 
                     if tp_output_device is None:
                         tp_output_device = active_devices[0]
@@ -961,11 +963,18 @@ class Model(Model_TPMixin, Model_LSMixin):
         from ..modules import Linear
         def get_tensor_size(tensors):
             return 8 * sum(t.element_size() * t.numel() for t in tensors.values())
+        def all_modules():
+            for module in self:
+                yield module
+                stream = getattr(module, "expert_stream", None)
+                if stream is not None:
+                    for experts in stream.saved[module.expert_stream_layer][:3]:
+                        yield from experts
         sum_bits = 0
         sum_numel = 0
         head_bpw = 0
         head_numel = 0
-        for module in self:
+        for module in all_modules():
             if module.key.endswith("lm_head"):
                 if module.device is not None:
                     head_bpw = get_tensor_size(module.get_tensors()) / module.weights_numel()

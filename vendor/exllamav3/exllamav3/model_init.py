@@ -268,6 +268,7 @@ def init(
         if dmclt is not None:
             draft_config.infer_params.moe_cpu_threads = dmclt
         draft_config.infer_params.moe_cpu_pinned_arena = config.infer_params.moe_cpu_pinned_arena
+        draft_config.infer_params.moe_stream_vram_gib = 0       # the expert stream budget is the main model's
     else:
         draft_config = None
 

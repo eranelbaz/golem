@@ -16,6 +16,7 @@ from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
+from .expert_stream import get_expert_stream
 from .moe_batch_recon import PAD_MAX, RECON_ROWS, worst_case_bytes
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
@@ -231,6 +232,9 @@ class MoETPAllocation(TPAllocation):
 
 
 class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+
+    expert_stream = None
+    expert_stream_layer = 0
 
     def __init__(
         self,
@@ -971,6 +975,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
 
     def load(self, device: torch.Device, **kwargs):
+        # Before the CPU offload, which it refuses to be combined with
+        if self.expert_stream is None:
+            stream = get_expert_stream(self, device)
+            if stream is not None:
+                self.expert_stream_layer = stream.add_layer(self)
+                self.expert_stream = stream
         # CPU expert offload (see block_sparse_mlp_cpu.py): a whole-layer claim replaces the
         # GPU load entirely; a split registration shrinks the module to its GPU slice first
         if self.cpu_maybe_offload_load(device, **kwargs):
@@ -1232,6 +1242,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bcast_weights_bsz1 = None
         self._lora_bank = None
         super().unload()
+        if self.expert_stream is not None:
+            self.expert_stream.remove_layer(self.expert_stream_layer)
+            self.expert_stream = None
 
 
     def _lora_clear_cache(self):
@@ -1529,6 +1542,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             params["backend"].broadcast(routing_weights, src_device = self.routing_device)
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
+
+        expert_stream = getattr(self, "expert_stream", None)
+        if expert_stream is not None:
+            selected_experts = expert_stream.resolve(self.expert_stream_layer, selected_experts, y)
 
         # Runtime-LoRA guards (experts_lora / sh_fused_lora computed above, gated by use_lora)
 
@@ -2006,6 +2023,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.bc.run_bszN(y, selected_experts, routing_weights, True, False)
             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
             bc_sh_exp = self.bc_sh_exp
+
+        if expert_stream is not None:
+            expert_stream.prefetch()
 
         # Independent shared-expert work can cover the CPU job (split tail or whole layer)
         # before collect enqueues its stream wait. Fused shared experts have already run

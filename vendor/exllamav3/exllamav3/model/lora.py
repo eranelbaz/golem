@@ -25,6 +25,7 @@ import math
 import re
 import torch
 from safetensors.torch import load_file as safe_load_file
+from ..modules.expert_stream import current_stream
 from ..modules.linear import Linear, bump_runtime_lora_epoch
 
 from typing import TYPE_CHECKING
@@ -143,6 +144,10 @@ class LoRA:
         else:
             raw_tensors = torch.load(weights_path, map_location="cpu", weights_only=True)
 
+        expert_pat = re.compile(r"\.experts\.\d+\.")
+        if current_stream(getattr(model, "config", None)) is not None and any(expert_pat.search(k) for k in raw_tensors):
+            raise ValueError(f"LoRA '{self.name}' targets routed experts, which is not supported with expert streaming")
+
         loaded = 0
         skipped_keys = []
         tp_skipped = []
@@ -247,7 +252,6 @@ class LoRA:
                 f"on tensor-parallel sliced modules"
             )
 
-        expert_pat = re.compile(r"\.experts\.\d+\.")
         n_expert = sum(1 for k in self.target_modules if expert_pat.search(k))
         if n_expert:
             print(

@@ -60,6 +60,10 @@ class InferParams:
         # slots on the fly (see moe_cpu_host.MoeCpuTuning). EXL3_MOE_PINNED_ARENA is the default
         self.moe_cpu_pinned_arena = os.environ.get("EXL3_MOE_PINNED_ARENA", "0") != "0"
         self.moe_cpu_component = "text"
+        # Stream the routed experts from disk through a pinned RAM pool into VRAM slots shared by all layers
+        # (see modules/expert_stream.py). A VRAM budget of 0 loads every expert to VRAM as usual
+        self.moe_stream_vram_gib = float(os.environ.get("EXL3_MOE_STREAM_VRAM_GIB", 0))
+        self.moe_stream_ram_gib = float(os.environ.get("EXL3_MOE_STREAM_RAM_GIB", 0))
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None
