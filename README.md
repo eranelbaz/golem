@@ -155,6 +155,30 @@ per-tier models; unset, they name a `claude-*` model and get
 `golem_model_mismatch`. Claude Code's first request carries ≈ 53 KB of system
 prompt and tool schemas, so `--ctx` must exceed that plus the conversation.
 
+### EXL3 models
+
+Golem runs EXL3 folders from Hugging Face as they are, with a fork of [ExLlamaV3](https://github.com/turboderp-org/exllamav3) (`vendor/exllamav3`). It needs a gfx1100 GPU (RX 7900 XTX), Python 3.14 with its shared library (`libpython3.14.so.1.0`), and the checkout Golem was built in.
+
+```sh
+scripts/setup-exl3.sh   # once: PyTorch and ROCm, several GB, into golem's data folder
+```
+
+```toml
+mode = "exl3"           # default "gguf"
+
+[models.glm]
+path = "<path-to>/GLM-5.3-Flash-EXL3-2.5bpw"
+
+[models.qwen4]
+path = "<path-to>/Qwen4-35B-A3B-EXL3"
+```
+
+- One mode runs at a time. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
+- The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start.
+- Three things differ. Without `ram_experts_gib`, Golem locks up to 75% of free RAM for experts. Saved conversations are lost when a model unloads. The cache types are `f16` for both, or any two of `q8_0`, `q5_0` and `q4_0`.
+- Golem fits as many experts per layer into VRAM as each model allows. `vram_reserve_gib` sets how much VRAM stays free, `device_cache_experts` fixes the number.
+- Tested with GLM-5.3-Flash 2.5bpw and Qwen4-35B-A3B. Models whose experts differ in size, such as DeepSeek-V4.1-Flash 2.9bpw, are refused unless they fit in VRAM whole. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
+
 ## Reasoning control
 
 Turn reasoning (thinking) off per request:
