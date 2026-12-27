@@ -5,7 +5,9 @@
 use clap::{Parser, Subcommand};
 
 mod config;
+mod exl3;
 mod list;
+mod mode;
 mod optimize;
 mod plan;
 mod profile;
@@ -114,6 +116,12 @@ fn serve_json_logs(detach: bool) -> bool {
 
 fn main() {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Command::Serve { .. }))
+        && let Err(e) = exl3::relaunch()
+    {
+        eprintln!("{}", envelope(e.as_ref()));
+        std::process::exit(1);
+    }
     // Detach forks before tracing, tokio or any other thread exists.
     if let Some(Command::Serve { args }) = &cli.command
         && args.detach
@@ -169,10 +177,11 @@ fn main() {
             e.downcast_ref::<golem_server::ServeError>(),
             Some(golem_server::ServeError::ShutdownTimeout(_))
         ) {
-            std::process::exit(3);
+            exl3::exit(3);
         }
-        std::process::exit(1);
+        exl3::exit(1);
     }
+    exl3::exit(0)
 }
 
 /// The one error envelope for a CLI failure (§8.4).
@@ -282,12 +291,12 @@ fn serve_detached(args: &serve::ServeArgs, id: String, mut wr: std::fs::File) ->
         })
     });
     match res {
-        Ok(()) => std::process::exit(0),
+        Ok(()) => exl3::exit(0),
         Err(e) => {
             let env = envelope(e.as_ref());
             eprintln!("{env}");
             report(env.to_string());
-            std::process::exit(1)
+            exl3::exit(1)
         }
     }
 }

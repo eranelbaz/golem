@@ -170,6 +170,7 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let start = crate::serve::start_model(
         &base,
+        crate::mode::Mode::Gguf,
         args.model.clone(),
         args.model_name
             .clone()

@@ -14,10 +14,12 @@ use golem_engine::timing::TimingRecorder;
 use golem_llama_sys::{Backend, substrate_backend};
 use golem_registry::{EffectiveConfig, Guard, Instance, Registry};
 use golem_server::{
-    ReasoningMode, ServeError, ServerConfig, TurnSinks, check_sinks, spawn_worker_models,
+    ReasoningMode, ServeError, ServerConfig, TurnSinks, WorkerHandle, check_sinks,
+    spawn_worker_models,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::mode::{Mode, ModelFiles, Spawn};
 use crate::run::{EngineArgs, engine_config, fork_commit, resolved_config_line};
 
 /// Arguments of the `serve` subcommand.
@@ -139,9 +141,11 @@ fn listen(
 /// served model. `path` is its GGUF; every other key overrides the file
 /// layer for that model only (`ctx`, `device_cache_experts`, …), and its own
 /// `golem optimize` profile applies when the model resolves the KV cache
-/// types the sweep measured under. Returns `(name, path, layers)`.
+/// types the sweep measured under. Returns `(name, path, layers)` of the
+/// models `mode` runs; the others are skipped unchecked, with a warning.
 fn served_models<'a>(
     layers: &crate::config::Layers<'a>,
+    mode: Mode,
     no_profile: bool,
     cache_types: crate::config::CacheTypeFlags,
 ) -> Result<Vec<(String, PathBuf, crate::config::Layers<'a>)>, crate::config::ConfigError> {
@@ -161,53 +165,58 @@ fn served_models<'a>(
             "must be a table of tables",
         )
     })?;
-    models
-        .iter()
-        .map(|(name, t)| {
-            let key = format!("models.{name}");
-            let t = t
-                .as_table()
-                .ok_or_else(|| invalid(key.clone(), t.to_string(), "must be a table"))?;
-            let path = t.get("path").and_then(toml::Value::as_str).ok_or_else(|| {
-                invalid(format!("{key}.path"), t.to_string(), "missing GGUF path")
-            })?;
-            if let Some(k) = ["model", "model_name"]
-                .into_iter()
-                .find(|k| t.contains_key(*k))
-            {
-                return Err(invalid(
-                    format!("{key}.{k}"),
-                    t[k].to_string(),
-                    "not allowed: the table name is the served name, `path` its GGUF",
-                ));
-            }
-            let path = crate::config::expand_tilde(PathBuf::from(path), layers.env);
-            let mut file = layers.file.clone();
-            file.remove("models");
-            file.remove("model");
-            file.extend(
-                t.iter()
-                    .filter(|(k, _)| *k != "path")
-                    .map(|(k, v)| (k.clone(), v.clone())),
-            );
-            let l = crate::config::Layers {
-                file,
-                profile: toml::Table::new(),
-                path: layers.path.clone(),
-                env: layers.env,
-            }
-            .with_profile(&path, no_profile, cache_types)?;
-            Ok((name.clone(), path, l))
-        })
-        .collect()
+    let mut served = Vec::new();
+    for (name, t) in models {
+        let key = format!("models.{name}");
+        let t = t
+            .as_table()
+            .ok_or_else(|| invalid(key.clone(), t.to_string(), "must be a table"))?;
+        let path = t
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| invalid(format!("{key}.path"), t.to_string(), "missing GGUF path"))?;
+        let path = crate::config::expand_tilde(PathBuf::from(path), layers.env);
+        if crate::mode::skip(name, &path, mode) {
+            continue;
+        }
+        if let Some(k) = ["model", "model_name"]
+            .into_iter()
+            .find(|k| t.contains_key(*k))
+        {
+            return Err(invalid(
+                format!("{key}.{k}"),
+                t[k].to_string(),
+                "not allowed: the table name is the served name, `path` its GGUF",
+            ));
+        }
+        let mut file = layers.file.clone();
+        file.remove("models");
+        file.remove("model");
+        file.extend(
+            t.iter()
+                .filter(|(k, _)| *k != "path")
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        let l = crate::config::Layers {
+            file,
+            profile: toml::Table::new(),
+            path: layers.path.clone(),
+            env: layers.env,
+        }
+        .with_profile(&path, no_profile, cache_types)?;
+        served.push((name.clone(), path, l));
+    }
+    Ok(served)
 }
 
 /// The model `serve` loads at start, and the layers it resolves under.
 pub struct StartModel<'a> {
-    /// GGUF path.
+    /// GGUF file or EXL3 folder.
     pub path: PathBuf,
     /// Its `[models.*]` name; `None` when it came from `model`.
     pub name: Option<String>,
+    /// `model` is set but of the other mode, so `model_name` names nothing.
+    pub skipped: bool,
     /// Layers for this model (its `[models.*]` keys and profile applied).
     pub layers: crate::config::Layers<'a>,
     /// The other `[models.*]` entries.
@@ -218,15 +227,26 @@ pub struct StartModel<'a> {
 /// env > file) if set; else the `[models.*]` entry named by `model_name`
 /// (the caller's pick; in `golem.toml` it only names `model`); else the
 /// first entry, which `serve` only prices and never preloads (no default).
+/// Models of the other mode are skipped with a warning.
 pub fn start_model<'a>(
     base: &crate::config::Layers<'a>,
+    mode: Mode,
     model: Option<PathBuf>,
     model_name: Option<String>,
     no_profile: bool,
     cache_types: crate::config::CacheTypeFlags,
 ) -> Result<StartModel<'a>, Box<dyn Error>> {
-    let mut extra = served_models(base, no_profile, cache_types)?;
-    match base.model(model) {
+    let mut extra = served_models(base, mode, no_profile, cache_types)?;
+    let mut skipped = false;
+    let model = base.model(model).and_then(|p| {
+        skipped = crate::mode::skip(&p.display().to_string(), &p, mode);
+        if skipped {
+            Err("skipped".into())
+        } else {
+            Ok(p)
+        }
+    });
+    match model {
         Ok(path) => {
             let mut file = base.file.clone();
             file.remove("models");
@@ -240,13 +260,21 @@ pub fn start_model<'a>(
             Ok(StartModel {
                 path,
                 name: None,
+                skipped,
                 layers,
                 extra,
             })
         }
         Err(e) => {
             if extra.is_empty() {
-                return Err(e);
+                let models = base.file.get("models").and_then(toml::Value::as_table);
+                let configured = skipped || models.is_some_and(|m| !m.is_empty());
+                return Err(if configured {
+                    format!("no model to serve: every configured model was skipped in {mode} mode")
+                        .into()
+                } else {
+                    e
+                });
             }
             let i = match model_name {
                 Some(w) => extra
@@ -259,11 +287,20 @@ pub fn start_model<'a>(
             Ok(StartModel {
                 path,
                 name: Some(name),
+                skipped,
                 layers,
                 extra,
             })
         }
     }
+}
+
+/// Modification time in Unix seconds.
+pub fn mtime(meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    Ok(meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()))
 }
 
 /// The requested (pre-RAM-fit) configuration identity; `snapshot_ram_bytes`
@@ -273,13 +310,10 @@ pub fn effective(
     snapshot_ram_bytes: Option<u64>,
 ) -> Result<EffectiveConfig, Box<dyn Error>> {
     let path = std::fs::canonicalize(&config.model_path)?;
-    let meta = std::fs::metadata(&path)?;
+    let (model_size, model_mtime) = Mode::of(&path).files().stamp(&path)?;
     Ok(EffectiveConfig {
-        model_size: meta.len(),
-        model_mtime: meta
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
+        model_size,
+        model_mtime,
         model_path: path,
         ctx: config.n_ctx,
         parallel: config.parallel,
@@ -289,11 +323,7 @@ pub fn effective(
     })
 }
 
-/// Admits and registers a `loading` entry for `config` (§10 O5): planned
-/// VRAM is the §10 device total when layers are offloaded to a GPU, planned
-/// RAM the pool + snapshots + staging ring + host overhead.
-/// Target: pool 63 + snapshots 4 + staging 3.7 + host 2 = 72.7 GiB RAM, and
-/// the whole 24 GiB device (the expert cache takes what the rest leaves).
+/// Admits and registers a `loading` entry for `config` (§10 O5).
 pub fn register(
     reg: &Registry,
     id: String,
@@ -303,7 +333,7 @@ pub fn register(
     eff: &EffectiveConfig,
     allow_overcommit: bool,
 ) -> Result<Guard, Box<dyn Error>> {
-    let mach = crate::plan::machine(None);
+    let mach = Mode::of(&config.model_path).files().machine();
     let inst = instance(id, kind, model, config, eff, &mach)?;
     Ok(reg.admit_and_register(&inst, &mach, allow_overcommit)?)
 }
@@ -317,36 +347,7 @@ pub fn instance(
     eff: &EffectiveConfig,
     mach: &golem_plan::Machine,
 ) -> Result<Instance, Box<dyn Error>> {
-    let mach = *mach;
-    let facts = config.model_facts.ok_or("model facts unresolved")?;
-    let mut input = golem_plan::PlanInput {
-        ctx: config.n_ctx,
-        parallel: config.parallel,
-        prefill_ubatch: config.prefill_ubatch.min(config.n_ctx),
-        prefill_stream: config.prefill_stream,
-        vram_experts: 0,
-        experts: golem_plan::ExpertResidency::Pooled {
-            ram_experts: config.ram_experts_gib << 30,
-        },
-        snapshot_ram: config.snapshot_ram_bytes.unwrap_or(0),
-        vram_reserve: config
-            .vram_reserve_bytes
-            .unwrap_or_else(|| golem_plan::default_vram_reserve(mach.vram_total)),
-        victim_ring_slots: config.victim_ring_slots,
-        ws: golem_plan::WS_MEASURED,
-    };
-    input.vram_experts = explicit_cache_bytes(config, &facts, &mach, &input);
-    let planned_vram = if config.n_gpu_layers > 0 && substrate_backend() == Backend::Hip {
-        golem_plan::total(&golem_plan::vram_terms(&facts, &mach, &input))
-    } else {
-        0
-    };
-    // `ram_terms` substitutes the default pool for 0; no pool means 0 here.
-    let planned_ram = golem_plan::ram_terms(&facts, &mach, &input)
-        .iter()
-        .filter(|t| t.name != "ram_pool" || config.ram_experts_gib > 0)
-        .map(|t| t.bytes)
-        .sum();
+    let (planned_vram, planned_ram) = Mode::of(&config.model_path).files().planned(config, mach)?;
     let pid = std::process::id();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -414,28 +415,143 @@ fn check_parallel(parallel: u32, allowed: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads the model, serves until SIGINT/SIGTERM or a control-socket `stop`,
-/// then drains and tears down. The instance is registered in `reg` as `id`
-/// for its whole life; `ready` gets the endpoint once it serves.
-/// `Err(ServeError::ShutdownTimeout)` means the worker is still running:
-/// the caller must exit the process without further teardown.
-pub fn serve(
+/// GGUF files, run by llama.cpp.
+pub struct Gguf;
+
+impl ModelFiles for Gguf {
+    fn default_name(&self, path: &Path) -> Result<String, Box<dyn Error>> {
+        Ok(read_metadata(path)?
+            .kv_str("general.name")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            }))
+    }
+
+    fn stamp(&self, path: &Path) -> Result<(u64, u64), Box<dyn Error>> {
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.len(), mtime(&meta)?))
+    }
+
+    /// Every setting is one of this engine's.
+    fn refused(
+        &self,
+        _: &ServeArgs,
+        _: &crate::config::Layers<'_>,
+    ) -> Result<Vec<String>, crate::config::ConfigError> {
+        Ok(Vec::new())
+    }
+
+    fn config(
+        &self,
+        _: &str,
+        path: &Path,
+        args: &ServeArgs,
+        l: &crate::config::Layers<'_>,
+        parallel: u32,
+        ram_free: u64,
+    ) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
+        let (mut config, requested_snapshot) =
+            engine_config(&args.engine, path, parallel, l, ram_free)?;
+        if !args.no_warm_start {
+            config.warm_state_dir = golem_placement::scores::journal_dir_from(
+                data_root().as_deref().and_then(Path::to_str),
+                std::env::var("GOLEM_INSTANCE").ok().as_deref(),
+            );
+        }
+        Ok((config, requested_snapshot))
+    }
+
+    fn machine(&self) -> golem_plan::Machine {
+        crate::plan::machine(None)
+    }
+
+    /// VRAM is the §10 device total when layers are offloaded to a GPU, RAM
+    /// the pool + snapshots + staging ring + host overhead.
+    /// Target: pool 63 + snapshots 4 + staging 3.7 + host 2 = 72.7 GiB RAM, and
+    /// the whole 24 GiB device (the expert cache takes what the rest leaves).
+    fn planned(
+        &self,
+        config: &EngineConfig,
+        mach: &golem_plan::Machine,
+    ) -> Result<(u64, u64), Box<dyn Error>> {
+        let facts = config.model_facts.ok_or("model facts unresolved")?;
+        let mut input = golem_plan::PlanInput {
+            ctx: config.n_ctx,
+            parallel: config.parallel,
+            prefill_ubatch: config.prefill_ubatch.min(config.n_ctx),
+            prefill_stream: config.prefill_stream,
+            vram_experts: 0,
+            experts: golem_plan::ExpertResidency::Pooled {
+                ram_experts: config.ram_experts_gib << 30,
+            },
+            snapshot_ram: config.snapshot_ram_bytes.unwrap_or(0),
+            vram_reserve: config
+                .vram_reserve_bytes
+                .unwrap_or_else(|| golem_plan::default_vram_reserve(mach.vram_total)),
+            victim_ring_slots: config.victim_ring_slots,
+            ws: golem_plan::WS_MEASURED,
+        };
+        input.vram_experts = explicit_cache_bytes(config, &facts, mach, &input);
+        let planned_vram = if config.n_gpu_layers > 0 && substrate_backend() == Backend::Hip {
+            golem_plan::total(&golem_plan::vram_terms(&facts, mach, &input))
+        } else {
+            0
+        };
+        // `ram_terms` substitutes the default pool for 0; no pool means 0 here.
+        let planned_ram = golem_plan::ram_terms(&facts, mach, &input)
+            .iter()
+            .filter(|t| t.name != "ram_pool" || config.ram_experts_gib > 0)
+            .map(|t| t.bytes)
+            .sum();
+        Ok((planned_vram, planned_ram))
+    }
+
+    fn spawn(&self, s: Spawn) -> Result<WorkerHandle, Box<dyn Error>> {
+        Ok(spawn_worker_models(
+            s.models,
+            s.idle_unload,
+            s.snapshot_release,
+            s.preload,
+            s.coresident,
+            s.sinks,
+        )?)
+    }
+}
+
+/// What to serve.
+pub struct Plan<'a> {
+    /// Served names and configurations, the start model first.
+    pub models: Vec<(String, EngineConfig)>,
+    /// The start model loads at start.
+    pub preload: bool,
+    /// Snapshot bytes the start model asked for.
+    snapshot_ram: Option<u64>,
+    /// Layers of the start model.
+    layers: crate::config::Layers<'a>,
+    listen: Listen,
+}
+
+/// Resolves the models `mode` runs and their settings.
+pub fn resolve<'a>(
     args: &ServeArgs,
-    reg: &Registry,
-    id: String,
-    ready: impl FnOnce(&str) + Send,
-) -> Result<(), Box<dyn Error>> {
-    let base = crate::config::Layers::from_process()?;
+    base: &crate::config::Layers<'a>,
+    mode: Mode,
+) -> Result<Plan<'a>, Box<dyn Error>> {
+    let files = mode.files();
     // `--model-name` names the `model` path; it never picks a [models.*]
     // entry, so with only those every request names its model.
     let start = start_model(
-        &base,
+        base,
+        mode,
         args.model.clone(),
         None,
         args.engine.no_optimize_profile,
         (args.engine.cache_type_k, args.engine.cache_type_v),
     )?;
-    let (model, first_name, layers, extra) = (start.path, start.name, start.layers, start.extra);
+    let (model, layers) = (start.path, start.layers);
     let l = listen(args, &layers)?;
     check_parallel(
         l.parallel,
@@ -448,14 +564,78 @@ pub fn serve(
     } else {
         sys.available_memory()
     };
-    let (mut config, requested_snapshot) =
-        engine_config(&args.engine, &model, l.parallel, &layers, ram_free)?;
-    if !args.no_warm_start {
-        config.warm_state_dir = golem_placement::scores::journal_dir_from(
-            data_root().as_deref().and_then(Path::to_str),
-            std::env::var("GOLEM_INSTANCE").ok().as_deref(),
-        );
+    let config = |name: &str, path: &Path, layers: &crate::config::Layers<'_>| {
+        let refused = files.refused(args, layers)?;
+        if !refused.is_empty() {
+            return Err(format!(
+                "model `{name}`: not available in {mode} mode, remove: {}",
+                refused.join(", ")
+            )
+            .into());
+        }
+        files.config(name, path, args, layers, l.parallel, ram_free)
+    };
+    let preload = start.name.is_none();
+    let model_name = match (start.name, l.model_name.clone().filter(|_| !start.skipped)) {
+        (Some(_), Some(n)) => {
+            return Err(format!(
+                "model_name `{n}` (--model-name / GOLEM_MODEL_NAME / golem.toml) \
+                 names the `model` path, which is unset; there is no default \
+                 model: requests name a [models.*] entry"
+            )
+            .into());
+        }
+        (Some(n), None) | (None, Some(n)) => n,
+        (None, None) => files.default_name(&model)?,
+    };
+    let (first, snapshot_ram) = config(&model_name, &model, &layers)?;
+    let mut paths = vec![model.canonicalize().unwrap_or_else(|_| model.clone())];
+    let mut models = vec![(model_name.clone(), first)];
+    for (name, path, ml) in &start.extra {
+        if *name == model_name {
+            return Err(format!(
+                "[models.{name}] reuses the served name of {}",
+                model.display()
+            )
+            .into());
+        }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if paths.contains(&canon) {
+            return Err(format!("[models.{name}] repeats served path {}", path.display()).into());
+        }
+        paths.push(canon);
+        models.push((name.clone(), config(name, path, ml)?.0));
     }
+    Ok(Plan {
+        models,
+        preload,
+        snapshot_ram,
+        layers,
+        listen: l,
+    })
+}
+
+/// Loads the model, serves until SIGINT/SIGTERM or a control-socket `stop`,
+/// then drains and tears down. The instance is registered in `reg` as `id`
+/// for its whole life; `ready` gets the endpoint once it serves.
+/// `Err(ServeError::ShutdownTimeout)` means the worker is still running:
+/// the caller must exit the process without further teardown.
+pub fn serve(
+    args: &ServeArgs,
+    reg: &Registry,
+    id: String,
+    ready: impl FnOnce(&str) + Send,
+) -> Result<(), Box<dyn Error>> {
+    let base = crate::config::Layers::from_process()?;
+    let mode = Mode::resolve(&base)?;
+    let Plan {
+        models,
+        preload,
+        snapshot_ram,
+        layers,
+        listen: l,
+    } = resolve(args, &base, mode)?;
+    let (model_name, config) = models[0].clone();
     check_sinks(
         config.parallel,
         config.timing_csv.is_some() || config.routing_trace.is_some(),
@@ -471,33 +651,12 @@ pub fn serve(
             .transpose()?,
     };
     let api_key = layers.opt(args.api_key.clone(), "api_key")?;
-    let preload = first_name.is_none();
-    let model_name = match (first_name, l.model_name) {
-        (Some(_), Some(n)) => {
-            return Err(format!(
-                "model_name `{n}` (--model-name / GOLEM_MODEL_NAME / golem.toml) \
-                 names the `model` path, which is unset; there is no default \
-                 model: requests name a [models.*] entry"
-            )
-            .into());
-        }
-        (Some(n), None) | (None, Some(n)) => n,
-        (None, None) => read_metadata(&model)?
-            .kv_str("general.name")
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                model
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            }),
-    };
-    let eff = effective(&config, requested_snapshot)?;
+    let eff = effective(&config, snapshot_ram)?;
     let guard = Arc::new(register(
         reg,
         id,
         "serve",
-        model_name.clone(),
+        model_name,
         &config,
         &eff,
         args.allow_overcommit,
@@ -514,25 +673,6 @@ pub fn serve(
         )
     };
     let mut timing = sinks.timing.as_ref().map(File::try_clone).transpose()?;
-    let mut models = vec![(model_name.clone(), config.clone())];
-    let mut paths = vec![model.canonicalize().unwrap_or_else(|_| model.clone())];
-    for (name, path, ml) in &extra {
-        if *name == model_name {
-            return Err(format!(
-                "[models.{name}] reuses the served name of {}",
-                model.display()
-            )
-            .into());
-        }
-        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if paths.contains(&canon) {
-            return Err(format!("[models.{name}] repeats served path {}", path.display()).into());
-        }
-        paths.push(canon);
-        let (mut c, _) = engine_config(&args.engine, path, l.parallel, ml, ram_free)?;
-        c.warm_state_dir.clone_from(&config.warm_state_dir);
-        models.push((name.clone(), c));
-    }
     // 0 or unset: the start model stays loaded.
     let idle_unload = base
         .opt::<u64>(None, "idle_unload_min")?
@@ -545,14 +685,16 @@ pub fn serve(
     let coresident = base.get(None, "coresident", false)?;
     let model_limits: Vec<(u32, u32)> =
         models.iter().map(|(_, c)| (c.n_ctx, c.n_predict)).collect();
-    let worker = spawn_worker_models(
+    let names = models.iter().map(|(n, _)| n.clone()).collect();
+    let worker = mode.files().spawn(Spawn {
         models,
         idle_unload,
         snapshot_release,
         preload,
         coresident,
+        overcommit: args.allow_overcommit,
         sinks,
-    )?;
+    })?;
     tracing::info!(
         device_cache_experts = worker.device_cache_experts,
         "resolved device expert cache K"
@@ -575,9 +717,7 @@ pub fn serve(
     let cfg = ServerConfig {
         host: l.host,
         port: l.port,
-        models: std::iter::once(model_name)
-            .chain(extra.into_iter().map(|(n, _, _)| n))
-            .collect(),
+        models: names,
         model_limits,
         api_key,
         drain_grace: golem_server::DRAIN_GRACE,
@@ -622,7 +762,7 @@ pub fn lingering() -> bool {
 
 /// Root of per-instance state: `GOLEM_DATA_DIR`, else
 /// `$HOME/.local/share/golem`.
-fn data_root() -> Option<PathBuf> {
+pub fn data_root() -> Option<PathBuf> {
     golem_store::data_dir()
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share/golem")))
 }
@@ -634,6 +774,8 @@ pub fn log_path(id: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::mode::Mode;
+
     /// Real target, 24 GiB, ctx 4096: unset K → 0 (derived); K = 8 → 9 ×
     /// 644,022,272 B; K = 512 → clamped to the plan's max, never 513 slots.
     #[test]
@@ -768,18 +910,64 @@ mod tests {
             path: None,
             env: &env,
         };
-        let s = super::start_model(&l, None, None, true, (None, None)).unwrap();
+        let start = |name: Option<&str>| {
+            let name = name.map(str::to_owned);
+            super::start_model(&l, Mode::Gguf, None, name, true, (None, None))
+        };
+        let s = start(None).unwrap();
         assert_eq!(s.name.as_deref(), Some("ds"));
         assert_eq!(s.extra.len(), 1);
-        let s = super::start_model(&l, None, Some("glm".into()), true, (None, None)).unwrap();
+        let s = start(Some("glm")).unwrap();
         assert_eq!(
             (s.name.as_deref(), s.extra[0].0.as_str()),
             (Some("glm"), "ds")
         );
-        let e = super::start_model(&l, None, Some("nope".into()), true, (None, None))
-            .err()
-            .unwrap();
+        let e = start(Some("nope")).err().unwrap();
         assert!(e.to_string().contains("names no [models.*] entry"), "{e}");
+    }
+
+    #[test]
+    fn models_of_the_other_mode_are_skipped_unchecked() {
+        let d = std::env::temp_dir().join(format!("golem-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("quantization_config.json"),
+            r#"{"quant_method": "exl3"}"#,
+        )
+        .unwrap();
+        let d = d.display();
+        let both = format!(
+            "[models.e]\npath = \"{d}\"\nmodel = \"not allowed\"\n[models.g]\npath = \"/m/g.gguf\""
+        );
+        let start = |toml: String, mode| {
+            let l = crate::config::Layers {
+                file: toml::from_str(&toml).unwrap(),
+                ..crate::config::Layers::none()
+            };
+            super::start_model(&l, mode, None, None, true, (None, None))
+                .map(|s| (s.name, s.extra.len(), s.skipped))
+                .map_err(|e| e.to_string())
+        };
+        let g = Some("g".to_owned());
+        assert_eq!(start(both.clone(), Mode::Gguf), Ok((g.clone(), 0, false)));
+        // The EXL3 entry is checked in its own mode.
+        assert!(
+            start(both.clone(), Mode::Exl3)
+                .unwrap_err()
+                .contains("not allowed")
+        );
+        // So is a top-level `model`.
+        let top = format!("model = \"{d}\"\n{both}");
+        assert_eq!(start(top, Mode::Gguf), Ok((g, 0, true)));
+        for only in [
+            format!("model = \"{d}\""),
+            format!("[models.e]\npath = \"{d}\""),
+        ] {
+            assert_eq!(
+                start(only, Mode::Gguf).unwrap_err(),
+                "no model to serve: every configured model was skipped in gguf mode"
+            );
+        }
     }
 
     #[test]
@@ -795,7 +983,7 @@ mod tests {
             path: None,
             env: &env,
         };
-        let m = super::served_models(&l, true, (None, None)).unwrap();
+        let m = super::served_models(&l, Mode::Gguf, true, (None, None)).unwrap();
         let (n, p, ml) = &m[0];
         assert_eq!((n.as_str(), p.to_str().unwrap()), ("ds", "/h/m/ds.gguf"));
         assert_eq!(ml.get(None, "ctx", 0u32).unwrap(), 4096);
@@ -807,7 +995,7 @@ mod tests {
                 ..crate::config::Layers::none()
             };
             assert!(
-                super::served_models(&l, true, (None, None)).is_err(),
+                super::served_models(&l, Mode::Gguf, true, (None, None)).is_err(),
                 "{bad}"
             );
         }
