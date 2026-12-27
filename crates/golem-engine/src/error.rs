@@ -50,6 +50,9 @@ pub enum EngineError {
     /// The EXL3 engine failed a load or a request.
     #[error("exl3 engine: {0}")]
     Exl3(String),
+    /// The EXL3 engine cannot serve this request, now or later.
+    #[error("exl3 engine: {0}")]
+    Exl3Refused(String),
     /// llama_sampler_chain_init returned null.
     #[error("llama_sampler_chain_init returned null")]
     SamplerInit,

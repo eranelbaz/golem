@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use golem_engine::config::EngineConfig;
-use golem_plan::Machine;
+use golem_plan::{KvCacheType, Machine};
 use golem_server::{WorkerHandle, spawn_exl3_worker};
 
 use crate::config::{ConfigError, Layers};
@@ -94,7 +94,7 @@ fn start(
     let script = CString::new(script(theirs.as_raw_fd()))?;
     let thread = std::thread::Builder::new()
         .name("golem-python".into())
-        // The main thread's usual size: PyTorch and Triton expect that much.
+        // Twice the main thread's usual size: PyTorch and Triton recurse deeply.
         .stack_size(16 << 20)
         .spawn(move || {
             if let Err(e) = crate::sys::run_python(&script) {
@@ -117,6 +117,8 @@ pub fn relaunch() -> Result<(), Box<dyn Error>> {
     Err(std::process::Command::new(std::env::current_exe()?)
         .args(std::env::args_os().skip(1))
         .env("LD_LIBRARY_PATH", path)
+        // A wrong one makes Python end the process without an error envelope.
+        .env_remove("PYTHONHOME")
         .env(RELAUNCHED, "1")
         .exec()
         .into())
@@ -215,7 +217,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         ("o_direct", on(*o_direct), "true"),
         ("async_h2d", on(*async_h2d), "true"),
         ("role_major_pagein", on(*role_major_pagein), "false"),
-        ("device_wait", text(device_wait), ""),
+        ("device_wait", text(device_wait), "off"),
         ("cpu_expert_math", on(*cpu_expert_math), "false"),
         ("cpu_expert_frac", text(cpu_expert_frac), ""),
         ("cpu_expert_threads", text(cpu_expert_threads), ""),
@@ -326,7 +328,34 @@ impl ModelFiles for Exl3 {
         if !path.exists() {
             return Err(format!("model `{name}`: {} not found", path.display()).into());
         }
+        if Mode::of(path) != Mode::Exl3 {
+            return Err(format!(
+                "model `{name}`: {} is not an EXL3 folder: no quantization_config.json with \
+                 quant_method exl3",
+                path.display()
+            )
+            .into());
+        }
+        // Whole GiB below: 0.5 would become 0, which derives the largest pool.
+        if let Some(g) = l.opt(args.engine.ram_experts_gib, "ram_experts_gib")?
+            && g > 0.0
+            && g < 1.0
+        {
+            return Err(format!(
+                "model `{name}`: ram_experts_gib {g}: use at least 1, or 0 for a derived pool"
+            )
+            .into());
+        }
         let mut c = args.engine.to_config(path.to_path_buf(), l)?;
+        let (k, v) = (c.cache_type_k, c.cache_type_v);
+        let quantized = |t| matches!(t, KvCacheType::Q8_0 | KvCacheType::Q5_0 | KvCacheType::Q4_0);
+        if (k, v) != (KvCacheType::F16, KvCacheType::F16) && !(quantized(k) && quantized(v)) {
+            return Err(format!(
+                "model `{name}`: cache_type_k/cache_type_v {k}/{v}: exl3 mode takes f16/f16, or \
+                 any two of q8_0, q5_0, q4_0"
+            )
+            .into());
+        }
         c.parallel = parallel;
         let saved = c.snapshot_ram_bytes;
         Ok((c, saved))
@@ -337,7 +366,8 @@ impl ModelFiles for Exl3 {
         crate::plan::machine(Some(card as f64 / (1u64 << 30) as f64))
     }
 
-    /// As GGUF's plan: the expert cache takes what the reserve leaves.
+    /// The whole card, also with an explicit `device_cache_experts`: the
+    /// engine sizes the model only when it loads.
     fn planned(&self, config: &EngineConfig, mach: &Machine) -> Result<(u64, u64), Box<dyn Error>> {
         Ok((mach.vram_total, planned_ram(config, mach.ram_free)))
     }
@@ -429,8 +459,11 @@ mod tests {
     #[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
     fn a_script_that_fails_closes_the_socket() {
         wants_python();
-        let (mut ours, thread) = start(|_| "1 / 0\n".into()).unwrap();
-        assert_eq!(ours.read_to_string(&mut String::new()).unwrap(), 0);
+        let (mut ours, thread) =
+            start(|fd| format!("import os\nos.write({fd}, b'x')\n1 / 0\n")).unwrap();
+        let mut sent = String::new();
+        ours.read_to_string(&mut sent).unwrap();
+        assert_eq!(sent, "x", "the script ran");
         thread.join().unwrap();
     }
 
@@ -518,8 +551,44 @@ mod tests {
             err("not-direct", &["serve"], "o_direct = false\n"),
             Some(format!("{no}o_direct = false"))
         );
-        let two = parse(&["serve", "--parallel", "2"]);
-        assert_eq!(refused(&two, &Layers::none()).unwrap(), ["parallel = 2"]);
+        // Before the advice to set GOLEM_ALLOW_PARALLEL, which would not help.
+        assert_eq!(
+            err("parallel", &["serve", "--parallel", "2"], ""),
+            Some(format!("{no}parallel = 2"))
+        );
+        assert_eq!(err("wait", &["serve"], "device_wait = \"off\"\n"), None);
+    }
+
+    #[test]
+    fn values_the_engine_would_misread_are_refused_at_start() {
+        let err = |test: &str, toml: &str| {
+            let base = layers(test, &format!("{toml}[models.a]\npath = \"{{0}}/a\"\n"));
+            resolve(&parse(&["serve"]), &base)
+                .err()
+                .map(|e| e.to_string())
+        };
+        for (i, toml) in [
+            "cache_type_k = \"q8_0\"\n",
+            "cache_type_k = \"bf16\"\ncache_type_v = \"bf16\"\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let e = err(&format!("cache-{i}"), toml).unwrap();
+            assert!(e.contains("exl3 mode takes f16/f16"), "{e}");
+        }
+        let mixed = "cache_type_k = \"q8_0\"\ncache_type_v = \"q4_0\"\n";
+        assert_eq!(err("cache-ok", mixed), None);
+        let e = err("half", "ram_experts_gib = 0.5\n").unwrap();
+        assert!(e.contains("use at least 1"), "{e}");
+        assert_eq!(err("zero", "ram_experts_gib = 0\n"), None);
+    }
+
+    #[test]
+    fn a_folder_of_another_kind_is_refused_by_name() {
+        let base = layers("other-kind", "[models.a]\npath = \"{0}\"\n");
+        let e = resolve(&parse(&["serve"]), &base).err().unwrap();
+        assert!(e.to_string().contains("is not an EXL3 folder"), "{e}");
     }
 
     #[test]

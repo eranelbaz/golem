@@ -167,6 +167,11 @@ pub fn machine(vram_gib: Option<f64>) -> Machine {
 /// Runs `golem plan`; returns the process exit code (0 fits, 2 infeasible).
 pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
     let base = crate::config::Layers::from_process()?;
+    if args.model.is_none() && crate::mode::Mode::resolve(&base)? == crate::mode::Mode::Exl3 {
+        return Err(
+            "golem plan prices GGUF models only, and golem.toml has mode = \"exl3\"".into(),
+        );
+    }
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let start = crate::serve::start_model(
         &base,

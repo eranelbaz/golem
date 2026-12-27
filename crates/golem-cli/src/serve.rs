@@ -25,8 +25,9 @@ use crate::run::{EngineArgs, engine_config, fork_commit, resolved_config_line};
 /// Arguments of the `serve` subcommand.
 #[derive(clap::Args)]
 pub struct ServeArgs {
-    /// Path to the GGUF model file (first shard of a split); else
-    /// `GOLEM_MODEL`, else `model` in `golem.toml`.
+    /// Path to the GGUF model file (first shard of a split), or to the EXL3
+    /// folder with `mode = "exl3"` in `golem.toml`; else `GOLEM_MODEL`, else
+    /// `model` in `golem.toml`.
     pub model: Option<PathBuf>,
     /// Bind address [default: 127.0.0.1].
     #[arg(long)]
@@ -42,7 +43,7 @@ pub struct ServeArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub parallel: Option<u32>,
     /// Model id served on the API; default GGUF `general.name`, else the
-    /// file stem.
+    /// file stem; for EXL3 the folder's name.
     #[arg(long)]
     pub model_name: Option<String>,
     /// Reasoning delivery: `separate` → `reasoning_content`, `inline` →
@@ -138,7 +139,7 @@ fn listen(
 }
 
 /// `[models.<name>]` tables of `golem.toml` (§8.1): each names a further
-/// served model. `path` is its GGUF; every other key overrides the file
+/// served model. `path` is its file or folder; every other key overrides the file
 /// layer for that model only (`ctx`, `device_cache_experts`, …), and its own
 /// `golem optimize` profile applies when the model resolves the KV cache
 /// types the sweep measured under. Returns `(name, path, layers)` of the
@@ -174,7 +175,7 @@ fn served_models<'a>(
         let path = t
             .get("path")
             .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("{key}.path"), t.to_string(), "missing GGUF path"))?;
+            .ok_or_else(|| invalid(format!("{key}.path"), t.to_string(), "missing model path"))?;
         let path = crate::config::expand_tilde(PathBuf::from(path), layers.env);
         if crate::mode::skip(name, &path, mode) {
             continue;
@@ -186,7 +187,7 @@ fn served_models<'a>(
             return Err(invalid(
                 format!("{key}.{k}"),
                 t[k].to_string(),
-                "not allowed: the table name is the served name, `path` its GGUF",
+                "not allowed: the table name is the served name, `path` its model",
             ));
         }
         let mut file = layers.file.clone();
@@ -227,7 +228,8 @@ pub struct StartModel<'a> {
 /// env > file) if set; else the `[models.*]` entry named by `model_name`
 /// (the caller's pick; in `golem.toml` it only names `model`); else the
 /// first entry, which `serve` only prices and never preloads (no default).
-/// Models of the other mode are skipped with a warning.
+/// Configured models of the other mode are skipped with a warning; one named
+/// on the command line is an error, or another model would answer for it.
 pub fn start_model<'a>(
     base: &crate::config::Layers<'a>,
     mode: Mode,
@@ -236,6 +238,11 @@ pub fn start_model<'a>(
     no_profile: bool,
     cache_types: crate::config::CacheTypeFlags,
 ) -> Result<StartModel<'a>, Box<dyn Error>> {
+    if let Some(p) = &model
+        && let Some(kind) = crate::mode::wrong_kind(p, mode)
+    {
+        return Err(format!("{} is {kind}, which {mode} mode cannot run", p.display()).into());
+    }
     let mut extra = served_models(base, mode, no_profile, cache_types)?;
     let mut skipped = false;
     let model = base.model(model).and_then(|p| {
@@ -420,7 +427,8 @@ pub struct Gguf;
 
 impl ModelFiles for Gguf {
     fn default_name(&self, path: &Path) -> Result<String, Box<dyn Error>> {
-        Ok(read_metadata(path)?
+        Ok(read_metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
             .kv_str("general.name")
             .map(str::to_owned)
             .unwrap_or_else(|| {
@@ -453,6 +461,10 @@ impl ModelFiles for Gguf {
         parallel: u32,
         ram_free: u64,
     ) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
+        check_parallel(
+            parallel,
+            std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
+        )?;
         let (mut config, requested_snapshot) =
             engine_config(&args.engine, path, parallel, l, ram_free)?;
         if !args.no_warm_start {
@@ -553,10 +565,6 @@ pub fn resolve<'a>(
     )?;
     let (model, layers) = (start.path, start.layers);
     let l = listen(args, &layers)?;
-    check_parallel(
-        l.parallel,
-        std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
-    )?;
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let ram_free = if args.allow_overcommit {
@@ -956,7 +964,18 @@ mod tests {
                 .unwrap_err()
                 .contains("not allowed")
         );
-        // So is a top-level `model`.
+        // Named on the command line, it is refused instead.
+        let l = crate::config::Layers {
+            file: toml::from_str(&both).unwrap(),
+            ..crate::config::Layers::none()
+        };
+        let named = Some(d.to_string().into());
+        let e = super::start_model(&l, Mode::Gguf, named, None, true, (None, None));
+        assert_eq!(
+            e.err().unwrap().to_string(),
+            format!("{d} is an EXL3 model, which gguf mode cannot run")
+        );
+        // A top-level `model` is skipped too.
         let top = format!("model = \"{d}\"\n{both}");
         assert_eq!(start(top, Mode::Gguf), Ok((g, 0, true)));
         for only in [

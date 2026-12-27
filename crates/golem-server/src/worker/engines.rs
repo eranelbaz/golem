@@ -40,11 +40,11 @@ fn llama(names: &[&str], idle: Option<Duration>, hooks: TestHooks) -> WorkerHand
     .unwrap()
 }
 
-/// On a scripted Python end that answers `count` without an end.
+/// On a scripted Python end that ends the answer to `count` only when told to.
 fn exl3(names: &[&str], idle: Option<Duration>, hooks: TestHooks) -> WorkerHandle {
     let (link, _) = engine(|m: &Value| match m["op"].as_str().unwrap() {
         "generate" if m["prompt"].as_str().unwrap().contains("count") => {
-            vec![json!({"event": "text", "text": "1 "}); 2000]
+            vec![json!({"event": "text", "text": "1 "}); 20]
         }
         "cancel" => vec![done("cancelled")],
         _ => usual(m),
@@ -52,11 +52,11 @@ fn exl3(names: &[&str], idle: Option<Duration>, hooks: TestHooks) -> WorkerHandl
     let models = names
         .iter()
         .map(|n| {
-            let (name, mut cfg) = model(&format!("engines-{n}"));
+            let (name, mut cfg) = model(n);
             if *n == "broken" {
                 cfg.model_path = "/nonexistent/exl3".into();
             }
-            (name.replace("engines-", ""), cfg)
+            (name, cfg)
         })
         .collect();
     exl3::start(
@@ -166,8 +166,11 @@ fn a_request_for_another_model_switches(start: Start) {
 fn a_cancelled_request_leaves_the_next_one_alone(start: Start) {
     let w = start(&["a"], None, TestHooks::slow_decode(5));
     let (cancel, rx) = running(&w);
+    let start = Instant::now();
     cancel.store(true, Ordering::SeqCst);
     let e = end(rx);
+    // 2000 tokens at 5 ms each take 10 s.
+    assert!(start.elapsed() < Duration::from_secs(5), "cut short");
     assert!(
         matches!(e, Some(Event::Done(o)) if o.finish == FinishReason::Cancelled),
         "{e:?}"

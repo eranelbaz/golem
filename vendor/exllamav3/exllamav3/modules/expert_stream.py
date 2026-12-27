@@ -33,6 +33,10 @@ STAGING_SLOTS = 32
 SUBKEYS = ("suh", "svh", "trellis")
 
 
+class ExpertReadError(OSError):
+    """A model file cannot be read any more"""
+
+
 def get_expert_stream(module, device):
     config = module.config
     params = config.infer_params
@@ -236,7 +240,10 @@ class ExpertStream:
         try:
             self._read_once(gid, ram_slot)
         except OSError:
-            self._read_once(gid, ram_slot)
+            try:
+                self._read_once(gid, ram_slot)
+            except OSError as e:
+                raise ExpertReadError(f"expert {gid}: {e}") from e
 
 
     def _read_once(self, gid: int, ram_slot: int):
@@ -248,7 +255,7 @@ class ExpertStream:
         while got < want:
             n = os.preadv(fd, [self.ram_view[base + got : base + size]], start - head + got)
             if n <= 0 or (n % ALIGN and got + n < want):
-                raise IOError(f"expert {gid}: short read")
+                raise IOError("short read")
             got += n
 
 

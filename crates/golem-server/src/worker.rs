@@ -772,7 +772,7 @@ fn load_for<E: Engine>(
     h.swap_state(ServeState::Loading);
     tracing::info!("loading model `{}`", models[next].0);
     let mut loaded = engine.load(next, &models[next].1);
-    if loaded.is_err() && pool.iter().any(Option::is_some) {
+    if loaded.is_err() && h.get() != ServeState::Fatal && pool.iter().any(Option::is_some) {
         tracing::warn!(
             "loading `{}` beside the resident models failed; dropping them and retrying",
             models[next].0
@@ -1225,7 +1225,7 @@ fn step(
     pieces.clear();
     ended.clear();
     // `parser` borrows `model`, so text is buffered per step and delivered
-    // after: ≤ one piece per slot per step (the Task 3 `String` budget).
+    // after: ≤ one piece per slot per step.
     model.step(&mut |i, e| match e {
         SlotEvent::Text(t) => pieces.push((i, t)),
         SlotEvent::Done(o) => ended.push((i, Ok(o))),
@@ -1336,6 +1336,7 @@ fn finish(
         }
         Err(
             e @ (EngineError::ContextOverflow { .. }
+            | EngineError::Exl3Refused(_)
             | EngineError::ChatTemplate(_)
             | EngineError::Tokenize(_)
             | EngineError::TemplateApply(_)

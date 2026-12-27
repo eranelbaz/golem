@@ -50,8 +50,8 @@ enum Command {
         #[command(flatten)]
         args: run::RunArgs,
     },
-    /// Serve a local GGUF model over the OpenAI-compatible HTTP API until
-    /// SIGINT/SIGTERM.
+    /// Serve local GGUF models, or EXL3 models with `mode = "exl3"`, over the
+    /// OpenAI-compatible HTTP API until SIGINT/SIGTERM.
     Serve {
         #[command(flatten)]
         args: serve::ServeArgs,

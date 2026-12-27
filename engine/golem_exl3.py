@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
+# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens
 DRIVER = 1 * GIB                # driver memory PyTorch does not count: 0.75 GiB measured
 WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk: at most 1.83 GiB measured
 HOST = 4 * GIB                  # RAM of the process besides pool and saved state: 3.5 GiB measured
@@ -51,9 +52,9 @@ def out_of_memory(e):
 
 def failure(e):
     """The reply to a request that ended in `e`. Its kind: `fatal`, later requests would fail too; `storage`, a model
-    file is gone; `memory`; or `request`, only this one is affected"""
+    file is gone; `memory`; `invalid`, it would fail again; or `request`, only this one is affected"""
     kind = ("fatal" if isinstance(e, Broken) else "storage" if isinstance(e, Lost) else
-            "memory" if out_of_memory(e) else "request")
+            "invalid" if isinstance(e, Refused) else "memory" if out_of_memory(e) else "request")
     known = isinstance(e, (Broken, Lost, Refused))
     return dict(event = "error", kind = kind, message = str(e) if known else f"{type(e).__name__}: {e}")
 
@@ -117,6 +118,13 @@ def card_memory(domain, bus, device):
     return total, used
 
 
+def drop_page_cache(folder):
+    """The fork's loader reads through the page cache, where expert bytes must not stay"""
+    for path in glob.glob(f"{glob.escape(folder)}/*.safetensors"):
+        with open(path, "rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def lockable_ram():
     """RAM this process may still lock, less the margin exllamav3 asks for"""
     limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
@@ -132,7 +140,8 @@ def default_reserve(total):
 
 def expert_room(total, others, reserve, loaded, weights, ctx, chunk):
     """Bytes left on the card for a model's experts; `loaded` is what other models hold"""
-    work = max(WORK, 9 * ctx * 2048) * max(chunk, 2048) // 2048         # grows with ctx as GGUF's does
+    # 4 bytes per ctx and chunk token, as GGUF's measured buffers grow (T8_MEASURED): 1 GiB more at ctx 131072
+    work = (WORK + 4 * ctx * 2048) * max(chunk, 2048) // 2048
     return total - others - reserve - DRIVER - work - loaded - weights.other - weights.state
 
 
@@ -170,6 +179,9 @@ def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, ove
             raise ValueError(f"ram_experts_gib {wanted_gib} and {snapshots / GIB:.1f} GiB of saved state are above the limit "
                              f"for locked memory ({lockable / GIB:.1f} GiB): raise it (ulimit -l, LimitMEMLOCK) or lower them")
     elif experts:
+        if lockable - snapshots < GIB:
+            raise ValueError(f"the limit for locked memory ({lockable / GIB:.1f} GiB) leaves no room for an expert pool next to "
+                             f"{snapshots / GIB:.1f} GiB of saved state: raise it (ulimit -l, LimitMEMLOCK)")
         pool = min(available * 3 // 4, lockable - snapshots, experts // GIB * GIB + GIB)
         pool = min(max(0, pool) // GIB * GIB, experts)
     if overcommit:
@@ -243,7 +255,7 @@ def hide_control_tokens(tokenizer):
     for token, added in tokenizer.tokenizer.get_added_tokens_decoder().items():
         control = added.special or re.fullmatch(r"<\|.*\|>|<｜.*｜>|<unused.*>", added.content)
         if control and added.content not in TAGS:
-            pieces[token] = ""
+            pieces[token] = tokenizer.extended_id_to_piece[token] = ""      # the latter for text decoded again
 
 
 def grammar_vocabulary(tokenizer):
@@ -462,6 +474,7 @@ class Engine:
         options = cache_options(cache_types, getattr(config, "kv_lora_rank", None) is not None)
         if options:
             options["layer_type"] = CacheLayer_quant
+        config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
         net = Model.from_config(config)
         ctx = -(-ctx // PAGE) * PAGE
         chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)
@@ -495,6 +508,8 @@ class Engine:
         torch.cuda.set_per_process_memory_fraction(max(0.0, total - others - reserve - DRIVER) / total)
         try:
             net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
+            if weights.count and not streamed:
+                drop_page_cache(path)
             tokenizer = Tokenizer.from_config(config)
             hide_control_tokens(tokenizer)
             generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
@@ -614,10 +629,10 @@ class Engine:
             return results
         except Refused:
             raise
-        except OSError as e:
-            raise Lost(f"{type(e).__name__}: {e}") from e
         except Exception as e:
-            if out_of_memory(e):
+            if type(e).__name__ == "ExpertReadError" or "short read" in str(e):     # the latter from the n-gram table
+                raise Lost(f"{type(e).__name__}: {e}") from e
+            if out_of_memory(e) or isinstance(e, OSError):      # e.g. no room for Triton's kernel cache
                 raise
             raise Broken(f"{type(e).__name__}: {e}") from e
 

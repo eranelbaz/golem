@@ -110,6 +110,8 @@ enum Kind {
     /// A model file cannot be read any more.
     Storage,
     Memory,
+    /// This request can never be served.
+    Invalid,
     /// Only this request is affected.
     Request,
 }
@@ -416,6 +418,7 @@ impl LoadedModel for Exl3Model {
                     }
                     SlotEvent::Failed(EngineError::Exl3(message))
                 }
+                Kind::Invalid => SlotEvent::Failed(EngineError::Exl3Refused(message)),
                 Kind::Request => SlotEvent::Failed(EngineError::Exl3(message)),
             },
             r => return Err(link.unexpected(&r)),
@@ -558,7 +561,10 @@ pub(super) mod tests {
                         <arg_value>Paris</arg_value></tool_call>";
 
     fn folder(name: &str, config: Value, template: &str) -> (String, EngineConfig) {
-        let path = std::env::temp_dir().join(format!("golem-exl3-{}-{name}", std::process::id()));
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("golem-exl3-{}-{n}-{name}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("config.json"), config.to_string()).unwrap();
         std::fs::write(path.join("chat_template.jinja"), template).unwrap();
@@ -759,6 +765,56 @@ pub(super) mod tests {
         );
     }
 
+    /// The other end's list is in `tests/test_golem_exl3.py`.
+    #[test]
+    fn every_setting_reaches_the_engine() {
+        let (link, t) = engine(usual);
+        let (name, config) = model("a");
+        let config = EngineConfig {
+            ram_experts_gib: 40,
+            device_cache_experts: 22,
+            vram_experts_frac: 0.5,
+            vram_reserve_bytes: Some(4 << 30),
+            cache_type_k: "q8_0".parse().unwrap(),
+            cache_type_v: "q4_0".parse().unwrap(),
+            prefill_stream: true,
+            prefill_ubatch: 0,
+            snapshot_ram_bytes: Some(3 << 30),
+            ..config
+        };
+        let path = config.model_path.clone();
+        let w = start(vec![(name, config)], link);
+        let mut body = ask("a");
+        for (k, v) in [
+            ("max_tokens", json!(9)),
+            ("stop", json!(["x"])),
+            ("seed", json!(3)),
+            ("temperature", json!(0.5)),
+            ("top_p", json!(0.25)),
+            ("top_k", json!(7)),
+            ("frequency_penalty", json!(0.5)),
+            ("presence_penalty", json!(0.25)),
+        ] {
+            body[k] = v;
+        }
+        finished(&w, body);
+        stop(w);
+        let seen = t.join().unwrap();
+        assert_eq!(
+            seen[0],
+            json!({"op": "load", "model": "a", "path": path, "ctx": 4096, "ram_experts_gib": 40,
+                "device_cache_experts": 22, "vram_experts_frac": 0.5,
+                "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
+                "snapshot_ram": 3_u64 << 30, "coresident": false, "overcommit": false})
+        );
+        assert_eq!(
+            seen[1],
+            json!({"op": "generate", "model": "a", "prompt": seen[1]["prompt"], "max_tokens": 9,
+                "stop": ["x"], "seed": 3, "temperature": 0.5, "top_p": 0.25, "top_k": 7,
+                "frequency_penalty": 0.5, "presence_penalty": 0.25, "tool_grammar": null})
+        );
+    }
+
     #[test]
     fn tool_calls_work_although_the_folders_template_cannot_render_them() {
         let (link, t) = engine(usual);
@@ -847,6 +903,8 @@ pub(super) mod tests {
                 vec![json!({"event": "overflow", "prompt_tokens": 5000, "ctx": 4096})]
             }
             "generate" if m["max_tokens"] == 8 => error("OutOfMemoryError: no", "memory"),
+            "generate" if m["max_tokens"] == 9 => error("tool calls: no", "invalid"),
+            "generate" if m["max_tokens"] == 10 => error("OSError: disk full", "request"),
             _ => usual(m),
         });
         let bare = folder("bare", json!({}), "");
@@ -866,6 +924,8 @@ pub(super) mod tests {
         for (max_tokens, code) in [
             (7, ErrorCode::InvalidRequest),
             (8, ErrorCode::BackendUnavailable),
+            (9, ErrorCode::InvalidRequest),
+            (10, ErrorCode::BackendUnavailable),
         ] {
             let mut body = ask("a");
             body["max_tokens"] = json!(max_tokens);

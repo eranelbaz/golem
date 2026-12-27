@@ -216,8 +216,45 @@ fn detach_reports_child_load_failure() {
     let rt = common::tempdir_env();
     let out = golem(&rt, &["serve", "/nonexistent.gguf", "--detach"]);
     assert!(!out.status.success()); // returns, does not hang
-    assert!(String::from_utf8_lossy(&out.stderr).contains("error"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("error") && err.contains("/nonexistent.gguf"),
+        "{err}"
+    );
     assert!(ids(&rt).is_empty());
+}
+
+/// `exl3` mode without its Python packages, then with a PyTorch that fails to
+/// import: the second gets past the relaunch and into the engine's start.
+#[test]
+fn exl3_mode_reports_a_broken_installation() {
+    let rt = common::tempdir_env();
+    let model = rt.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(
+        model.join("quantization_config.json"),
+        r#"{"quant_method": "exl3"}"#,
+    )
+    .unwrap();
+    let config = rt.join("config/golem");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("golem.toml"), "mode = \"exl3\"\n").unwrap();
+    let fails = |args: &[&str], why: &str| {
+        let out = golem(&rt, &[&["serve", model.to_str().unwrap()], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert!(ids(&rt).is_empty());
+    };
+    fails(&[], "scripts/setup-exl3.sh");
+    let torch = rt.join("data/exl3-env/lib/python3.14/site-packages/torch");
+    std::fs::create_dir_all(&torch).unwrap();
+    std::fs::write(torch.join("__init__.py"), "raise ImportError('broken')\n").unwrap();
+    fails(&["--allow-overcommit"], "the engine did not start");
+    fails(
+        &["--allow-overcommit", "--detach"],
+        "the engine did not start",
+    );
 }
 
 #[test]

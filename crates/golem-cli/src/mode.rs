@@ -116,26 +116,31 @@ impl Mode {
     }
 }
 
-fn warning(name: &str, kind: Mode, mode: Mode) -> String {
-    let kind = match kind {
-        Mode::Gguf => "a GGUF",
-        Mode::Exl3 => "an EXL3",
-    };
-    format!(
-        "skipping model \"{name}\": it is {kind} model and Golem runs in {mode} mode (wrong mode)"
-    )
-}
-
-/// Warns and returns `true` when `mode` cannot run the model at `path`. A
-/// missing folder is not skipped: `serve` refuses it by name.
-pub fn skip(name: &str, path: &Path, mode: Mode) -> bool {
+/// What the model at `path` is when `mode` cannot run it. `None` for a folder
+/// that is missing or of no known kind: `serve` refuses it by name.
+pub fn wrong_kind(path: &Path, mode: Mode) -> Option<&'static str> {
     let kind = Mode::of(path);
     let missing = !path.exists() && path.extension().is_none_or(|e| e != "gguf");
-    if kind == mode || missing {
-        return false;
+    if kind == mode || missing || (kind == Mode::Gguf && path.is_dir()) {
+        return None;
     }
-    tracing::warn!("{}", warning(name, kind, mode));
-    true
+    Some(match kind {
+        Mode::Gguf => "a GGUF model",
+        Mode::Exl3 => "an EXL3 model",
+    })
+}
+
+fn warning(name: &str, kind: &str, mode: Mode) -> String {
+    format!("skipping model \"{name}\": it is {kind} and Golem runs in {mode} mode (wrong mode)")
+}
+
+/// Warns and returns `true` when `mode` cannot run the model at `path`.
+pub fn skip(name: &str, path: &Path, mode: Mode) -> bool {
+    let kind = wrong_kind(path, mode);
+    if let Some(kind) = kind {
+        tracing::warn!("{}", warning(name, kind, mode));
+    }
+    kind.is_some()
 }
 
 #[cfg(test)]
@@ -159,6 +164,10 @@ mod tests {
         assert_eq!(Mode::of(&awq), Mode::Gguf);
         assert_eq!(Mode::of(&folder("c", None)), Mode::Gguf);
         assert_eq!(Mode::of(Path::new("/nonexistent/m.gguf")), Mode::Gguf);
+        assert_eq!(wrong_kind(&exl3, Mode::Gguf), Some("an EXL3 model"));
+        let gguf = Path::new("/nonexistent/m.gguf");
+        assert_eq!(wrong_kind(gguf, Mode::Exl3), Some("a GGUF model"));
+        assert_eq!(wrong_kind(&awq, Mode::Exl3), None, "refused, not skipped");
     }
 
     #[test]
@@ -177,12 +186,12 @@ mod tests {
     #[test]
     fn the_warning_names_the_model_its_kind_and_the_mode() {
         assert_eq!(
-            warning("glm-gguf", Mode::Gguf, Mode::Exl3),
+            warning("glm-gguf", "a GGUF model", Mode::Exl3),
             "skipping model \"glm-gguf\": it is a GGUF model and Golem runs in exl3 mode \
              (wrong mode)"
         );
         assert_eq!(
-            warning("glm-exl3", Mode::Exl3, Mode::Gguf),
+            warning("glm-exl3", "an EXL3 model", Mode::Gguf),
             "skipping model \"glm-exl3\": it is an EXL3 model and Golem runs in gguf mode \
              (wrong mode)"
         );

@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import socket
@@ -31,7 +32,8 @@ def test_the_reserve_and_the_model_decide_how_many_experts_fit():
     assert per_layer(QWEN4, 1.5) == 256                 # every expert fits: no streaming
     assert per_layer(QWEN4, 4) == 232
     assert per_layer(GLM, 1.5, total = 16 * GIB) < 16 < per_layer(GLM, 1.5, total = 32 * GIB)
-    assert per_layer(GLM, 1.5, ctx = 262144) < per_layer(GLM, 1.5, chunk = 2048)
+    room = [expert_room(CARD, 0, 4 * GIB, 0, GLM, ctx, 2048) for ctx in (0, 131072)]
+    assert room[0] - room[1] == GIB                     # the work buffers grow with ctx, next to the state
     assert per_layer(GLM, 1.5, chunk = 4096) < 40
 
 
@@ -65,6 +67,8 @@ def test_ram_follows_the_rules_for_gguf():
     assert ram(lockable = 10 * GIB) == (8, 2, 0)
     with pytest.raises(ValueError, match = "locked memory"):
         ram(lockable = 10 * GIB, wanted = 40)
+    with pytest.raises(ValueError, match = "locked memory"):
+        ram(lockable = 0)
     with pytest.raises(ValueError, match = "below one full conversation"):
         ram(snapshots = GIB, state = 2 * GIB)
     with pytest.raises(ValueError, match = "free RAM"):
@@ -157,6 +161,17 @@ class OutOfMemoryError(RuntimeError):
     pass
 
 
+class ExpertReadError(OSError):
+    pass
+
+
+def test_load_takes_what_golem_sends():
+    """The other end's list is in `every_setting_reaches_the_engine` in worker/exl3.rs"""
+    assert set(inspect.signature(golem_exl3.Engine.load).parameters) == {
+        "self", "model", "path", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
+        "cache_types", "prefill_ubatch", "snapshot_ram", "coresident", "overcommit"}
+
+
 def test_only_failures_that_would_repeat_are_fatal():
     def step(outcome):
         def work():
@@ -174,13 +189,16 @@ def test_only_failures_that_would_repeat_are_fatal():
     for passing in (OutOfMemoryError("no room"), RuntimeError("CUDA out of memory. Tried"), golem_exl3.Refused("grammar")):
         with pytest.raises(type(passing)):
             step(passing)
-    with pytest.raises(golem_exl3.Lost, match = "expert 7: short read"):
-        step(OSError("expert 7: short read"))
+    for lost in (ExpertReadError("expert 7: Input/output error"), RuntimeError("ngram_gather_cpu: short read")):
+        with pytest.raises(golem_exl3.Lost, match = str(lost)):
+            step(lost)
+    with pytest.raises(OSError, match = "No space left"):       # Triton's kernel cache, not the model's disk
+        step(OSError("No space left on device"))
 
 
 def test_each_failure_has_its_kind():
     kinds = {Broken("x"): "fatal", golem_exl3.Lost("x"): "storage", OutOfMemoryError("x"): "memory",
-             RuntimeError("HIP out of memory"): "memory", golem_exl3.Refused("x"): "request", OSError("no such file"): "request"}
+             RuntimeError("HIP out of memory"): "memory", golem_exl3.Refused("x"): "invalid", OSError("no such file"): "request"}
     assert [golem_exl3.failure(e)["kind"] for e in kinds] == list(kinds.values())
     assert golem_exl3.failure(ValueError("x"))["message"] == "ValueError: x"
 
@@ -277,7 +295,7 @@ def test_the_end_is_seen_before_a_cleanup_that_never_returns():
     a.settimeout(10)
     engine, answered = FakeEngine(), threading.Event()
     engine.close = answered.wait
-    thread = threading.Thread(target = serve, args = (b, engine))
+    thread = threading.Thread(target = serve, args = (b, engine), daemon = True)
     thread.start()
     a.shutdown(socket.SHUT_WR)
     with a.makefile("r") as replies:

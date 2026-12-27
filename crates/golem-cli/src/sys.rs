@@ -1,6 +1,7 @@
 //! The CLI's process-control FFI for `serve --detach`: pipe, fork, setsid,
 //! stdio redirection, the optimize child's parent-death signal, and the
-//! `run` shutdown signal handlers and `RLIMIT_MEMLOCK` read.
+//! `run` shutdown signal handlers and `RLIMIT_MEMLOCK` read; and Python inside
+//! the process for `exl3` mode.
 #![allow(unsafe_code)]
 
 use std::fs::File;
@@ -98,7 +99,8 @@ pub fn parent_pid() -> u32 {
 }
 
 /// `_exit(2)`: leave the intermediate fork child without running atexit
-/// handlers or destructors that belong to the parent's state.
+/// handlers or destructors that belong to the parent's state, or a process
+/// whose exit handlers may hang.
 pub fn exit_now(code: i32) -> ! {
     // SAFETY: terminates the process; nothing runs afterwards.
     unsafe { libc::_exit(code) }
@@ -304,7 +306,8 @@ fn utf8(b: Vec<u8>) -> io::Result<String> {
 }
 
 /// Runs `script` in a new Python interpreter on this thread and returns when
-/// it ends. Once per process: a second call is an error.
+/// it ends. Once per process: a second call is an error. Python itself ends
+/// the process when it cannot initialise or `script` raises `SystemExit`.
 pub fn run_python(script: &std::ffi::CStr) -> Result<(), String> {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -349,7 +352,8 @@ pub fn run_python(script: &std::ffi::CStr) -> Result<(), String> {
         symbol(c"PyRun_SimpleString")?,
         symbol(c"PyEval_SaveThread")?,
     );
-    // SAFETY: the signatures are those of CPython's stable C API.
+    // SAFETY: the signatures are those of CPython 3.14, which the exact soname
+    // above pins.
     let (init, run, save) = unsafe {
         (
             std::mem::transmute::<*mut libc::c_void, Init>(init),
