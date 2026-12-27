@@ -232,6 +232,14 @@ class ExpertStream:
 
 
     def _read(self, gid: int, ram_slot: int):
+        """Once more after an error: a passing one would otherwise count as a lost disk"""
+        try:
+            self._read_once(gid, ram_slot)
+        except OSError:
+            self._read_once(gid, ram_slot)
+
+
+    def _read_once(self, gid: int, ram_slot: int):
         fd, start = self._locate_id(gid)
         head = start % ALIGN
         base = ram_slot * self.ram_stride
