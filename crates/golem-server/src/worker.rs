@@ -1,4 +1,4 @@
-//! Decode worker: owns the `!Send` `Session` (inside a `Scheduler`) on one
+//! Decode worker: owns the engine and its `!Send` models (`engine.rs`) on one
 //! std thread and batches up to `parallel` jobs across its slots; jobs queue
 //! on an unbounded channel until a slot frees. A job naming another model is held
 //! by the worker (still counted queued) until every slot drains, then swapped
@@ -14,14 +14,18 @@ use golem_api::chat::{FunctionCall, ToolCall};
 use golem_api::{ChatCompletionRequest, ErrorCode, ErrorEnvelope, MessageContent};
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
-use golem_engine::snapshot::SnapshotCache;
 use golem_engine::{
-    ChatTurn, EngineError, FinishReason, OutputParser, SamplingParams, Scheduler, Session,
-    SlotEvent, SlotJob, TurnOutcome,
+    ChatTurn, EngineError, FinishReason, OutputParser, SamplingParams, SlotEvent, TurnOutcome,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
 
 use crate::metrics::{MetricsSnapshot, code_index};
+
+mod engine;
+mod llama;
+
+use engine::{Engine, LoadedModel, Turn};
+use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
 /// never fills it; at ≤ ~10 tok/s cold decode on the target that is ≥ 25 s
@@ -188,18 +192,20 @@ impl HealthState {
         }
     }
 
-    /// Publishes (or, with `None`, clears) the loaded model's tier view,
-    /// named as served.
-    fn set_experts(&self, sch: Option<(&mut Scheduler, &str)>) {
-        let view = sch.and_then(|(s, name)| {
-            let mut v = s.session().expert_tier_view()?;
+    /// Publishes the loaded model's tier view, named as served.
+    fn set_experts(&self, model: &mut impl LoadedModel, name: &str) {
+        let view = model.expert_tiers().map(|mut v| {
             // A single unnamed model keeps the session's file stem.
             if !name.is_empty() {
                 v.model = name.to_owned();
             }
-            Some(v)
+            v
         });
         *self.experts.lock().unwrap_or_else(|p| p.into_inner()) = view;
+    }
+
+    fn clear_experts(&self) {
+        *self.experts.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Current state.
@@ -382,12 +388,12 @@ pub struct TurnSinks {
     pub trace: Option<std::fs::File>,
 }
 
-/// Loads `cfg` on a new thread (the `Session` never leaves it) and returns
+/// Loads `cfg` on a new thread (the model never leaves it) and returns
 /// once the model is loaded, or the load error.
 pub fn spawn_worker(cfg: EngineConfig, sinks: TurnSinks) -> Result<WorkerHandle, EngineError> {
     spawn(
+        |h| LlamaEngine::new(1, None, h),
         vec![(String::new(), cfg)],
-        None,
         None,
         true,
         false,
@@ -443,10 +449,11 @@ pub fn spawn_worker_models(
                 .into(),
         ));
     }
+    let n = models.len();
     spawn(
+        move |h| LlamaEngine::new(n, snapshot_release, h),
         models,
         idle_unload,
-        snapshot_release,
         preload,
         coresident,
         HealthState::new(),
@@ -462,8 +469,8 @@ pub fn spawn_worker_with_hooks(
     sinks: TurnSinks,
 ) -> Result<WorkerHandle, EngineError> {
     spawn(
+        |h| LlamaEngine::new(1, None, h),
         vec![(String::new(), cfg)],
-        None,
         None,
         true,
         false,
@@ -487,10 +494,11 @@ pub fn check_sinks(parallel: u32, recording: bool) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn spawn(
+/// Runs the engine `start` makes on a new thread.
+fn spawn<E: Engine>(
+    start: impl FnOnce(Arc<HealthState>) -> E + Send + 'static,
     models: Vec<(String, EngineConfig)>,
     idle_unload: Option<Duration>,
-    snapshot_release: Option<Duration>,
     preload: bool,
     coresident: bool,
     health: HealthState,
@@ -518,39 +526,29 @@ fn spawn(
         .name("golem-decode".into())
         .spawn(move || {
             let names: Vec<&str> = models.iter().map(|(n, _)| n.as_str()).collect();
-            let mut pool: Vec<Option<Scheduler>> = models.iter().map(|_| None).collect();
+            let mut engine = start(h.clone());
+            let mut pool: Vec<Option<E::Model>> = models.iter().map(|_| None).collect();
             let mut cur: Option<usize> = None;
-            let mut parked: Option<Parked> = None;
-            let mut stamps: Vec<Option<Vec<FileStamp>>> = models.iter().map(|_| None).collect();
             let mut first = None;
             if idle_unload.is_some() || !preload {
                 h.set(ServeState::Idle);
                 let _ = loaded_tx.send(Ok(None));
             } else {
-                stamps[0] = file_stamp(&cfg);
-                let loaded = Session::new(&cfg)
-                    .and_then(Scheduler::new)
-                    .and_then(|mut s| {
-                        // The header hashes the model file: paid at load, not
-                        // by the first request.
-                        if let Some(f) = sinks.trace.as_mut() {
-                            // Not the load self-check decode's records.
-                            s.session().discard_turn_records();
-                            s.session().write_routing_trace(f)?;
-                        }
-                        Ok(s)
-                    });
+                let loaded = engine.load(0, &cfg).and_then(|mut m| {
+                    m.start_records(&mut sinks)?;
+                    Ok(m)
+                });
                 match loaded {
-                    Ok(mut s) => {
+                    Ok(mut m) => {
                         h.loaded.store(0, Ordering::SeqCst);
-                        h.set_experts(Some((&mut s, names[0])));
+                        h.set_experts(&mut m, names[0]);
                         h.set(ServeState::Healthy);
-                        let _ = loaded_tx.send(Ok(s.session().device_cache_experts()));
-                        pool[0] = Some(s);
+                        let _ = loaded_tx.send(Ok(m.device_cache_experts()));
+                        pool[0] = Some(m);
                         cur = Some(0);
                     }
                     Err(e) => {
-                        h.set_experts(None);
+                        h.clear_experts();
                         h.set(ServeState::Fatal);
                         let _ = loaded_tx.send(Err(e));
                         return;
@@ -558,20 +556,18 @@ fn spawn(
                 }
             }
             loop {
-                let Some((i, sch)) = cur.and_then(|i| pool[i].as_mut().map(|s| (i, s))) else {
+                let Some((i, model)) = cur.and_then(|i| pool[i].as_mut().map(|m| (i, m))) else {
                     // Nothing loaded: the next job picks the model.
-                    let job = match (parked.as_ref(), snapshot_release) {
-                        (Some(p), Some(d)) => {
-                            match rx.recv_timeout(d.saturating_sub(p.since.elapsed())) {
-                                Ok(job) => job,
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                    drop_parked(&mut parked, &h, "release timeout");
-                                    continue;
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    let job = match engine.release_in() {
+                        Some(d) => match rx.recv_timeout(d) {
+                            Ok(job) => job,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                engine.release();
+                                continue;
                             }
-                        }
-                        _ => match rx.recv() {
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        },
+                        None => match rx.recv() {
                             Ok(job) => job,
                             Err(_) => return,
                         },
@@ -586,23 +582,14 @@ fn spawn(
                         let _ = job.events.try_send(Event::Failed(draining()));
                         continue;
                     }
-                    if load_for(
-                        &models,
-                        &mut pool,
-                        &mut parked,
-                        &mut stamps,
-                        next,
-                        &job,
-                        &rx,
-                        &h,
-                    ) {
+                    if load_for(&mut engine, &models, &mut pool, next, &job, &rx, &h) {
                         cur = Some(next);
                         first = Some(job);
                     }
                     continue;
                 };
                 match run(
-                    sch,
+                    model,
                     &rx,
                     &h,
                     &mut sinks,
@@ -616,31 +603,27 @@ fn spawn(
                     // Graceful only (jobs channel closed after the drain): a
                     // fatal exit's policy state is not trusted.
                     Exit::Graceful => {
-                        h.set_experts(None);
+                        h.clear_experts();
                         pool.iter_mut().flatten().for_each(save_warm_state);
                         return;
                     }
                     Exit::Fatal => {
                         h.loaded.store(usize::MAX, Ordering::SeqCst);
-                        h.set_experts(None);
+                        h.clear_experts();
                         return;
                     }
                     exit => {
-                        save_warm_state(sch);
-                        h.set_experts(None);
+                        save_warm_state(model);
+                        h.clear_experts();
                         cur = None;
                         h.loaded.store(usize::MAX, Ordering::SeqCst);
                         if matches!(exit, Exit::Idle) {
-                            let cache = sch.session().take_snapshots();
-                            parked = stamps[i].clone().and_then(|st| Parked::new(i, st, cache));
-                            if parked.is_none() {
-                                tracing::warn!("snapshot cache not parked: no file stamp or cache");
-                            }
+                            engine.park(i, model);
                         }
                         // Per-load counters restart at zero (the parked cache's
                         // too); only its locked arena outlives the session.
                         *h.metrics.lock().unwrap_or_else(|p| p.into_inner()) = MetricsSnapshot {
-                            locked_ram_bytes: parked.as_ref().map_or(0, Parked::arena_bytes),
+                            locked_ram_bytes: engine.parked_bytes(),
                             ..MetricsSnapshot::default()
                         };
                         let swap = match exit {
@@ -650,7 +633,7 @@ fn spawn(
                         if swap.is_none() || !coresident {
                             // Dropped before any next load: two never fit; the
                             // endpoint must not report the dropped model.
-                            pool.iter_mut().for_each(|s| *s = None);
+                            unload_all(&mut engine, &mut pool);
                             h.swap_state(ServeState::Idle);
                             if swap.is_none() {
                                 tracing::info!("idle: model unloaded");
@@ -658,21 +641,12 @@ fn spawn(
                         }
                         if let Some(job) = swap {
                             let next = model_index(&names, &job);
-                            let ready = if let Some(s) = pool[next].as_mut() {
+                            let ready = if let Some(m) = pool[next].as_mut() {
                                 h.loaded.store(next, Ordering::SeqCst);
-                                h.set_experts(Some((s, names[next])));
+                                h.set_experts(m, names[next]);
                                 true
                             } else {
-                                load_for(
-                                    &models,
-                                    &mut pool,
-                                    &mut parked,
-                                    &mut stamps,
-                                    next,
-                                    &job,
-                                    &rx,
-                                    &h,
-                                )
+                                load_for(&mut engine, &models, &mut pool, next, &job, &rx, &h)
                             };
                             if ready {
                                 cur = Some(next);
@@ -751,73 +725,9 @@ fn model_index(names: &[&str], job: &Job) -> usize {
     names.iter().position(|n| *n == job.req.model).unwrap_or(0)
 }
 
-/// Identity of one GGUF file: a replaced or rewritten file changes at least
-/// one field (ctime moves on every write and cannot be set back by `touch`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-
-/// Stamps of every shard of `cfg`'s model (§8.1); `None` when one is unreadable.
-fn file_stamp(cfg: &EngineConfig) -> Option<Vec<FileStamp>> {
-    use std::os::unix::fs::MetadataExt;
-    golem_gguf::shards(&cfg.model_path)
-        .ok()?
-        .iter()
-        .map(|p| {
-            let m = std::fs::metadata(p).ok()?;
-            Some(FileStamp {
-                dev: m.dev(),
-                ino: m.ino(),
-                len: m.len(),
-                mtime: (m.mtime(), m.mtime_nsec()),
-                ctime: (m.ctime(), m.ctime_nsec()),
-            })
-        })
-        .collect()
-}
-
-/// The snapshot cache of the model dropped by an idle unload, kept in RAM for
-/// the next load of the same, unchanged files (§8.1). `cache` is `None` only
-/// transiently, while a load owns it.
-struct Parked {
-    model: usize,
-    stamp: Vec<FileStamp>,
-    since: Instant,
-    cache: Option<SnapshotCache>,
-}
-
-impl Parked {
-    fn new(model: usize, stamp: Vec<FileStamp>, cache: Option<SnapshotCache>) -> Option<Self> {
-        Some(Self {
-            model,
-            stamp,
-            since: Instant::now(),
-            cache: Some(cache?),
-        })
-    }
-
-    fn arena_bytes(&self) -> u64 {
-        self.cache.as_ref().map_or(0, SnapshotCache::arena_bytes)
-    }
-}
-
-/// Drops the parked cache and reports its locked RAM as released.
-fn drop_parked(parked: &mut Option<Parked>, h: &HealthState, reason: &str) {
-    if let Some(p) = parked.take() {
-        tracing::info!(
-            arena_bytes = p.arena_bytes(),
-            reason,
-            "dropped parked snapshot cache"
-        );
-        h.metrics
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .locked_ram_bytes = 0;
+fn unload_all<E: Engine>(engine: &mut E, pool: &mut [Option<E::Model>]) {
+    for m in pool.iter_mut().filter_map(Option::take) {
+        engine.unload(m);
     }
 }
 
@@ -826,12 +736,10 @@ fn drop_parked(parked: &mut Option<Parked>, h: &HealthState, reason: &str) {
 /// On final failure answers `job` and every job already queued behind it (they
 /// leave the queue, so `parallel` > 1 never retries a minutes-long failing
 /// load per job) and stays `idle`.
-#[allow(clippy::too_many_arguments)]
-fn load_for(
+fn load_for<E: Engine>(
+    engine: &mut E,
     models: &[(String, EngineConfig)],
-    pool: &mut [Option<Scheduler>],
-    parked: &mut Option<Parked>,
-    stamps: &mut [Option<Vec<FileStamp>>],
+    pool: &mut [Option<E::Model>],
     next: usize,
     job: &Job,
     rx: &Receiver<Job>,
@@ -839,51 +747,26 @@ fn load_for(
 ) -> bool {
     h.swap_state(ServeState::Loading);
     tracing::info!("loading model `{}`", models[next].0);
-    // Stamped before the weights are read, so a file replaced while loaded
-    // never matches the state it produced.
-    let stamp = file_stamp(&models[next].1);
-    // Another model's or a changed file's cache is dropped before the load:
-    // it never coexists with another model's weights.
-    let reason = parked.as_ref().and_then(|p| {
-        if p.model != next {
-            Some("another model is loading")
-        } else if stamp.as_ref() != Some(&p.stamp) {
-            Some("model file changed")
-        } else {
-            None
-        }
-    });
-    if let Some(reason) = reason {
-        drop_parked(parked, h, reason);
-    }
-    let mut reuse = parked.as_mut().and_then(|p| p.cache.take());
-    let mut loaded = Session::with_snapshots(&models[next].1, &mut reuse).and_then(Scheduler::new);
+    let mut loaded = engine.load(next, &models[next].1);
     if loaded.is_err() && pool.iter().any(Option::is_some) {
         tracing::warn!(
             "loading `{}` beside the resident models failed; dropping them and retrying",
             models[next].0
         );
-        pool.iter_mut().for_each(|s| *s = None);
-        loaded = Session::with_snapshots(&models[next].1, &mut reuse).and_then(Scheduler::new);
+        unload_all(engine, pool);
+        loaded = engine.load(next, &models[next].1);
     }
     match loaded {
         // A drain begun mid-load: `admit` refuses the job, `run` then exits.
-        Ok(mut s) => {
+        Ok(mut m) => {
             h.loaded.store(next, Ordering::SeqCst);
-            h.set_experts(Some((&mut s, &models[next].0)));
+            h.set_experts(&mut m, &models[next].0);
             h.swap_state(ServeState::Healthy);
-            stamps[next] = stamp;
-            *parked = None;
-            pool[next] = Some(s);
+            pool[next] = Some(m);
             true
         }
         Err(e) => {
-            // A cache the failed load did not consume stays parked.
-            match (parked.as_mut(), reuse) {
-                (Some(p), cache @ Some(_)) => p.cache = cache,
-                _ => drop_parked(parked, h, "load failed"),
-            }
-            h.set_experts(None);
+            h.clear_experts();
             tracing::error!("loading `{}`: {e}", models[next].0);
             let err = ErrorEnvelope::new(
                 ErrorCode::BackendUnavailable,
@@ -928,7 +811,7 @@ enum Exit {
 /// answers each finished slot on its own event stream. `first` is admitted
 /// before any queued job.
 fn run(
-    sch: &mut Scheduler,
+    model: &mut impl LoadedModel,
     rx: &Receiver<Job>,
     health: &HealthState,
     sinks: &mut TurnSinks,
@@ -941,7 +824,7 @@ fn run(
         cur,
         idle_unload,
     } = served;
-    let n = sch.free_slots();
+    let n = model.free_slots();
     let mut runs: Vec<Option<SlotRun>> = (0..n).map(|_| None).collect();
     // Per-step event buffers, reused: no allocation per step.
     let mut pieces: Vec<(usize, String)> = Vec::with_capacity(n);
@@ -950,7 +833,7 @@ fn run(
     let mut slot_tokens = vec![0u64; n];
     let mut steps = 0u64;
     let mut last_save = Instant::now();
-    publish_metrics(sch, health, &slot_tokens);
+    publish_metrics(model, health, &slot_tokens);
     loop {
         // Before a blocking `recv`: a finished job must not stay "busy".
         if std::mem::take(&mut changed) {
@@ -959,7 +842,7 @@ fn run(
         // Block only when every slot is free; else poll between steps.
         let idle = runs.iter().all(Option::is_none);
         let mut taken = 0;
-        while sch.free_slots() > 0 {
+        while model.free_slots() > 0 {
             let job = if let Some(j) = first.take() {
                 j
             } else if let Some(j) = held.take() {
@@ -1005,7 +888,7 @@ fn run(
                 held = Some(job);
                 break;
             }
-            match admit(sch, &mut runs, job, health) {
+            match admit(model, &mut runs, job, health) {
                 Ok(()) => {
                     changed = true;
                     taken += 1;
@@ -1038,14 +921,14 @@ fn run(
         if runs.iter().all(Option::is_none) {
             continue;
         }
-        if storage_lost(sch, &mut runs, health) {
+        if storage_lost(model, &mut runs, health) {
             refuse_held(&mut held, health, storage_unavailable());
             refuse_all(rx, health);
             return Exit::Fatal;
         }
         let stepped = catch_unwind(AssertUnwindSafe(|| {
             step(
-                sch,
+                model,
                 &mut runs,
                 &mut pieces,
                 &mut ended,
@@ -1057,12 +940,12 @@ fn run(
         health.mark_progress();
         steps += 1;
         if steps.is_multiple_of(METRICS_EVERY) {
-            publish_metrics(sch, health, &slot_tokens);
+            publish_metrics(model, health, &slot_tokens);
         }
         // A step error (or panic) after `llama_decode` leaves every slot's
         // sequence in an unknown state, so the worker is fatal and every
         // slot fails with it; per-slot batch failures are recovered inside
-        // `Scheduler::step` and arrive as `SlotEvent::Failed`.
+        // `LoadedModel::step` and arrive as `SlotEvent::Failed`.
         let fatal = match stepped {
             Ok(Ok(finished)) => {
                 changed = finished;
@@ -1071,13 +954,13 @@ fn run(
                     && runs.iter().all(Option::is_none)
                     && last_save.elapsed() >= WARM_SAVE_EVERY
                 {
-                    save_warm_state(sch);
+                    save_warm_state(model);
                     last_save = Instant::now();
                 }
                 false
             }
             // A page-in failed mid-decode on a dead shard (ABI v13).
-            Ok(Err(EngineError::StorageUnavailable)) if storage_lost(sch, &mut runs, health) => {
+            Ok(Err(EngineError::StorageUnavailable)) if storage_lost(model, &mut runs, health) => {
                 refuse_held(&mut held, health, storage_unavailable());
                 refuse_all(rx, health);
                 return Exit::Fatal;
@@ -1111,8 +994,8 @@ fn run(
 }
 
 /// Best-effort warm-start save: an error is logged, never fails a request.
-fn save_warm_state(sch: &mut Scheduler) {
-    if let Err(e) = sch.session().save_warm_state() {
+fn save_warm_state(model: &mut impl LoadedModel) {
+    if let Err(e) = model.save_warm_state() {
         tracing::warn!("warm-start scores: {e}");
     }
 }
@@ -1121,8 +1004,12 @@ fn save_warm_state(sch: &mut Scheduler) {
 /// health reads, never per expert): a shard with no readable replica fails
 /// every in-flight job with 503 `golem_storage_unavailable` and moves the
 /// instance to `fatal-io`.
-fn storage_lost(sch: &mut Scheduler, runs: &mut [Option<SlotRun>], health: &HealthState) -> bool {
-    if sch.session().storage_health() != Some(golem_store::InstanceHealth::FatalIo) {
+fn storage_lost(
+    model: &mut impl LoadedModel,
+    runs: &mut [Option<SlotRun>],
+    health: &HealthState,
+) -> bool {
+    if !model.storage_lost() {
         return false;
     }
     health.set(ServeState::FatalIo);
@@ -1132,7 +1019,7 @@ fn storage_lost(sch: &mut Scheduler, runs: &mut [Option<SlotRun>], health: &Heal
             run.permit.send(Event::Failed(storage_unavailable()));
         }
     }
-    publish_metrics(sch, health, &[]);
+    publish_metrics(model, health, &[]);
     true
 }
 
@@ -1160,13 +1047,14 @@ fn storage_unavailable() -> ErrorEnvelope {
     )
 }
 
-/// Copies the session's counters into the shared snapshot: one `try_lock`,
+/// Copies the model's counters into the shared snapshot: one `try_lock`,
 /// skipped on contention (the next cadence point republishes).
-fn publish_metrics(sch: &mut Scheduler, health: &HealthState, slot_tokens: &[u64]) {
+fn publish_metrics(model: &mut impl LoadedModel, health: &HealthState, slot_tokens: &[u64]) {
     let Ok(mut m) = health.metrics.try_lock() else {
         return;
     };
-    m.refresh(sch.session(), slot_tokens);
+    model.metrics(&mut m);
+    m.set_slot_tokens(slot_tokens);
 }
 
 /// Fatal worker: drops every in-flight job (its stream closes before a
@@ -1183,10 +1071,10 @@ fn draining() -> ErrorEnvelope {
     ErrorEnvelope::new(ErrorCode::Busy, "server draining")
 }
 
-/// Renders, tokenizes and admits one job. `Err(true)`: the worker is no
-/// longer usable; `Err(false)`: the job was answered and dropped.
+/// Renders and admits one job. `Err(true)`: the worker is no longer usable;
+/// `Err(false)`: the job was answered and dropped.
 fn admit(
-    sch: &mut Scheduler,
+    model: &mut impl LoadedModel,
     runs: &mut [Option<SlotRun>],
     job: Job,
     health: &HealthState,
@@ -1268,32 +1156,23 @@ fn admit(
     let invalid = |e: EngineError| {
         Event::Failed(ErrorEnvelope::new(ErrorCode::InvalidRequest, e.to_string()))
     };
-    let rendered = match sch.session().render(&base) {
-        Ok(r) => r,
-        Err(e) => {
-            permit.send(invalid(e));
-            return Err(false);
-        }
-    };
-    let tokens = match sch.tokenize(&rendered.prompt) {
-        Ok(t) => t,
-        Err(e) => {
-            permit.send(invalid(e));
-            return Err(false);
-        }
-    };
     let parsed = tool_mode || job.reasoning == ReasoningMode::Separate;
-    let slot_job = SlotJob {
-        tokens,
-        sampling,
-        max_tokens: req.max_tokens,
-        stop,
-        cancel: job.cancel.clone(),
-        // Kept for its parser; only tool-mode renders carry a grammar.
-        rendered: parsed.then_some(rendered),
-    };
-    let Ok(id) = sch.admit(slot_job) else {
-        unreachable!("admit runs only while a slot is free");
+    let admitted = model.render(&base).and_then(|rendered| {
+        model.admit(Turn {
+            rendered,
+            parsed,
+            sampling,
+            max_tokens: req.max_tokens,
+            stop,
+            cancel: job.cancel.clone(),
+        })
+    });
+    let id = match admitted {
+        Ok(id) => id,
+        Err(e) => {
+            permit.send(invalid(e));
+            return Err(false);
+        }
     };
     runs[id] = Some(SlotRun {
         job,
@@ -1304,36 +1183,14 @@ fn admit(
         first_piece: None,
     });
     #[cfg(any(test, feature = "test-support"))]
-    if health.hooks.fail_storage.swap(false, Ordering::SeqCst) {
-        sch.session().fail_storage_for_test();
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    if health
-        .hooks
-        .fail_storage_in_read
-        .swap(false, Ordering::SeqCst)
-    {
-        sch.session().fail_storage_in_read_for_test();
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    if let n @ 1.. = health.hooks.fail_gen_step.swap(0, Ordering::SeqCst) {
-        sch.session().fail_generation_step_for_test(n);
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    if health
-        .hooks
-        .fail_storage_in_stream_read
-        .swap(false, Ordering::SeqCst)
-    {
-        sch.session().fail_storage_in_stream_read_for_test();
-    }
+    model.inject(&health.hooks);
     Ok(())
 }
 
-/// One scheduler step; delivers each slot's pieces and terminal events.
+/// One model step; delivers each slot's pieces and terminal events.
 /// `Ok(true)` when a slot finished (the in-flight set changed).
 fn step(
-    sch: &mut Scheduler,
+    model: &mut impl LoadedModel,
     runs: &mut [Option<SlotRun>],
     pieces: &mut Vec<(usize, String)>,
     ended: &mut Vec<(usize, Result<TurnOutcome, EngineError>)>,
@@ -1343,15 +1200,15 @@ fn step(
 ) -> Result<bool, EngineError> {
     pieces.clear();
     ended.clear();
-    // `parser` borrows `sch`, so text is buffered per step and delivered
+    // `parser` borrows `model`, so text is buffered per step and delivered
     // after: ≤ one piece per slot per step (the Task 3 `String` budget).
-    sch.step(&mut |i, e| match e {
+    model.step(&mut |i, e| match e {
         SlotEvent::Text(t) => pieces.push((i, t)),
         SlotEvent::Done(o) => ended.push((i, Ok(o))),
         SlotEvent::Failed(e) => ended.push((i, Err(e))),
     })?;
     // Greedy slots replay a degraded batch, so no `Failed` may carry it.
-    if let Some(k) = sch.take_degraded() {
+    if let Some(k) = model.take_degraded() {
         tracing::warn!("{}", EngineError::DeviceCacheDegraded(k));
         if health.get() == ServeState::Healthy {
             health.set(ServeState::Degraded);
@@ -1375,48 +1232,23 @@ fn step(
         }
         #[cfg(any(test, feature = "test-support"))]
         std::thread::sleep(Duration::from_millis(health.hooks.slow_ms));
-        run.piece(sch.parser(i), &t);
+        run.piece(model.parser(i), &t);
     }
     let finished = !ended.is_empty();
     for (i, res) in ended.drain(..) {
         let Some(run) = runs[i].take() else { continue };
-        flush_turn(sch, sinks, res.is_ok());
-        finish(sch, run, i, res, health);
+        model.flush_records(sinks, res.is_ok());
+        finish(model, run, i, res, health);
     }
     if finished {
-        publish_metrics(sch, health, slot_tokens);
+        publish_metrics(model, health, slot_tokens);
     }
     Ok(finished)
 }
 
-/// Turn-end record flush, best-effort like `run`'s: a write error is logged,
-/// never fails the request. A failed turn's rows are dropped; a cancelled
-/// turn's partial rows are kept (the routing ran).
-fn flush_turn(sch: &mut Scheduler, sinks: &mut TurnSinks, ok: bool) {
-    use std::io::{BufWriter, Write};
-    let s = sch.session();
-    if !ok {
-        s.discard_turn_records();
-        return;
-    }
-    // One write(2) per turn, not per row (~21k trace rows per 511-step turn).
-    if let Some(f) = sinks.timing.as_mut() {
-        let mut w = BufWriter::new(f);
-        if let Err(e) = s.write_timing(&mut w).and_then(|()| w.flush()) {
-            tracing::warn!("timing csv: {e}");
-        }
-    }
-    if let Some(f) = sinks.trace.as_mut() {
-        let mut w = BufWriter::new(f);
-        if let Err(e) = s.write_routing_trace(&mut w).and_then(|()| w.flush()) {
-            tracing::warn!("routing trace: {e}");
-        }
-    }
-}
-
 /// Final flushes and the slot's one terminal event.
 fn finish(
-    sch: &mut Scheduler,
+    model: &mut impl LoadedModel,
     mut run: SlotRun,
     id: usize,
     res: Result<TurnOutcome, EngineError>,
@@ -1429,7 +1261,7 @@ fn finish(
         ..
     } = &mut run;
     let send = |ev: Event| try_deliver(job, slow_client, ev);
-    let called = match (output.as_mut(), sch.parser(id)) {
+    let called = match (output.as_mut(), model.parser(id)) {
         (Some(ts), Some(p)) => {
             ts.push(p, "", false, &send);
             ts.calls > 0
@@ -1447,7 +1279,7 @@ fn finish(
     {
         let mut snap = health.snapshot.lock().unwrap_or_else(|p| p.into_inner());
         snap.turns += 1;
-        snap.device_cache_skip_ratio = sch.session().device_cache_stats().map(|s| s.skip_ratio);
+        snap.device_cache_skip_ratio = model.skip_ratio();
     }
     let event = match res {
         Ok(o)
@@ -1742,6 +1574,7 @@ fn message_text(m: &golem_api::ChatMessage) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::llama::{Parked, file_stamp};
     use super::*;
 
     const GLM: &str = include_str!("../../golem-engine/tests/fixtures/glm-5.3-flash.jinja");
@@ -1765,7 +1598,7 @@ mod tests {
     }
 
     fn parked_for(cfg: &EngineConfig) -> Parked {
-        let cache = SnapshotCache::new(
+        let cache = golem_engine::snapshot::SnapshotCache::new(
             golem_engine::p3_glue::PinnedArena::heap_for_test(4096),
             golem_engine::snapshot::SnapshotShape {
                 n_ctx: 8,
@@ -1791,27 +1624,18 @@ mod tests {
             snapshot_ram_bytes: Some(1),
             ..crate::test_engine_config()
         };
-        let mut parked = Some(parked_for(&cfg));
-        let models = vec![("tiny-moe".to_owned(), cfg)];
         let (j, mut ev) = job("hi", 1);
         let (_tx, rx) = channel::<Job>();
-        let h = HealthState::new();
+        let h = Arc::new(HealthState::new());
         h.queued.store(1, Ordering::SeqCst);
-        let mut pool: Vec<Option<Scheduler>> = vec![None];
-        let mut stamps = vec![None];
-        assert!(!load_for(
-            &models,
-            &mut pool,
-            &mut parked,
-            &mut stamps,
-            0,
-            &j,
-            &rx,
-            &h
-        ));
+        let mut engine = LlamaEngine::new(1, None, h.clone());
+        engine.parked = Some(parked_for(&cfg));
+        let models = vec![("tiny-moe".to_owned(), cfg)];
+        let mut pool = vec![None];
+        assert!(!load_for(&mut engine, &models, &mut pool, 0, &j, &rx, &h));
         assert!(matches!(ev.try_recv(), Ok(Event::Failed(_))));
-        assert_eq!(parked.as_ref().map(Parked::arena_bytes), Some(4096));
-        assert!(stamps[0].is_none(), "failed load recorded a stamp");
+        assert_eq!(engine.parked.as_ref().map(Parked::arena_bytes), Some(4096));
+        assert!(engine.stamps[0].is_none(), "failed load recorded a stamp");
     }
 
     /// A parked cache of another model or of a touched file never survives
@@ -1824,42 +1648,24 @@ mod tests {
         };
         let models = vec![("a".to_owned(), cfg.clone()), ("b".to_owned(), cfg.clone())];
         let (_tx, rx) = channel::<Job>();
-        let h = HealthState::new();
-        let mut pool: Vec<Option<Scheduler>> = vec![None, None];
-        let mut stamps = vec![None, None];
-        let mut parked = Some(parked_for(&cfg)); // parked for model 0
+        let h = Arc::new(HealthState::new());
+        let mut engine = LlamaEngine::new(2, None, h.clone());
+        let mut pool = vec![None, None];
+        engine.parked = Some(parked_for(&cfg)); // parked for model 0
         h.metrics.lock().unwrap().locked_ram_bytes = 4096;
         let (j, _ev) = job("hi", 1);
         h.queued.store(1, Ordering::SeqCst);
-        assert!(!load_for(
-            &models,
-            &mut pool,
-            &mut parked,
-            &mut stamps,
-            1,
-            &j,
-            &rx,
-            &h
-        ));
-        assert!(parked.is_none(), "another model's cache kept");
+        assert!(!load_for(&mut engine, &models, &mut pool, 1, &j, &rx, &h));
+        assert!(engine.parked.is_none(), "another model's cache kept");
         assert_eq!(h.metrics.lock().unwrap().locked_ram_bytes, 0, "gauge stale");
-        assert!(stamps[1].is_none(), "failed load recorded a stamp");
+        assert!(engine.stamps[1].is_none(), "failed load recorded a stamp");
         let mut stale = parked_for(&cfg);
         stale.stamp[0].mtime.0 -= 1;
-        parked = Some(stale);
+        engine.parked = Some(stale);
         h.metrics.lock().unwrap().locked_ram_bytes = 4096;
         h.queued.store(1, Ordering::SeqCst);
-        assert!(!load_for(
-            &models,
-            &mut pool,
-            &mut parked,
-            &mut stamps,
-            0,
-            &j,
-            &rx,
-            &h
-        ));
-        assert!(parked.is_none(), "changed file's cache kept");
+        assert!(!load_for(&mut engine, &models, &mut pool, 0, &j, &rx, &h));
+        assert!(engine.parked.is_none(), "changed file's cache kept");
         assert_eq!(h.metrics.lock().unwrap().locked_ram_bytes, 0, "gauge stale");
     }
 
