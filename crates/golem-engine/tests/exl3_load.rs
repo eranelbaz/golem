@@ -61,6 +61,11 @@ fn refuses_dims_off_the_block() {
     refused(Broken::Dim);
 }
 
+#[test]
+fn refuses_other_architectures() {
+    refused(Broken::Arch);
+}
+
 #[cfg(feature = "hip-tests")]
 mod hip {
     use super::*;

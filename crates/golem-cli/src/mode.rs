@@ -107,6 +107,14 @@ impl Mode {
         layers.get(None, "mode", Self::Gguf)
     }
 
+    /// The kind of model this mode runs, for messages.
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::Gguf => "a GGUF model",
+            Self::Exl3 => "an EXL3 model",
+        }
+    }
+
     /// The kind of model this mode runs.
     pub fn files(self) -> &'static dyn ModelFiles {
         match self {
@@ -124,10 +132,7 @@ pub fn wrong_kind(path: &Path, mode: Mode) -> Option<&'static str> {
     if kind == mode || missing || (kind == Mode::Gguf && path.is_dir()) {
         return None;
     }
-    Some(match kind {
-        Mode::Gguf => "a GGUF model",
-        Mode::Exl3 => "an EXL3 model",
-    })
+    Some(kind.model())
 }
 
 /// Refuses an EXL3 folder for a command that knows only GGUF.

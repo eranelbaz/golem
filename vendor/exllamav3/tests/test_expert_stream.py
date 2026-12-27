@@ -1,6 +1,7 @@
 """The expert stream's reads, evictions and failures, on CPU memory and a real file"""
 import contextlib
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -81,5 +82,16 @@ def test_a_failed_guess_is_read_again_when_the_expert_is_needed(stream):
     stream.predicted = {5}
     stream.prefetch()
     assert isinstance(stream.ram_read[stream.ram_of[5]].exception(), ExpertReadError)
+    stream._bring_in([5])
+    assert held(stream, 5) == [6]
+
+
+def test_a_guess_that_fails_while_the_expert_is_needed_is_read_again(stream):
+    fail(stream, 2)
+    read, finish, needed = stream._read_once, stream._finish_read, threading.Event()
+    stream._read_once = lambda *a: needed.wait(10) and read(*a)
+    stream._finish_read = lambda *a: (needed.set(), finish(*a))[1]
+    stream.predicted = {5}
+    stream.prefetch()
     stream._bring_in([5])
     assert held(stream, 5) == [6]

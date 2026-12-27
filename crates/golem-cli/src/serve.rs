@@ -277,8 +277,7 @@ pub fn start_model<'a>(
                 let models = base.file.get("models").and_then(toml::Value::as_table);
                 let configured = skipped || models.is_some_and(|m| !m.is_empty());
                 return Err(if configured {
-                    format!("no model to serve: every configured model was skipped in {mode} mode")
-                        .into()
+                    format!("none of the configured models is {}", mode.model()).into()
                 } else {
                     e
                 });
@@ -427,8 +426,7 @@ pub struct Gguf;
 
 impl ModelFiles for Gguf {
     fn default_name(&self, path: &Path) -> Result<String, Box<dyn Error>> {
-        Ok(read_metadata(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
+        Ok(read_metadata(path)?
             .kv_str("general.name")
             .map(str::to_owned)
             .unwrap_or_else(|| {
@@ -984,7 +982,7 @@ mod tests {
         ] {
             assert_eq!(
                 start(only, Mode::Gguf).unwrap_err(),
-                "no model to serve: every configured model was skipped in gguf mode"
+                "none of the configured models is a GGUF model"
             );
         }
     }

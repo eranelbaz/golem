@@ -5,7 +5,7 @@
 //! consumers (VRAM budget).
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 
 use golem_gguf as raw_gguf;
@@ -187,16 +187,27 @@ pub struct TensorMeta {
 /// shard of the model.
 ///
 /// Never maps tensor data — tensor `offset`s are recorded, not followed.
+/// Errors name the shard.
 pub fn read_metadata(path: &Path) -> Result<GgufMetadata, EngineError> {
-    let mut shards = raw_gguf::shards(path)?.into_iter();
+    let read = |p: &Path| read_file(p).map_err(|e| in_file(p, e));
+    let mut shards = raw_gguf::shards(path)
+        .map_err(|e| in_file(path, e.into()))?
+        .into_iter();
     let first = shards.next().unwrap_or_else(|| path.to_path_buf());
-    let mut metadata = read_file(&first)?;
+    let mut metadata = read(&first)?;
     for shard in shards {
-        let part = read_file(&shard)
-            .map_err(|e| EngineError::InvalidModel(format!("{}: {e}", shard.display())))?;
-        metadata.tensors.extend(part.tensors);
+        metadata.tensors.extend(read(&shard)?.tensors);
     }
     Ok(metadata)
+}
+
+fn in_file(path: &Path, e: EngineError) -> EngineError {
+    let path = path.display();
+    match e {
+        EngineError::Io(e) => io::Error::new(e.kind(), format!("{path}: {e}")).into(),
+        EngineError::InvalidModel(e) => EngineError::InvalidModel(format!("{path}: {e}")),
+        e => e,
+    }
 }
 
 fn read_file(path: &Path) -> Result<GgufMetadata, EngineError> {
@@ -323,12 +334,20 @@ mod tests {
         assert_eq!(names, ["t0", "t1"]);
         assert_eq!(m.kv_u64("split.no"), Some(0));
 
-        std::fs::remove_file(dir.join("m-00002-of-00002.gguf")).unwrap();
-        let e = read_metadata(&dir.join("m-00001-of-00002.gguf"))
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("m-00002-of-00002.gguf"), "{e}");
+        let error = || {
+            read_metadata(&dir.join("m-00001-of-00002.gguf"))
+                .err()
+                .unwrap()
+        };
+        let second = dir.join("m-00002-of-00002.gguf");
+        std::fs::write(&second, b"NOPE").unwrap();
+        let e = error().to_string();
+        let prefix = format!("invalid GGUF model: {}: ", second.display());
+        assert!(e.starts_with(&prefix), "{e}");
+        std::fs::remove_file(&second).unwrap();
+        let e = error();
+        assert!(matches!(e, EngineError::Io(_)), "{e}");
+        assert!(e.to_string().contains("m-00002-of-00002.gguf"), "{e}");
     }
 
     #[test]

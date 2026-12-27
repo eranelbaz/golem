@@ -79,6 +79,7 @@ enum Reply {
     Ready,
     Loaded {
         notes: Vec<String>,
+        locked: u64,
     },
     Unloaded,
     Progress,
@@ -186,16 +187,6 @@ impl Link {
     }
 }
 
-/// Bytes this process has locked, which is the engine's expert pool and saved
-/// state, from the text of `/proc/self/status`.
-fn locked_ram(status: &str) -> u64 {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmLck:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-        .map_or(0, |kb| kb * 1024)
-}
-
 struct OnExit<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Drop for OnExit<F> {
@@ -245,11 +236,12 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             "coresident": self.coresident,
             "overcommit": self.overcommit,
         }))?;
-        match link.wait()? {
-            Reply::Loaded { notes } => {
+        let locked = match link.wait()? {
+            Reply::Loaded { notes, locked } => {
                 for note in notes {
                     tracing::warn!("model `{name}`: {note}");
                 }
+                locked
             }
             Reply::Error {
                 message,
@@ -257,13 +249,14 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             } => return Err(link.lost(message)),
             Reply::Error { message, .. } => return Err(EngineError::Exl3(message)),
             r => return Err(link.unexpected(&r)),
-        }
+        };
         drop(link);
         Ok(Exl3Model {
             link: self.link.clone(),
             name: name.clone(),
             chat,
             n_predict: cfg.n_predict,
+            locked,
             turn: None,
             parser: None,
             short: Vec::new(),
@@ -312,6 +305,8 @@ struct Exl3Model {
     name: String,
     chat: ChatTemplates,
     n_predict: u32,
+    /// Bytes of the expert pool and the saved K/V pages.
+    locked: u64,
     turn: Option<Running>,
     /// Of the running or just finished turn.
     parser: Option<OutputParser>,
@@ -464,8 +459,7 @@ impl LoadedModel for Exl3Model {
     }
 
     fn metrics(&mut self, m: &mut MetricsSnapshot) {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        m.locked_ram_bytes = locked_ram(&status);
+        m.locked_ram_bytes = self.locked;
     }
 
     fn expert_tiers(&mut self) -> Option<ExpertTierView> {
@@ -646,7 +640,7 @@ pub(super) mod tests {
 
     pub fn usual(m: &Value) -> Vec<Value> {
         match m["op"].as_str().unwrap() {
-            "load" => vec![json!({"event": "loaded", "notes": ["a note"]})],
+            "load" => vec![json!({"event": "loaded", "notes": ["a note"], "locked": 4096})],
             "unload" => vec![json!({"event": "unloaded"})],
             "generate" if !m["tool_grammar"].is_null() => {
                 vec![json!({"event": "text", "text": CALL}), done("stop")]
@@ -763,6 +757,9 @@ pub(super) mod tests {
             (ServeState::Healthy, Some(0))
         );
         until("not pending", || !w.health.pending());
+        until("locked RAM", || {
+            w.health.metrics.lock().unwrap().locked_ram_bytes == 4096
+        });
         stop(w);
         let seen = t.join().unwrap();
         assert_eq!(ops(&seen), ["load a", "generate a"]);
@@ -987,12 +984,6 @@ pub(super) mod tests {
         assert_eq!(w.health.get(), ServeState::Fatal);
         stop(w);
         assert_eq!(ops(&t.join().unwrap()), ["load a", "generate a", "load b"]);
-    }
-
-    #[test]
-    fn locked_ram_is_read_from_the_process_status() {
-        assert_eq!(locked_ram("VmPin:\t 1 kB\nVmLck:\t  2048 kB\n"), 2 << 20);
-        assert_eq!(locked_ram(""), 0);
     }
 
     #[test]

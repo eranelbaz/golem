@@ -326,9 +326,7 @@ class ExpertStream:
                 misses.append(g)
             if g in self.ram_of and not scan:
                 self.ram_of.move_to_end(g)
-        # A guess whose read failed leaves the pool here and is read again
-        in_ram = [g for g in misses if g in self.ram_of
-                  and (self._is_reading(g) or self._finish_read(g, self.ram_of[g]) is None)]
+        in_ram = [g for g in misses if g in self.ram_of]
         waiting = [g for g in in_ram if self._is_reading(g)]
         ready = [g for g in in_ram if g not in waiting]
         absent = [g for g in misses if g not in self.ram_of]
@@ -338,6 +336,8 @@ class ExpertStream:
                 pending.extend((g, self._start_read(g, scan)) for g in absent)
                 absent = []
             for g in ready + waiting:
+                if self._finish_read(g, self.ram_of[g]) is not None:
+                    self._start_read(g, scan)                       # a failed guess, into the slot it just freed
                 self._copy(g, self.ram_of[g])
             for g in absent:
                 if len(pending) == STAGING_SLOTS:

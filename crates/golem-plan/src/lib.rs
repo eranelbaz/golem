@@ -1205,6 +1205,12 @@ mod tests {
             let ws = |m| get(&plan(m, &box24(), &i).vram, "ws");
             assert_eq!(ws(&exl3) - ws(&glm()), scratch);
         }
+        let absurd = ModelFacts {
+            exl3_k_max: u32::MAX,
+            top_k: u32::MAX,
+            ..glm()
+        };
+        assert!(exl3_scratch_bytes(&absurd, u32::MAX) > 1 << 59);
     }
 
     #[test]

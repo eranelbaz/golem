@@ -239,7 +239,7 @@ class FakeEngine:
         self.calls.append(("load", model, settings))
         if model == "bad":
             raise AssertionError("expert stream: gateless experts are not supported")
-        return ["a note"]
+        return {"notes": ["a note"], "locked": 4096}
 
     def unload(self, model):
         self.calls.append(("unload", model))
@@ -289,7 +289,7 @@ def link():
 def test_requests_get_their_replies(link):
     ask, reply, engine = link
     ask(op = "load", model = "m", ctx = 4096)
-    assert reply() == {"event": "loaded", "notes": ["a note"]}
+    assert reply() == {"event": "loaded", "notes": ["a note"], "locked": 4096}
     ask(op = "generate", model = "m", prompt = "hi")
     assert reply() == {"event": "text", "text": "hé"}
     assert reply()["event"] == "done"

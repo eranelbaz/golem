@@ -979,13 +979,14 @@ struct NllRow {
     nll: Vec<f64>,
 }
 
-/// Whether `text`, which has no line end, is an [`NllRow`] cut short by an
-/// interrupted write, and not some other file's content.
+/// Whether `text`, which has no line end, is the start of an [`NllRow`] cut
+/// short by an interrupted write: neither a whole row nor another file's
+/// content.
 fn is_cut_row(text: &str) -> bool {
     const START: &str = "{\"id\":";
-    let other = serde_json::from_str::<serde_json::Value>(text).is_ok()
-        && serde_json::from_str::<NllRow>(text).is_err();
-    (text.starts_with(START) || START.starts_with(text)) && !other
+    START.starts_with(text)
+        || text.starts_with(START)
+            && serde_json::from_str::<NllRow>(text).is_err_and(|e| e.is_eof())
 }
 
 /// Scores the documents of `input` that `out` does not hold yet, one flushed
@@ -1018,16 +1019,20 @@ fn score_documents(
         .open(out)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let (whole, partial) = text.split_at(text.rfind('\n').map_or(0, |i| i + 1));
-    let done = whole
+    let last = text.rfind('\n').map_or(0, |i| i + 1);
+    if is_cut_row(&text[last..]) {
+        text.truncate(last);
+    }
+    let done = text
         .lines()
         .map(|l| serde_json::from_str::<NllRow>(l).map(|r| (r.id.clone(), r)))
-        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-    if !is_cut_row(partial) {
-        return Err(format!("{}: not an --nll-out file", out.display()).into());
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| format!("{}: not an --nll-out file: {e}", out.display()))?;
+    file.set_len(text.len() as u64)?;
+    file.seek(std::io::SeekFrom::Start(text.len() as u64))?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(file)?;
     }
-    file.set_len(whole.len() as u64)?;
-    file.seek(std::io::SeekFrom::Start(whole.len() as u64))?;
 
     let model = model.to_string_lossy();
     let total = docs.len();
@@ -1605,10 +1610,12 @@ mod tests {
     #[test]
     fn only_a_cut_row_is_dropped_from_the_nll_file() {
         let row = r#"{"id":"a","domain":"d","model":"m","tokens":[1],"nll":[0.5]}"#;
-        for n in 0..=row.len() {
+        for n in 0..row.len() {
             assert!(is_cut_row(&row[..n]), "{}", &row[..n]);
         }
         for other in [
+            row,
+            &format!("{row}{row}"),
             r#"{"id":"a","domain":"d","tokens":[1]}"#,
             r#"{"model_type":"glm5_next"}"#,
             "text",

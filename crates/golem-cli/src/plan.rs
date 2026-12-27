@@ -170,7 +170,6 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
     if let Some(model) = &args.model {
         crate::mode::gguf_only("plan", model)?;
     }
-    let mode = crate::mode::Mode::resolve(&base)?;
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let start = crate::serve::start_model(
         &base,
@@ -181,14 +180,7 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
             .or_else(|| (base.env)("GOLEM_MODEL_NAME")),
         args.no_optimize_profile,
         cache_flags,
-    )
-    .map_err(|e| -> Box<dyn Error> {
-        if mode == crate::mode::Mode::Exl3 {
-            format!("{e}; golem plan supports GGUF models only").into()
-        } else {
-            e
-        }
-    })?;
+    )?;
     let (model, l) = (start.path, start.layers);
     let d = golem_engine::config::EngineConfig::default();
     let (k, v) = l.cache_types(cache_flags)?;

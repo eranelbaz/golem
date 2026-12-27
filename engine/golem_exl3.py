@@ -474,7 +474,7 @@ class Engine:
 
     def load(self, model, path, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
              cache_types, prefill_ubatch, snapshot_ram, coresident, overcommit):
-        """Returns notes on settings that could not be met as given"""
+        """Returns `notes` on settings that could not be met as given and the bytes of RAM `locked`"""
         import torch
         from exllamav3 import Cache, Config, Generator, Model, Tokenizer
         from exllamav3.cache import CacheLayer_quant
@@ -536,7 +536,7 @@ class Engine:
         log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
             f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
             f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stdout)
-        return notes
+        return dict(notes = notes, locked = pool + pages)       # recurrent checkpoints are ordinary memory
 
     def unload(self, model):
         loaded = self.models.pop(model)
@@ -664,7 +664,7 @@ def serve(sock, engine):
             op, reply = message.pop("op"), None
             try:
                 if op == "load":
-                    reply = dict(event = "loaded", notes = engine.load(**message))
+                    reply = dict(event = "loaded", **engine.load(**message))
                 elif op == "unload":
                     engine.unload(**message)
                     reply = dict(event = "unloaded")

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use crate::gguf::{GgufTensorMeta, GgufValue};
 use crate::tiny_hybrid::{self, DEFAULT_SEED, N_SHARDS};
 use crate::tiny_moe::{Xorshift, kv, repo_root, write_gguf_atomic};
+use crate::tiny_qwen35moe;
 use golem_gguf::{
     GGML_TYPE_EXL3_M2H, GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6, GGML_TYPE_F16, ggml_row_bytes,
 };
@@ -32,6 +33,8 @@ pub enum Broken {
     Type100,
     /// `output.weight` is EXL3 with 320 rows, not a multiple of 128.
     Dim,
+    /// [`tiny_qwen35moe`], whose graph cannot use EXL3 weights.
+    Arch,
 }
 
 /// Generates the split fixture under `.test-cache/tiny-exl3/` and returns the
@@ -56,6 +59,10 @@ fn cached(name: &str, broken: Option<Broken>) -> PathBuf {
         for (shard_no, path) in paths.iter().enumerate() {
             let shard: &[_] = if shard_no == 0 { &[] } else { &tensors };
             let mut kvs = tiny_hybrid::kvs(shard_no as u16, tensors.len(), None);
+            if broken == Some(Broken::Arch) {
+                kvs.retain(|kv| kv.key.starts_with("split."));
+                kvs.extend(tiny_qwen35moe::kvs());
+            }
             let codebook = if broken == Some(Broken::Codebook) {
                 "mcg"
             } else {
@@ -110,7 +117,11 @@ fn exl3_type(name: &str, broken: Option<Broken>) -> Option<u32> {
 fn tensors(broken: Option<Broken>) -> Vec<(GgufTensorMeta, Vec<u8>)> {
     let mut rng = Xorshift::new(DEFAULT_SEED);
     let mut out = Vec::new();
-    for (mut meta, data) in tiny_hybrid::tensors(DEFAULT_SEED) {
+    let plain = match broken {
+        Some(Broken::Arch) => tiny_qwen35moe::tensors(DEFAULT_SEED),
+        _ => tiny_hybrid::tensors(DEFAULT_SEED),
+    };
+    for (mut meta, data) in plain {
         let Some(ty) = exl3_type(&meta.name, broken) else {
             out.push((meta, data));
             continue;

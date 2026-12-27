@@ -76,7 +76,7 @@ fn is_recurrent(l: u32) -> bool {
     !(l + 1).is_multiple_of(dims::FULL_ATTENTION_INTERVAL)
 }
 
-fn kvs() -> Vec<GgufKv> {
+pub(crate) fn kvs() -> Vec<GgufKv> {
     let u = GgufValue::U32;
     let f = GgufValue::F32;
     let a = |k: &str| format!("qwen35moe.{k}");
@@ -133,7 +133,7 @@ fn kvs() -> Vec<GgufKv> {
     ]
 }
 
-fn tensors(seed: u64) -> Vec<(GgufTensorMeta, Vec<u8>)> {
+pub(crate) fn tensors(seed: u64) -> Vec<(GgufTensorMeta, Vec<u8>)> {
     use dims::*;
     let mut rng = Xorshift::new(seed);
     let mut out = Vec::new();
