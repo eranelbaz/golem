@@ -368,6 +368,7 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp LINK ggml)
+    llama_build_and_test(test-exl3-golden.cpp LINK ggml ARGS ${CMAKE_CURRENT_SOURCE_DIR}/exl3-golden)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp LINK ggml)

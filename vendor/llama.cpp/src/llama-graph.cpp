@@ -1629,6 +1629,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
+    waux             (params.waux),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1682,12 +1683,17 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     return x;
 }
 
+ggml_tensor * llm_graph_context::build_mm(ggml_tensor * w, ggml_tensor * cur) const {
+    ggml_tensor * res = llama_weight_aux_mul_mat(ctx0, *waux, w, cur, nullptr);
+    return res ? res : ggml_mul_mat(ctx0, w, cur);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     cur = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+    ggml_tensor * res = build_mm(w, cur);
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -1705,6 +1711,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
+        }
+        if (ggml_is_exl3(w->type)) {
+            throw std::runtime_error(format("LoRA on EXL3 weight '%s' is not supported", w->name));
         }
 
         const float adapter_scale = lora.second;
@@ -1730,9 +1739,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots) const {
     cur = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
+    GGML_ASSERT(slots == nullptr || !ggml_is_exl3(w->type));
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur, ids) :
+        llama_weight_aux_mul_mat(ctx0, *waux, w, cur, ids) :
         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur, slots);
+    if (res == nullptr) {
+        res = ggml_mul_mat_id(ctx0, w, cur, ids);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -1754,6 +1767,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
+        }
+        if (ggml_is_exl3(w->type)) {
+            throw std::runtime_error(format("LoRA on EXL3 weight '%s' is not supported", w->name));
         }
 
         const float alpha = lora.first->alpha;
@@ -3061,12 +3077,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
             // However, the code is optimized for dimensions 0 and 1 being large, so this is inefficient.
             cur = ggml_reshape_4d(ctx0, cur, v_mla->ne[0], 1, n_head, n_tokens);
-            cur = ggml_mul_mat(ctx0, v_mla, cur);
+            cur = build_mm(v_mla, cur);
 #else
             // It's preferable to do the calculation as a matrix-matrix multiplication with n_tokens in dimension 1.
             // The permutations are noops and only change how the tensor data is interpreted.
             cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
-            cur = ggml_mul_mat(ctx0, v_mla, cur);
+            cur = build_mm(v_mla, cur);
             cb(cur, "fattn_mla", il);
             cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
             cur = ggml_cont(ctx0, cur); // Needed because ggml_reshape_2d expects contiguous inputs.
@@ -3124,7 +3140,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
         if (v_mla) {
-            kqv = ggml_mul_mat(ctx0, v_mla, kqv);
+            kqv = build_mm(v_mla, kqv);
             cb(kqv, "kqv_mla", il);
         }
 

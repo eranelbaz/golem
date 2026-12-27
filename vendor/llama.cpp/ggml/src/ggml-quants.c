@@ -5585,6 +5585,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp4, data, nb);
             } break;
+        case GGML_TYPE_EXL3_M5:
+        case GGML_TYPE_EXL3_M6:
+        case GGML_TYPE_EXL3_M2H:
+            {
+                // every bit pattern is a valid trellis
+                GGML_UNUSED(data);
+                GGML_UNUSED(nb);
+            } break;
         case GGML_TYPE_MXFP8:
             {
                 VALIDATE_ROW_DATA_E_E8M0_IMPL(block_mxfp8, data, nb);

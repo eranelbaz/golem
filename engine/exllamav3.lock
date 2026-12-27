@@ -1,0 +1,6 @@
+# Pinned EXL3 engine source, vendored in vendor/exllamav3. scripts/vendor-rehash.sh rewrites content_sha256 and file_count.
+repo = https://github.com/turboderp-org/exllamav3
+tag = v1.7.6
+commit = ae654789ee8e6d836c6f9ff9f9fec0200454c850
+content_sha256 = 5e02a94f6845b47bac919c295e8d9ac242e5821ca8fda91956527a7bacca5994
+file_count=1132

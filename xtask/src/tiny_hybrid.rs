@@ -46,7 +46,7 @@ pub mod dims {
 
 pub const DEFAULT_SEED: u64 = crate::tiny_moe::DEFAULT_SEED;
 
-const N_SHARDS: u16 = 2;
+pub(crate) const N_SHARDS: u16 = 2;
 /// Expert plane types (gate, up, down), uniform across layers.
 pub(crate) const EXPERT_TYPES: [u32; 3] = [GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K];
 
@@ -80,7 +80,7 @@ fn cached(name: &str, clamp_exp: Option<f32>) -> PathBuf {
     paths[0].clone()
 }
 
-fn kvs(shard_no: u16, n_tensors: usize, clamp_exp: Option<f32>) -> Vec<GgufKv> {
+pub(crate) fn kvs(shard_no: u16, n_tensors: usize, clamp_exp: Option<f32>) -> Vec<GgufKv> {
     let u = GgufValue::U32;
     let f = GgufValue::F32;
     let a = |k: &str| format!("glm5next.{k}");
@@ -159,7 +159,7 @@ fn kvs(shard_no: u16, n_tensors: usize, clamp_exp: Option<f32>) -> Vec<GgufKv> {
 /// stay near ±1.
 const QUANT_SCALE_F16: [u8; 2] = 0x1419u16.to_le_bytes();
 
-fn tensors(seed: u64) -> Vec<(GgufTensorMeta, Vec<u8>)> {
+pub(crate) fn tensors(seed: u64) -> Vec<(GgufTensorMeta, Vec<u8>)> {
     use dims::*;
     let mut rng = Xorshift::new(seed);
     let mut out = Vec::new();

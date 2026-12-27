@@ -47,6 +47,12 @@ pub enum EngineError {
         /// `llama_n_ctx_seq` of the live context.
         n_ctx: u32,
     },
+    /// The EXL3 engine failed a load or a request.
+    #[error("exl3 engine: {0}")]
+    Exl3(String),
+    /// The EXL3 engine cannot serve this request, now or later.
+    #[error("exl3 engine: {0}")]
+    Exl3Refused(String),
     /// llama_sampler_chain_init returned null.
     #[error("llama_sampler_chain_init returned null")]
     SamplerInit,
@@ -54,6 +60,9 @@ pub enum EngineError {
     /// substrate broke the logits-output FFI contract.
     #[error("llama_get_logits_ith returned null after a successful decode")]
     LogitsUnavailable,
+    /// A document could not be scored in full ([`crate::nll`]).
+    #[error("scoring failed: {0}")]
+    Score(String),
     /// T1 op-parity leg: raw ggml failure — `ggml_init` returned null,
     /// a tensor allocation failed, or the graph compute reported a
     /// non-success [`ggml_status`].

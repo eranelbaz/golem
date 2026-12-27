@@ -60,3 +60,52 @@ fn run_missing_model_errors_with_code_1() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
 }
+
+/// Every document is scored once; a rerun drops a cut-off last line and
+/// scores only what is missing, with the same values.
+#[test]
+fn nll_run_resumes_after_an_interruption() {
+    let dir = std::env::temp_dir().join(format!("golem-nll-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, out) = (dir.join("in.jsonl"), dir.join("out.jsonl"));
+    let docs: String = ["a", "b"]
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let tokens: Vec<_> = (0..16).map(|t| 40 + t * 3 + i).collect();
+            format!("{{\"id\":\"{id}\",\"domain\":\"code\",\"tokens\":{tokens:?}}}\n")
+        })
+        .collect();
+    std::fs::write(&input, docs).unwrap();
+    let try_run = || {
+        common::golem_isolated()
+            .args(["run", "--greedy", "--allow-overcommit"])
+            .arg(common::tiny_moe_path())
+            .arg("--nll-tokens")
+            .arg(&input)
+            .arg("--nll-out")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    let run = || {
+        let o = try_run();
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "stderr: {stderr}");
+        (std::fs::read_to_string(&out).unwrap(), stderr)
+    };
+    let (full, _) = run();
+    assert_eq!(full.lines().count(), 2);
+    std::fs::write(&out, &full[..full.len() - 9]).unwrap();
+    let (again, stderr) = run();
+    assert_eq!(again, full);
+    assert!(stderr.contains("scored 2/2 b") && !stderr.contains("scored 1/2"));
+
+    let docs = std::fs::read_to_string(&input).unwrap();
+    std::fs::write(&input, docs.replace("[40,", "[41,")).unwrap();
+    assert!(!try_run().status.success(), "resumed with another text");
+    std::fs::write(&out, "notes").unwrap();
+    assert!(!try_run().status.success(), "accepted an unrelated file");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "notes");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -102,6 +102,9 @@ pub struct LoadedModel {
     ctx: Context,
     model: Model,
     arch: String,
+    /// Expert placement before the first decode: every graph a turn can
+    /// reuse was built after it.
+    placement_before: ExpertPlacement,
 }
 
 impl LoadedModel {
@@ -260,7 +263,12 @@ pub(crate) fn load_with_hooks(
         Context { ptr }
     };
 
-    let loaded = LoadedModel { ctx, model, arch };
+    let loaded = LoadedModel {
+        ctx,
+        model,
+        arch,
+        placement_before: expert_placement(),
+    };
     if let Err(e) = decode_self_check(loaded.ctx(), loaded.model().vocab()) {
         if let Some(ctx) = attach {
             // SAFETY: the self-check decode is synchronized; the backend
@@ -319,7 +327,8 @@ fn n_gpu_layers_i32(n_gpu_layers: u32) -> i32 {
 /// `cpu_moe_layers = Some(n)`: the public-API equivalent of the vendor's
 /// `-ncmoe n` (common/common.h `llm_add_n_cpu_ffn_overrides` applying the
 /// `LLM_FFN_EXPS_REGEX` pattern per block — a common/arg.cpp path libllama
-/// callers cannot reach). One entry per layer block pins that block's expert
+/// callers cannot reach), narrowed to `.weight` so that EXL3 rotations stay on
+/// the device. One entry per layer block pins that block's expert
 /// tensors to `cpu_buft`; the NULL-`pattern` terminator is what the loader
 /// scans for (llama-model-loader.cpp). `None`/`Some(0)` → empty: the vendor
 /// maps an empty overrides vector back to `tensor_buft_overrides = NULL`
@@ -336,8 +345,10 @@ fn moe_buft_overrides(
     let mut patterns = Vec::with_capacity(n as usize);
     let mut overrides = Vec::with_capacity(n as usize + 1);
     for i in 0..n {
-        let pattern = CString::new(format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps"))
-            .expect("pattern cannot contain NUL");
+        let pattern = CString::new(format!(
+            r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps\.weight"
+        ))
+        .expect("pattern cannot contain NUL");
         overrides.push(raw::llama_model_tensor_buft_override {
             pattern: pattern.as_ptr(),
             buft: cpu_buft,
@@ -436,6 +447,21 @@ unsafe extern "C" fn llama_log(
     }
 }
 
+/// Waits for the decodes of `ctx` and takes their invalid expert or slot id
+/// error (`golem_had_error_iface`), so that it cannot fail a later decode.
+fn synchronize(ctx: &Context) -> Result<(), EngineError> {
+    // SAFETY: ctx is live, and idle after the synchronize.
+    let err = unsafe {
+        raw::llama_synchronize(ctx.as_ptr());
+        raw::llama_golem_take_compute_error(ctx.as_ptr())
+    };
+    if err == 0 {
+        Ok(())
+    } else {
+        Err(EngineError::Decode(-3))
+    }
+}
+
 /// The lightweight §4.3-item-4 probe: one decode must produce finite logits, and —
 /// on CPU only, where reduction order is bit-deterministic — a cleared-memory
 /// re-decode of the identical batch must agree on the argmax. On HIP the equality
@@ -468,8 +494,7 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
     if code != 0 {
         // Synchronize first: the failed decode may have launched a compute whose
         // expert-copy leases release only at the next compute (§2.4).
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+        let _ = synchronize(ctx);
         return Err(EngineError::Decode(code));
     }
     // The lease-release contract: llama_decode is async w.r.t. the GPU —
@@ -477,8 +502,7 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
     // next compute can never outlive an in-flight DMA. Sampling reads logits
     // through getters that synchronize, but decode paths without sampling
     // (probes, future draft loops) must not rely on that.
-    // SAFETY: ctx is live.
-    unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+    synchronize(ctx)?;
     drop(stall);
 
     // SAFETY: vocab is live; n_vocab is the loaded vocab size (non-negative).
@@ -515,14 +539,12 @@ fn decode_self_check(ctx: &Context, vocab: *const raw::llama_vocab) -> Result<()
         let code = unsafe { raw::llama_decode(ctx.as_ptr(), batch.inner) };
         if code != 0 {
             // Synchronize first: see the first decode's error path above.
-            // SAFETY: ctx is live.
-            unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+            let _ = synchronize(ctx);
             return Err(EngineError::Decode(code));
         }
         // synchronize before the logits getter and the next compute's lease
         // release (the first decode of decode_self_check establishes this).
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
+        synchronize(ctx)?;
 
         // SAFETY: successful decode with one output token; n floats valid.
         let logits_ptr = unsafe { raw::llama_get_logits_ith(ctx.as_ptr(), 0) };
@@ -579,7 +601,7 @@ fn probe_templates(
 }
 
 /// Renders `req`'s transcript (raw JSON, else its `ChatTurn`s) and tools.
-fn render(chat: &ChatTemplates, req: &TurnRequest<'_>) -> Result<Rendered, EngineError> {
+pub fn render(chat: &ChatTemplates, req: &TurnRequest<'_>) -> Result<Rendered, EngineError> {
     let built;
     let messages = match req.messages_json {
         Some(m) => m,
@@ -651,6 +673,8 @@ pub(crate) struct SessionInner {
     test_logits: Option<Vec<f32>>,
     /// KLD evaluation: logits dump and/or teacher-forced tokens.
     kld: Option<crate::parity::KldIo>,
+    /// The document being scored: forces its tokens.
+    pub(crate) nll: Option<crate::nll::Forced>,
     /// The one `llama_batch` every step fills (capacity `llama_n_batch`),
     /// allocated at load: no per-turn or per-step batch allocation.
     batch: Batch,
@@ -885,6 +909,24 @@ impl Session {
                 )));
             }
         }
+        let per_token;
+        let config = if (config.cpu_expert_math || config.prefill_stream)
+            && model_facts(config)?.exl3_k_max > 0
+        {
+            if config.cpu_expert_math {
+                return Err(EngineError::InvalidConfig(
+                    "cpu_expert_math does not support EXL3 experts".into(),
+                ));
+            }
+            tracing::warn!("prefill_stream does not support EXL3 experts yet: off");
+            per_token = EngineConfig {
+                prefill_stream: false,
+                ..config.clone()
+            };
+            &per_token
+        } else {
+            config
+        };
         // P3 (§3.4): build the RAM expert pool + create the per-model ctx
         // BEFORE the model loads — the ctx must attach to the llama_model
         // before `llama_init_from_model` so its first `sched_reserve` sees
@@ -975,6 +1017,7 @@ impl Session {
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
                     kld,
+                    nll: None,
                     batch,
                     batch_cap,
                     abort,
@@ -1032,6 +1075,7 @@ impl Session {
                     #[cfg(any(test, feature = "test-support"))]
                     test_logits: None,
                     kld,
+                    nll: None,
                     batch,
                     batch_cap,
                     abort,
@@ -1522,7 +1566,6 @@ pub(crate) struct TurnFfi {
     pub(crate) streaming: bool,
     n_vocab: usize,
     pub(crate) verify: bool,
-    placement_before: ExpertPlacement,
     traffic_before: u64,
     /// Re-prefill of `prompt ++ generated` after a failed batch: no snapshot.
     pub(crate) replay: bool,
@@ -1738,7 +1781,6 @@ impl SessionInner {
                 streaming,
                 n_vocab: n_vocab_us,
                 verify: false,
-                placement_before: ExpertPlacement::default(),
                 traffic_before: 0,
                 replay: false,
                 prefill_t0: None,
@@ -1829,13 +1871,12 @@ impl SessionInner {
     /// Opens a slot's prefill (its first chunk): arms the I2 runtime-proof
     /// window and drops stale routing-trace records from a failed prior turn.
     pub(crate) fn prefill_begin(&self, ffi: &mut TurnFfi) {
-        // I2 runtime proof window: this turn's prefill and first batch-1 decode
-        // (the op-offload threshold is per ubatch, so both shapes are checked).
+        // I2 runtime proof: checked after this turn's prefill and first batch-1
+        // decode (the op-offload threshold is per ubatch, so both shapes count).
         ffi.verify = !self.pool_verified
             && self.p3.is_some()
             && self.offloaded()
             && substrate_backend() == Backend::Hip;
-        ffi.placement_before = expert_placement();
         ffi.traffic_before = self.p3.as_ref().map_or(0, prefill_traffic);
         ffi.prefill_t0 = Some(std::time::Instant::now());
         ffi.prefill_tokens = (ffi.prompt.len() - ffi.n_past) as u32;
@@ -1847,7 +1888,7 @@ impl SessionInner {
     /// Closes a slot's prefill (after its final chunk): the I2 checks.
     pub(crate) fn prefill_end(&self, ffi: &TurnFfi) -> Result<(), EngineError> {
         if ffi.verify {
-            check_experts_on_gpu(ffi.placement_before, expert_placement())?;
+            check_experts_on_gpu(self.loaded.placement_before, expert_placement())?;
             if let Some(p3) = &self.p3 {
                 check_pool_engaged(ffi.traffic_before, prefill_traffic(p3))?;
             }
@@ -1858,7 +1899,7 @@ impl SessionInner {
     /// After a slot's first generation step: the decode half of the I2 proof.
     pub(crate) fn verify_decode(&mut self, ffi: &TurnFfi) -> Result<(), EngineError> {
         if ffi.verify && !self.pool_verified {
-            check_experts_on_gpu(ffi.placement_before, expert_placement())?;
+            check_experts_on_gpu(self.loaded.placement_before, expert_placement())?;
             self.pool_verified = true;
         }
         Ok(())
@@ -2012,12 +2053,14 @@ impl SessionInner {
         let ctx = self.loaded.ctx();
         let stall = crate::stall::DecodeScope::enter(n as u32, n_gen, stream.is_some());
         // SAFETY: ctx is a live context; batch slots 0..n_tokens fully written.
-        let code = unsafe { raw::llama_decode(ctx.as_ptr(), self.batch.inner) };
+        let mut code = unsafe { raw::llama_decode(ctx.as_ptr(), self.batch.inner) };
+        // The lease-release contract: synchronize before the next compute, also
+        // after a failed decode, which may have launched one.
+        let synced = synchronize(ctx);
+        if code == 0 && synced.is_err() {
+            code = -3;
+        }
         if code != 0 {
-            // Synchronize first: the failed decode may have launched a compute
-            // whose expert-copy leases release only at the next compute.
-            // SAFETY: ctx is live.
-            unsafe { raw::llama_synchronize(ctx.as_ptr()) };
             // Role-major page-in: settle the failed compute's down reads
             // (no DMA in flight after the synchronize).
             if let Some(p3) = self.p3.as_ref() {
@@ -2054,9 +2097,6 @@ impl SessionInner {
         if n_gen > 0 {
             p3_glue::advance_decode_step();
         }
-        // The lease-release contract: synchronize before the next compute.
-        // SAFETY: ctx is live.
-        unsafe { raw::llama_synchronize(ctx.as_ptr()) };
         drop(stall);
         if n_gen as usize == n
             && let Some(p3) = self.p3.as_ref()
@@ -2194,6 +2234,17 @@ impl SessionInner {
         // SAFETY: sampler chain and ctx are live; the preceding successful
         // decode emitted logits for row idx.
         let mut token = unsafe { raw::llama_sampler_sample(sampler.as_ptr(), ctx.as_ptr(), idx) };
+        if let Some(doc) = self.nll.as_mut() {
+            // SAFETY: as above; a pure read of row idx (n_vocab f32).
+            let ptr = unsafe { raw::llama_get_logits_ith(ctx.as_ptr(), idx) };
+            let logits = if ptr.is_null() {
+                &[]
+            } else {
+                // SAFETY: non-null and valid for n_vocab f32 values (llama.h).
+                unsafe { std::slice::from_raw_parts(ptr, ffi.n_vocab) }
+            };
+            token = doc.step(position, logits);
+        }
         if let Some(kld) = self.kld.as_mut() {
             token = kld.forced(position, token);
             // SAFETY: as above; a pure read of row idx (n_vocab f32).
@@ -2235,6 +2286,11 @@ impl SessionInner {
             });
         }
         token
+    }
+
+    pub(crate) fn n_vocab(&self) -> i32 {
+        // SAFETY: vocab is live.
+        unsafe { raw::llama_vocab_n_tokens(self.loaded.model().vocab()) }
     }
 
     pub(crate) fn is_eog(&self, tok: raw::llama_token) -> bool {
@@ -2575,12 +2631,12 @@ fn check_experts_on_gpu(
     if on_cpu != 0 || on_gpu == 0 {
         return Err(EngineError::BackendUnavailable(format!(
             "the scheduler placed {on_cpu} expert MUL_MAT_ID node(s) on the CPU and {on_gpu} \
-             on the GPU since this pooled turn began (0 and 0 = no expert graph built); every \
+             on the GPU since the model loaded (0 and 0 = no expert graph built); every \
              expert op must run on the GPU \
              (design I2). Inspect split causes with GGML_SCHED_DEBUG=2 (1.off/1.wgt); a \
              flagless session loaded first in this process pins the op-offload threshold \
              at upstream's 32. The counts are process-global: another session decoding in \
-             this process during the turn is included in them"
+             this process since then is included in them"
         )));
     }
     Ok(())
@@ -2742,6 +2798,19 @@ pub fn device_vram() -> Option<(u64, u64)> {
     None
 }
 
+/// `config.model_facts`, else read from the model file.
+fn model_facts(config: &EngineConfig) -> Result<golem_plan::ModelFacts, EngineError> {
+    match config.model_facts {
+        Some(f) => Ok(f),
+        None => golem_plan::ModelFacts::from_gguf_kv(
+            &config.model_path,
+            config.cache_type_k,
+            config.cache_type_v,
+        )
+        .map_err(|e| EngineError::InvalidModel(format!("model facts: {e}"))),
+    }
+}
+
 /// Runs [`check_plan`] for a pooled or offloaded session on a GPU build;
 /// `None` for a CPU-only session or when no VRAM reading exists.
 fn load_plan(
@@ -2753,15 +2822,7 @@ fn load_plan(
     let Some((free, total)) = device_vram() else {
         return Ok(None);
     };
-    let facts = match config.model_facts {
-        Some(f) => f,
-        None => golem_plan::ModelFacts::from_gguf_kv(
-            &config.model_path,
-            config.cache_type_k,
-            config.cache_type_v,
-        )
-        .map_err(|e| EngineError::InvalidModel(format!("plan: {e}")))?,
-    };
+    let facts = model_facts(config)?;
     check_plan(config, &facts, free, total).map(Some)
 }
 
@@ -2777,15 +2838,7 @@ fn snapshot_cache(
         reuse.take();
         return Ok(None);
     }
-    let facts = match config.model_facts {
-        Some(f) => f,
-        None => golem_plan::ModelFacts::from_gguf_kv(
-            &config.model_path,
-            config.cache_type_k,
-            config.cache_type_v,
-        )
-        .map_err(|e| EngineError::InvalidModel(format!("snapshot sizing: {e}")))?,
-    };
+    let facts = model_facts(config)?;
     let (floor, default) = golem_plan::snapshot_arena(&facts, config.parallel, config.n_ctx);
     let bytes = match config.snapshot_ram_bytes {
         None => default,
@@ -2978,6 +3031,7 @@ mod tests {
             rs_bytes: 152_633_344,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
+            exl3_k_max: 0,
         }
     }
 
@@ -3106,6 +3160,7 @@ mod tests {
             rs_bytes: 0,
             sparse_attn_layers: 4,
             dense_below_ctx: 0,
+            exl3_k_max: 0,
         };
         let mut cfg = EngineConfig {
             n_ctx: 4096,
@@ -3295,8 +3350,8 @@ mod tests {
         for (i, (pat, entry)) in patterns.iter().zip(overrides.iter()).enumerate() {
             assert_eq!(
                 pat.to_str().unwrap(),
-                format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps"),
-                "pattern must match the vendor's llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX)"
+                format!(r"blk\.{i}\.ffn_(up|down|gate|gate_up)_(ch|)exps\.weight"),
+                "the vendor's LLM_FFN_EXPS_REGEX, weights only: EXL3 rotations stay on the device"
             );
             assert_eq!(
                 entry.pattern,

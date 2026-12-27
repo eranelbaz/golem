@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""End-to-end check of exl3 mode on the GPU: output, speed, tools, cancel, long context, model switch, memory, shutdown.
+
+usage: exl3-serve-check.py <golem> <GLM EXL3 folder> <Qwen4 EXL3 folder> <reference text> <vram_reserve_gib> <new log>
+Kills golem at once if it takes more than half of the reserve or the card cannot be read. Stops after the first run
+with a failure. <log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
+"""
+import contextlib
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+URL = "http://127.0.0.1:18253"
+PROMPT = ("Write a detailed technical explanation of how a modern database engine executes a SQL query, "
+          "from parsing through planning, optimization and execution, with examples.")
+WEATHER = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+SLOWEST = 10.5      # tok/s; the fork alone gave 11.67 and 11.68 with the settings of the first run
+failures = []
+notes = None        # <log>.card
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+CARD = max(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"), key = lambda path: int(read(path)))
+CARD = os.path.dirname(CARD)
+
+
+def card(which = "used"):
+    return int(read(f"{CARD}/mem_info_vram_{which}")) / 2**30
+
+
+def ram_free():
+    return int(re.search(r"MemAvailable:\s+(\d+)", read("/proc/meminfo"))[1]) / 2**20
+
+
+def sensor(name, unit):
+    return int(read(glob.glob(f"{CARD}/hwmon/hwmon*/{name}")[0])) // unit
+
+
+def note(text):
+    notes.write(f"{time.strftime('%T')} {text}\n")
+    notes.flush()
+
+
+def say(text):
+    print(text, flush = True)
+    note(text)
+
+
+def check(ok, what):
+    say(f"{'ok  ' if ok else 'FAIL'} {what}")
+    if not ok:
+        failures.append(what)
+
+
+def post(timeout = 600, **body):
+    body = {"model": "glm", "temperature": 0, **body}
+    request = urllib.request.Request(f"{URL}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return urllib.request.urlopen(request, timeout = timeout)
+
+
+def ask(text, **body):
+    start = time.time()
+    with post(messages = [{"role": "user", "content": text}], **body) as r:
+        answer = json.load(r)
+    return answer["choices"][0], answer["usage"], time.time() - start
+
+
+def said(choice):
+    message = choice["message"]
+    return (message.get("reasoning_content") or "") + (message.get("content") or "")
+
+
+def capital(what, **body):
+    choice, _, took = ask("What is the capital of France? Answer in one word.", max_tokens = 400, **body)
+    check("Paris" in said(choice), f"{what}: {took:.1f} s, card {card():.2f} GiB")
+
+
+def interrupted():
+    """A request that is still being answered; keep the result until golem is stopped"""
+    response = post(messages = [{"role": "user", "content": PROMPT}], max_tokens = 2000, stream = True)
+    for line in response:
+        if line.startswith(b"data: {"):
+            delta = (json.loads(line[6:]).get("choices") or [{}])[0].get("delta") or {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                return response
+    raise RuntimeError("a streamed answer ended without text")
+
+
+class Golem:
+    """`golem serve` in its own systemd scope and instance registry, watched for memory"""
+
+    def __init__(self, program, reserve, log, models, settings, ram = "60G", stop = signal.SIGTERM):
+        self.stop, self.log = stop, log
+        self.limit, self.reserve, self.peak = card("total") - reserve / 2, reserve, 0
+        self.before, self.ram_before = card(), ram_free()
+        if self.before >= 2:
+            sys.exit(f"the GPU is not free: {self.before:.2f} GiB in use")
+        self.config = tempfile.TemporaryDirectory()
+        with open(os.path.join(self.config.name, "golem.toml"), "w") as f:
+            f.write(f'mode = "exl3"\nport = 18253\nvram_reserve_gib = {reserve}\n{settings}\n')
+            f.writelines(f'[models.{name}]\npath = "{path}"\n' for name, path in models.items())
+        self.env = {k: v for k, v in os.environ.items() if k not in ("GOLEM_HOST", "LD_LIBRARY_PATH")}
+        self.env.update(GOLEM_CONFIG_DIR = self.config.name, HIP_VISIBLE_DEVICES = "0")
+        # Every step execs the next, so this PID is golem's. setpriv: golem dies with this script, however that ends
+        self.command = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={ram}", "-p", "MemorySwapMax=0",
+                        "-p", "RuntimeMaxSec=1500", "setpriv", "--pdeathsig", "KILL",
+                        "env", f"XDG_RUNTIME_DIR={self.config.name}", f"XDG_STATE_HOME={self.config.name}", program, "serve"]
+
+    def watch(self):
+        try:
+            while self.process.poll() is None:
+                self.peak = max(self.peak, card())
+                if self.peak > self.limit:
+                    break
+                time.sleep(0.1)
+        finally:
+            self.process.kill()
+
+    def record(self):
+        """Apart from `watch`: a slow disk must not hold up the guard"""
+        while self.process.poll() is None:
+            note(f"vram {card():.2f} GiB, busy {read(f'{CARD}/gpu_busy_percent')}%, junction {sensor('temp2_input', 1000)} C, "
+                 f"power {sensor('power1_average', 1000000)} W, ram free {ram_free():.1f} GiB")
+            os.fsync(notes.fileno())
+            os.fsync(self.log.fileno())
+            time.sleep(1)
+
+    def __enter__(self):
+        self.process = subprocess.Popen(self.command, env = self.env, stdout = self.log, stderr = self.log,
+                                        start_new_session = True)       # Ctrl-C reaches it through __exit__ only
+        try:
+            self.threads = [threading.Thread(target = work, daemon = True) for work in (self.watch, self.record)]
+            for thread in self.threads:
+                thread.start()
+            end = time.time() + 120                     # golem listens once Python has loaded PyTorch
+            while time.time() < end and self.process.poll() is None:
+                try:
+                    urllib.request.urlopen(f"{URL}/health", timeout = 5).read()
+                    return self
+                except OSError:
+                    time.sleep(0.1)
+            sys.exit("golem did not start: see the log")
+        except BaseException:
+            self.process.kill()
+            raise
+
+    def __exit__(self, *_):
+        start = time.time()
+        self.process.send_signal(self.stop)
+        try:
+            code = self.process.wait(90)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            code = "killed"
+        for thread in self.threads:
+            thread.join(10)
+        self.config.cleanup()
+        check(code == 0, f"{self.stop.name}: exit {code} after {time.time() - start:.1f} s")
+        if self.process.poll() is None:
+            sys.exit("golem is still alive after SIGKILL: do not start anything on the GPU")
+        time.sleep(3)
+        check(self.peak <= card("total") - self.reserve, f"card peak {self.peak:.2f} of {card('total'):.2f} GiB, {self.reserve} reserved")
+        check(card() < self.before + 0.3, f"card after exit {card():.2f} GiB, before {self.before:.2f}")
+        check(ram_free() > self.ram_before - 4, f"RAM free after exit {ram_free():.1f} GiB, before {self.ram_before:.1f}")
+
+    def last(self, field):
+        """A figure of the last answer, from golem's log"""
+        return float(re.findall(rf'{field}\W+([\d.]+)', read(self.log.name))[-1])
+
+
+def speed(golem, expected):
+    for run in ("cold", "warm"):
+        choice, usage, _ = ask(PROMPT, max_tokens = 128)
+        check((choice["message"].get("reasoning_content") or "").strip() == expected, f"{run}: same text as the fork alone")
+        check((usage["prompt_tokens"], usage["completion_tokens"]) == (40, 128), f"{run}: {usage}")
+        check(golem.last("gen_tok_s") >= SLOWEST, f"{run}: {golem.last('gen_tok_s')} tok/s")
+
+
+def everything(golem, ctx, gguf):
+    with urllib.request.urlopen(f"{URL}/v1/models", timeout = 5) as r:
+        served = {m["id"]: m["max_input_tokens"] for m in json.load(r)["data"]}
+    check(served == {"glm": ctx, "qwen4": ctx}, f"served: {served}; {gguf} is skipped")
+
+    interrupted().close()
+    _, _, took = ask("Say hi.", max_tokens = 4)
+    check(took < 30, f"next request {took:.1f} s after a disconnect")
+
+    for choice in ("auto", "required", {"type": "function", "function": {"name": "get_weather"}}):
+        answer, _, _ = ask("What is the weather in Paris?", max_tokens = 600, tools = WEATHER, tool_choice = choice)
+        calls = answer["message"].get("tool_calls") or []
+        good = [c for c in calls if c["function"]["name"] == "get_weather" and "Paris" in json.loads(c["function"]["arguments"])["city"]]
+        check(answer["finish_reason"] == "tool_calls" and good, f"tool_choice {choice}: {calls}")
+
+    story = "".join(f"Line {i}: the {i % 97}th lamp is lit.\n" for i in range(1200))
+    waits = []
+    for line in (1000, 900):
+        try:
+            answer, usage, _ = ask(f"{story}Which lamp is lit on line {line}?", max_tokens = 400)
+        except urllib.error.HTTPError as e:
+            check(False, f"a long prompt gives {e.code}: {e.read().decode()[:300]}")
+            capital("the next request after that failure")
+            return
+        waits.append(golem.last("prefill_s"))
+        check(f"{line % 97}th" in said(answer) and usage["prompt_tokens"] > 10000,
+              f"line {line} of {usage['prompt_tokens']} prompt tokens: {waits[-1]:.1f} s to the first token, card {card():.2f} GiB")
+    check(waits[1] < waits[0] / 3, "the second question reuses the text of the first")
+
+    try:
+        ask("Another text.\n" + story, timeout = 3)
+        check(False, "a long prompt was answered within 3 s")
+    except urllib.error.HTTPError as e:
+        check(False, f"a long prompt gives {e.code}")
+    except (TimeoutError, urllib.error.URLError):
+        pass
+    _, _, took = ask("Say hi.", max_tokens = 4)
+    check(took < 60, f"next request {took:.1f} s after a disconnect during a long prompt")
+
+    try:
+        ask("word " * (ctx + 100))
+        check(False, "a prompt above the context was accepted")
+    except urllib.error.HTTPError as e:
+        check(e.code == 400, f"a prompt above the context gives {e.code}")
+
+    for name in ("qwen4", "glm"):
+        capital(f"switch to {name}", model = name)
+
+
+def idle(before):
+    capital("defaults, q8_0 cache")
+    time.sleep(80)
+    check(card() < before + 1.5, f"idle unload: card {card():.2f} GiB, before {before:.2f}")
+    capital("after the idle unload")
+
+
+def passed():
+    if failures:
+        sys.exit(f"{len(failures)} failed: the runs after this one were not started")
+
+
+def main():
+    global notes
+    program, glm, qwen4, reference, reserve, log_path = sys.argv[1:]
+    text = read(reference)
+    expected = text[text.index("The user"):].strip()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(open(log_path, "x"))
+        notes = stack.enter_context(open(f"{log_path}.card", "x"))
+        kernel = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "journalctl", "-kf", "-n", "0"], stdout = stack.enter_context(open(f"{log_path}.kernel", "x")))
+        stack.callback(kernel.kill)
+        say("== the fork's own test settings: 7 GiB of slots")
+        with Golem(program, float(reserve), log, {"glm": glm}, "ctx = 4096\nram_experts_gib = 40\ndevice_cache_experts = 22") as golem:
+            speed(golem, expected)
+        passed()
+        say("== VRAM golem derives, long context")
+        with Golem(program, float(reserve), log, {"glm": glm, "qwen4": qwen4, "gguf": "/skipped.gguf"},
+                   "ctx = 131072\nram_experts_gib = 40\nprefill_stream = true") as golem:
+            everything(golem, 131072, "gguf")
+        passed()
+        # The derived pool is up to 75% of free RAM: about 70 GiB in all.
+        say("== RAM golem derives too, idle unload, Ctrl-C during an answer")
+        with Golem(program, float(reserve), log, {"glm": glm}, 'ctx = 4096\nidle_unload_min = 1\ncache_type_k = "q8_0"\n'
+                   'cache_type_v = "q8_0"', ram = "74G", stop = signal.SIGINT) as golem:
+            idle(golem.before)
+            answering = interrupted()
+        answering.close()
+        passed()
+
+
+main()

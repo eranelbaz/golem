@@ -64,7 +64,7 @@ pub struct MetricsSnapshot {
 
 impl MetricsSnapshot {
     /// Reads every counter from `s` (decode thread, between steps).
-    pub(crate) fn refresh(&mut self, s: &Session, slot_tokens: &[u64]) {
+    pub(crate) fn refresh(&mut self, s: &Session) {
         let dc = s.device_cache_stats();
         self.device_cache = dc
             .as_ref()
@@ -111,6 +111,10 @@ impl MetricsSnapshot {
         self.vram_free = vram.map(|v| v.0);
         self.vram_total = vram.map(|v| v.1);
         self.ram_fill = s.pool_fill();
+    }
+
+    /// Tokens per slot since load; empty keeps the last ones.
+    pub(crate) fn set_slot_tokens(&mut self, slot_tokens: &[u64]) {
         if !slot_tokens.is_empty() {
             self.n_slots = slot_tokens.len().min(MAX_SLOTS);
             self.slot_tokens[..self.n_slots].copy_from_slice(&slot_tokens[..self.n_slots]);

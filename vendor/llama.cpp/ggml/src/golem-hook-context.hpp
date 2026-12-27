@@ -106,6 +106,11 @@ struct golem_ctx {
     // ALLOC_FAILED), and the test seam forcing the next n to fail.
     std::atomic<uint64_t> slab_alloc_failures{0};
     std::atomic<int32_t> slab_fail_inject{0};
+    // Test seam: the armed plane fault, its plane, and how often it fired.
+    int32_t plane_fault = 0;
+    int32_t plane_fault_blk = -1;
+    int32_t plane_fault_kind = 0;
+    int32_t plane_fault_fired = 0;
     golem_device_cache_stats dc_stats{};
 
     // --- prefill stream (design section 7.6, ABI v10) ---

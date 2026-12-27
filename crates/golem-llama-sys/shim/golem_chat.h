@@ -42,6 +42,13 @@ int golem_chat_apply(golem_chat * chat, const char * messages_json, const char *
 int golem_chat_grammar_sampler(golem_chat * chat, int handle, const struct llama_vocab * vocab,
                                struct llama_sampler ** out);
 
+// Where the grammar of `handle` starts, for a sampler outside llama.cpp:
+// `out_trigger` is the text that activates a lazy grammar and is part of it;
+// for an eager one it is empty and `out_prefix` is the generation prompt the
+// grammar must first be advanced past. Both are malloc'd. Returns 0 on success,
+// 3 when a lazy grammar has anything but one word trigger.
+int golem_chat_grammar_start(golem_chat * chat, int handle, char ** out_trigger, char ** out_prefix);
+
 // Parses generated `text` into an OpenAI assistant message JSON
 // {content, reasoning_content, tool_calls}. Returns 0 on success.
 int golem_chat_parse(golem_chat * chat, int handle, const char * text, int is_partial, char ** out_msg_json);

@@ -7,6 +7,7 @@ extern "C" int golem_graphs_disabled(void);
 #include "ggml-backend-impl.h"
 #include "golem-copy-stream.h"
 #include "golem-device-wait.h"
+#include "golem-hooks.h"
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
@@ -60,6 +61,7 @@ extern "C" int golem_graphs_disabled(void);
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
 #include "ggml-cuda/mean.cuh"
+#include "ggml-cuda/mul-mat-had.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -762,6 +764,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
             }
         }
+    }
+    for (int * tickets : mmh_tickets) {
+        if (tickets != nullptr) {
+            CUDA_CHECK(cudaFree(tickets));
+        }
+    }
+    if (mmh_err != nullptr) {
+        CUDA_CHECK(cudaFreeHost(mmh_err));
     }
 }
 
@@ -2400,6 +2410,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT_ID:
             ggml_cuda_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_MUL_MAT_HAD:
+            ggml_cuda_mul_mat_had(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
@@ -5518,6 +5531,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    if (op->op == GGML_OP_MUL_MAT_HAD) {
+        return ggml_cuda_mul_mat_had_supported(op, ggml_cuda_info().devices[dev_ctx->device].warp_size);
+    }
+    const bool is_view = op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
+    for (int i = 0; i < GGML_MAX_SRC && !is_view; i++) {
+        if (op->src[i] && ggml_is_exl3(op->src[i]->type)) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -5993,6 +6016,8 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return op->ne[2];
+        case GGML_OP_MUL_MAT_HAD:
+            return op->src[2] ? op->ne[2] : op->ne[1];
         default:
             return ggml_nrows(op);
     }
@@ -6474,6 +6499,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "golem_copy_stream_iface") == 0) {
         return (void *) &golem_cs_iface;
+    }
+    if (strcmp(name, "golem_had_error_iface") == 0) {
+        static golem_had_error_iface iface = {
+            [](ggml_backend_t backend) { return ggml_cuda_mul_mat_had_take_error(*(ggml_backend_cuda_context *) backend->context); },
+        };
+        return &iface;
     }
     if (strcmp(name, "golem_device_wait_iface") == 0) {
         return (void *) &golem_dw_iface;

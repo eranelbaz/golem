@@ -23,9 +23,11 @@ const OVER_TOL: i64 = 1 << 30;
 // The plan's candidate ubatches (`golem_plan` never suggests below 512) and
 // the ws fit domain.
 const UBATCHES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
+/// EXL3 experts have no streamed prefill, so their ubatch is `batch_tokens`.
+const EXL3_UBATCHES: [u32; 2] = [2048, 4096];
 const CTXS: [u32; 7] = [2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
 
-fn cfg(model: &std::path::Path, ctx: u32, ub: u32) -> EngineConfig {
+fn cfg(model: &std::path::Path, ctx: u32, ub: u32, stream: bool) -> EngineConfig {
     EngineConfig {
         model_path: model.to_path_buf(),
         n_ctx: ctx,
@@ -36,8 +38,13 @@ fn cfg(model: &std::path::Path, ctx: u32, ub: u32) -> EngineConfig {
         flash_attn_on: true,
         ram_experts_gib: 57,
         manifest_path: Some(model.with_file_name("manifest.json")),
-        prefill_stream: true,
+        prefill_stream: stream,
         prefill_ubatch: ub,
+        batch_tokens: if stream {
+            EngineConfig::default().batch_tokens
+        } else {
+            ub
+        },
         ..EngineConfig::default()
     }
 }
@@ -63,7 +70,7 @@ fn predicted(
         ctx: c.n_ctx,
         parallel: 1,
         prefill_ubatch: c.prefill_ubatch.min(c.n_ctx),
-        prefill_stream: true,
+        prefill_stream: c.prefill_stream,
         vram_experts: 0,
         experts: golem_plan::ExpertResidency::Pooled {
             ram_experts: c.ram_experts_gib << 30,
@@ -76,10 +83,14 @@ fn predicted(
     let r = golem_plan::plan(m, &mach, &i);
     // Without the cache term: the engine holds K + 1 whole slabs, and its K
     // is also bounded by free VRAM, so the caller adds the loaded K's bytes.
+    // Nor the EXL3 scratch: pooled prefill chunks hold K / top_k tokens, so
+    // this sweep never allocates it (4096 × 8 × 4096 × 4 B × 1.05 = 564 MB at
+    // ubatch 4096); `test-exl3-golden` measures it on the op.
     let bytes = golem_plan::total(&r.vram) - r.term("rocm_overhead")
         + golem_plan::ROCM_SESSION_OVERHEAD
         - r.term("device_expert_cache")
-        - r.term("vram_reserve");
+        - r.term("vram_reserve")
+        - golem_plan::exl3_scratch_bytes(m, i.prefill_ubatch);
     (bytes as i64, r.feasible, r.term("stream_slabs"))
 }
 
@@ -102,11 +113,13 @@ fn t8_plan_matches_hip_used_vram() {
         .with_env_filter(tracing_subscriber::EnvFilter::try_new("llama=info").unwrap())
         .try_init();
     let m = golem_plan::ModelFacts::from_gguf(&model).expect("header");
+    let stream = m.exl3_k_max == 0;
+    let ubatches: &[u32] = if stream { &UBATCHES } else { &EXL3_UBATCHES };
     // Warm-up load: the first session leaves the HIP runtime's one-time init
     // resident (measured 233–256 MB, constant over 5 reloads), which is
     // ROCM_OVERHEAD, not a per-session leak; free0 is taken after it. 4096 /
     // 512 is the smallest sweep-grid load.
-    drop(Session::new(&cfg(&model, 4_096, 512)).expect("warm-up load"));
+    drop(Session::new(&cfg(&model, 4_096, 512, stream)).expect("warm-up load"));
     #[cfg(golem_backend_hip)]
     golem_llama_sys::pinned::device_synchronize().expect("hipDeviceSynchronize");
     let (free0, total) = device_vram().expect("HIP VRAM query");
@@ -120,22 +133,23 @@ fn t8_plan_matches_hip_used_vram() {
         .into_iter()
         .rev()
         .flat_map(|c| {
-            UBATCHES
-                .into_iter()
+            ubatches
+                .iter()
+                .copied()
                 .filter(move |&u| u <= c)
                 .map(move |u| (c, u))
         })
-        .filter(|&(c, u)| predicted(&m, &cfg(&model, c, u), free_sel, reserve).1)
+        .filter(|&(c, u)| predicted(&m, &cfg(&model, c, u, stream), free_sel, reserve).1)
         .take(cap.min(60))
         .collect();
-    let min_points = cap.clamp(1, 20);
+    let min_points = cap.clamp(1, if stream { 20 } else { 10 });
     assert!(
         points.len() >= min_points,
         "{} feasible sweep points < {min_points} required (cap {cap})",
         points.len()
     );
     println!(
-        "T8 sweep: {} points (cap {cap}) over ctx {CTXS:?} × ubatch {UBATCHES:?}",
+        "T8 sweep: {} points (cap {cap}) over ctx {CTXS:?} × ubatch {ubatches:?}",
         points.len()
     );
     // ~1 token/word; sized per point so the prompt always fits the grid ctx
@@ -150,8 +164,12 @@ fn t8_plan_matches_hip_used_vram() {
         "ctx\tubatch\tpredicted\tactual\tdelta\tws_residual\tk\tcache_pred\tslab_res\tstream_pred\tstream_res\tcopied"
     );
     for (ctx, ub) in points {
-        let prompt = sentence.repeat(((ctx as usize).saturating_sub(256) / 10).min(240));
-        let c = cfg(&model, ctx, ub);
+        let prompt = sentence.repeat(((ctx as usize).saturating_sub(256) / 10).min(if stream {
+            240
+        } else {
+            20
+        }));
+        let c = cfg(&model, ctx, ub, stream);
         let (free_before, _) = device_vram().unwrap();
         let (pred, fits, stream_pred) = predicted(&m, &c, free_before, reserve);
         assert!(
@@ -159,8 +177,9 @@ fn t8_plan_matches_hip_used_vram() {
             "ctx {ctx} ubatch {ub} no longer fits: free VRAM drifted {free0} → {free_before} B"
         );
         let mut s = Session::new(&c).expect("load");
-        assert!(
+        assert_eq!(
             s.prefill_streaming(),
+            stream,
             "ctx {ctx} ubatch {ub}: fit dropped prefill streaming"
         );
         let msgs = [ChatTurn {
@@ -169,8 +188,9 @@ fn t8_plan_matches_hip_used_vram() {
         }];
         s.turn(&TurnRequest::new(&msgs), &mut |_| {})
             .expect("one prefill");
-        assert!(
+        assert_eq!(
             s.prefill_streaming(),
+            stream,
             "ctx {ctx} ubatch {ub}: streaming dropped mid-turn"
         );
         // Measured in decode mode: the stream slabs are freed and their bytes

@@ -232,6 +232,22 @@ pub const GGML_TYPE_BF16: u32 = 30;
 pub const GGML_TYPE_MXFP4: u32 = 39;
 /// 8-bit microscaling float (E4M3, E8M0 scale), block 32.
 pub const GGML_TYPE_MXFP8: u32 = 43;
+/// EXL3 trellis, 5 bits, block 128. A plane is whole at 128-row boundaries.
+pub const GGML_TYPE_EXL3_M5: u32 = 260;
+/// EXL3 trellis, 6 bits, block 128.
+pub const GGML_TYPE_EXL3_M6: u32 = 261;
+/// EXL3 trellis, 2.5 bits, block 128.
+pub const GGML_TYPE_EXL3_M2H: u32 = 265;
+
+/// Whether the type is an EXL3 trellis, whose matmul needs the tensor's
+/// rotations (`<base>.rot_in`, `<base>.rot_out`).
+#[must_use]
+pub fn is_exl3(ggml_type: u32) -> bool {
+    matches!(
+        ggml_type,
+        GGML_TYPE_EXL3_M5 | GGML_TYPE_EXL3_M6 | GGML_TYPE_EXL3_M2H
+    )
+}
 
 /// (`elements_per_block`, `bytes_per_block`) for the types the pool reads.
 /// `None` for types without a fixed block layout.
@@ -263,6 +279,9 @@ pub fn ggml_type_block(ggml_type: u32) -> Option<(u64, u64)> {
         GGML_TYPE_BF16 => (1, 2),
         GGML_TYPE_MXFP4 => (32, 17),
         GGML_TYPE_MXFP8 => (32, 33),
+        GGML_TYPE_EXL3_M5 => (128, 80),
+        GGML_TYPE_EXL3_M6 => (128, 96),
+        GGML_TYPE_EXL3_M2H => (128, 40),
         _ => return None,
     };
     Some((blck, size))
@@ -288,7 +307,7 @@ pub struct TensorEntry {
     /// Data offset RELATIVE to the aligned tensor-data section start
     /// ([`data_section_offset`]).
     pub offset: u64,
-    /// Rank as stored in the file (1..=3).
+    /// Rank (1..=3); a stored rank of 4 whose last dimension is 1 counts as 3.
     pub n_dims: u32,
     /// First three dimensions; `0`-padded below rank 3.
     pub dims: [u64; 3],
@@ -493,15 +512,24 @@ fn walk_table(r: &mut (impl Read + Seek), n_tensors: u64) -> Result<Vec<TensorEn
     let mut out = Vec::new();
     for _ in 0..n_tensors {
         let name = read_string(r)?;
-        let n_dims = read_u32(r)?;
-        if n_dims == 0 || n_dims > 3 {
+        let mut n_dims = read_u32(r)?;
+        if n_dims == 0 || n_dims > 4 {
             return Err(Error::Invalid(format!(
-                "tensor {name}: unsupported rank {n_dims} (expected 1..=3)"
+                "tensor {name}: unsupported rank {n_dims} (expected 1..=4)"
             )));
         }
         let mut dims = [0u64; 3];
         for d in dims.iter_mut().take(n_dims as usize) {
             *d = read_u64(r)?;
+        }
+        if n_dims == 4 {
+            let last = read_u64(r)?;
+            if last != 1 {
+                return Err(Error::Invalid(format!(
+                    "tensor {name}: unsupported fourth dimension {last} (expected 1)"
+                )));
+            }
+            n_dims = 3;
         }
         let ggml_type = read_u32(r)?;
         let offset = read_u64(r)?;
@@ -701,8 +729,8 @@ pub fn data_section_offset(r: &mut (impl Read + Seek)) -> Result<u64, Error> {
 /// first.
 ///
 /// # Errors
-/// GGUF parse failures, or a tensor with rank outside 1..=3 (the table is
-/// projected onto three dims).
+/// GGUF parse failures, or a tensor with rank outside 1..=4 or a fourth
+/// dimension other than 1 (the table is projected onto three dims).
 pub fn tensor_entries(r: &mut (impl Read + Seek)) -> Result<Vec<TensorEntry>, Error> {
     r.rewind().map_err(short_read)?;
     let (_, n_tensors, n_kv) = read_header(r)?;
@@ -719,6 +747,29 @@ mod tests {
         for kind in ExpertKind::ALL {
             let name = format!("blk.3.{}.weight", kind.stem());
             assert_eq!(ExpertKind::from_tensor_name(&name), Some(kind));
+        }
+    }
+
+    #[test]
+    fn exl3_blocks_and_rotation_names() {
+        for (t, block) in [
+            (GGML_TYPE_EXL3_M5, (128, 80)),
+            (GGML_TYPE_EXL3_M6, (128, 96)),
+            (GGML_TYPE_EXL3_M2H, (128, 40)),
+        ] {
+            assert!(is_exl3(t));
+            assert_eq!(ggml_type_block(t), Some(block));
+        }
+        assert!(!is_exl3(GGML_TYPE_MXFP8));
+        assert_eq!(
+            ggml_row_bytes(GGML_TYPE_EXL3_M2H, 4096).unwrap() * 2048,
+            2_621_440
+        );
+        for rot in ["rot_in", "rot_out"] {
+            assert_eq!(
+                ExpertKind::from_tensor_name(&format!("blk.3.ffn_gate_exps.{rot}")),
+                None
+            );
         }
     }
 
@@ -1118,8 +1169,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tensor_walk_rejects_rank_4() {
+    fn rank_4_entries(last: u64) -> Result<Vec<TensorEntry>, Error> {
         let mut b = sample_gguf(32);
         // Drop the tensor row (name-len prefix .. offset) and re-append it as 4-dim.
         let row_len = 8 + 4 + 4 + 8 + 8 + 4 + 8; // len + "w.gt" + n_dims + 2 dims + type + offset
@@ -1127,13 +1177,19 @@ mod tests {
         b.extend_from_slice(4u64.to_le_bytes().as_slice());
         b.extend_from_slice(b"w.gt");
         b.extend_from_slice(&4u32.to_le_bytes());
-        for _ in 0..4 {
-            b.extend_from_slice(&8u64.to_le_bytes());
+        for d in [8, 8, 8, last] {
+            b.extend_from_slice(&d.to_le_bytes());
         }
         b.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
         b.extend_from_slice(&0u64.to_le_bytes());
-        let mut cur = std::io::Cursor::new(&b);
-        assert!(tensor_entries(&mut cur).is_err());
+        tensor_entries(&mut std::io::Cursor::new(&b))
+    }
+
+    #[test]
+    fn tensor_walk_drops_a_fourth_dimension_of_one() {
+        assert!(rank_4_entries(8).is_err());
+        let t = &rank_4_entries(1).unwrap()[0];
+        assert_eq!((t.n_dims, t.dims), (3, [8, 8, 8]));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-weight-aux.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -817,6 +818,7 @@ struct llm_graph_params {
     const llama_prec_policy * prec_policy = nullptr;
 
     const llama_hadamard * hdmd = nullptr;
+    const llama_weight_aux_map * waux = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1070,6 +1072,7 @@ struct llm_graph_context {
     const llama_prec_policy * prec_policy;
 
     const llama_hadamard * hdmd;
+    const llama_weight_aux_map * waux;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1107,6 +1110,9 @@ struct llm_graph_context {
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // do mat_mul with a weight of the model, which can be EXL3
+    ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * cur) const;
 
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(

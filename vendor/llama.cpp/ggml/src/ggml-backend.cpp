@@ -38,6 +38,26 @@
 #include "golem-hook-context.hpp"
 
 static int golem_expert_stem_kind(const char *name); // defined in the P1 section
+
+int32_t golem_is_expert_matmul(const struct ggml_tensor *node) {
+    return node->op == GGML_OP_MUL_MAT_ID || (node->op == GGML_OP_MUL_MAT_HAD && node->src[2] != NULL);
+}
+
+// Points the node at the slab and its slots, saving the replaced srcs. EXL3 keeps the expert ids in
+// src[2] (the rotations are indexed by them) and takes the slots in src[5].
+static void golem_redirect_slots(std::vector<std::pair<ggml_tensor **, ggml_tensor *>> & saved,
+                                 struct ggml_tensor * node, struct ggml_tensor * slab,
+                                 struct ggml_tensor * slots, int32_t n_slots) {
+    const int slots_src = node->op == GGML_OP_MUL_MAT_HAD ? 5 : 2;
+    saved.emplace_back(&node->src[0], node->src[0]);
+    saved.emplace_back(&node->src[slots_src], node->src[slots_src]);
+    if (node->op == GGML_OP_MUL_MAT_HAD) {
+        ggml_mul_mat_had_set_slots(node, slab, slots, n_slots);
+    } else {
+        node->src[0] = slab;
+        node->src[2] = slots;
+    }
+}
 static int golem_tensor_is_expert(const struct ggml_tensor *t); // defined in the P1 section
 static int golem_tensor_blk(const char *name); // defined in the P1 section (layer key of the shared slot table)
 
@@ -191,6 +211,18 @@ static bool golem_slab_prepare(golem_ctx_t gctx, golem::GolemSlabEntry & st, gol
     }
     return true;
 }
+
+#ifdef GOLEM_TEST_SUPPORT
+// Whether the armed test fault is `fault` for this plane; counts the hit.
+static bool golem_plane_fault(golem_ctx_t gctx, int32_t fault, const char * name) {
+    if (gctx->plane_fault != fault || gctx->plane_fault_blk != golem_tensor_blk(name) ||
+        gctx->plane_fault_kind != golem_expert_stem_kind(name)) {
+        return false;
+    }
+    gctx->plane_fault_fired++;
+    return true;
+}
+#endif
 
 namespace golem { // same namespace as the shared header's inline types
 } // namespace golem // (the dc/layers maps + their mutex moved into golem_ctx)
@@ -2527,7 +2559,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         uint64_t on_gpu = 0, on_cpu = 0;
         for (int i = 0; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
-            if (node->op != GGML_OP_MUL_MAT_ID || !golem_tensor_is_expert(node->src[0])) {
+            if (!golem_is_expert_matmul(node) || !golem_tensor_is_expert(node->src[0])) {
                 continue;
             }
             const int b = tensor_backend_id(node);
@@ -2653,7 +2685,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 sched->golem_ctx != NULL &&
                                 sched->golem_ctx->routing != NULL &&
                                 sched->golem_ctx->hooked.load(std::memory_order_relaxed) &&
-                                node->op == GGML_OP_MUL_MAT_ID && j == 0 &&
+                                golem_is_expert_matmul(node) && j == 0 &&
                                 golem_expert_stem_kind(src->name) != 0;
                             if (golem_expert_input) {
                                 tensor_copy = ggml_new_tensor_1d(sched->ctx, src->type, ggml_blck_size(src->type));
@@ -3911,6 +3943,29 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             return nullptr;
         };
 
+        // Invariant: a valid bit implies the slot's H2D was queued. The slab
+        // step sets the bits of a layer's planned slots before their copies,
+        // so a compute that fails at first_input drops the unissued ones from
+        // there on and the next compute re-pages them.
+        auto golem_drop_unissued = [&](int first_input) {
+            std::lock_guard<std::mutex> lk(gctx->dc_mutex);
+            for (int j = first_input; j < split->n_inputs; ++j) {
+                const golem_plane_plan & plan = golem_planes[j];
+                if (plan.mode != 2) {
+                    continue;
+                }
+                const int blk = golem_tensor_blk(split->inputs[j]->name);
+                const int kind = golem_expert_stem_kind(split->inputs[j]->name);
+                golem::GolemLayerSlots & L = gctx->layers[blk];
+                for (size_t k = 0; k < plan.pending.size(); ++k) {
+                    if (k >= plan.issued.size() || !plan.issued[k]) {
+                        ggml_bitset_clear(L.valid[kind - 1].data(), plan.pending[k].first);
+                    }
+                }
+                gctx->store_slab_assigned(blk, L);
+            }
+        };
+
         // Golem: layer-level miss hoisting pre-pass over split->inputs,
         // grouped by golem_tensor_blk — ONE ensure_host_resident call per
         // (layer, step, split-segment) with all planes' misses (a layer
@@ -3938,7 +3993,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 struct ggml_tensor * node = nullptr;
                 for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
                     struct ggml_tensor * n2 = split->graph.nodes[ni];
-                    if (n2->op == GGML_OP_MUL_MAT_ID && n2->src[0] == input_cpy) {
+                    if (golem_is_expert_matmul(n2) && n2->src[0] == input_cpy) {
                         node = n2;
                         break;
                     }
@@ -4199,27 +4254,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 golem_miss_ids.clear();
                 golem_evicts.clear();
                 bool golem_slab_failed = false;
-                // Invariant: a valid bit implies the slot's H2D was queued. The
-                // slab step sets the bits of this layer's planned slots before
-                // their copies, so a failing compute drops the unissued ones
-                // and the next compute re-pages them.
-                auto golem_drop_unissued = [&]() {
-                    std::lock_guard<std::mutex> lk(gctx->dc_mutex);
-                    for (int j = input_id; j < split->n_inputs; ++j) {
-                        const golem_plane_plan & plan = golem_planes[j];
-                        if (plan.mode != 2 || golem_tensor_blk(split->inputs[j]->name) != blk) {
-                            continue;
-                        }
-                        golem::GolemLayerSlots & L = gctx->layers[blk];
-                        const int kind = golem_expert_stem_kind(split->inputs[j]->name);
-                        for (size_t k = 0; k < plan.pending.size(); ++k) {
-                            if (k >= plan.issued.size() || !plan.issued[k]) {
-                                ggml_bitset_clear(L.valid[kind - 1].data(), plan.pending[k].first);
-                            }
-                        }
-                        gctx->store_slab_assigned(blk, L);
-                    }
-                };
                 for (int j = input_id; j < split->n_inputs; ++j) {
                     struct ggml_tensor * inp = split->inputs[j];
                     const int kind = golem_expert_stem_kind(inp->name);
@@ -4230,7 +4264,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     struct ggml_tensor * node2 = nullptr;
                     for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
                         struct ggml_tensor * n3 = split->graph.nodes[ni];
-                        if (n3->op == GGML_OP_MUL_MAT_ID && n3->src[0] == cpy2) {
+                        if (golem_is_expert_matmul(n3) && n3->src[0] == cpy2) {
                             node2 = n3;
                             break;
                         }
@@ -4240,6 +4274,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                           ggml_backend_buffer_is_host(inp->buffer))) {
                         continue;
                     }
+                    GGML_ASSERT(golem_cem_blk_mask == nullptr || node2->op == GGML_OP_MUL_MAT_ID);
                     const int64_t n_expert_j = inp->ne[2];
                     if (ggml_nelements(node2->src[2]) == 0) {
                         continue;
@@ -4370,7 +4405,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // (llama_decode -2). This layer's stepped planes drop
                     // their unissued bits; its golem_evicts were never handed
                     // to the pool, so the engine still resets the cache on -2.
-                    golem_drop_unissued();
+                    golem_drop_unissued(input_id);
                     golem_cem_join(gctx);
                     golem_restore_ids();
                     for (int i = 0; i < sched->n_backends; i++) {
@@ -4574,7 +4609,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         // ABI v13: the misses could not be paged in; drain
                         // what earlier layers queued and fail the compute.
                         // Early hit copies stay valid; the rest are dropped.
-                        golem_drop_unissued();
+                        golem_drop_unissued(input_id);
                         golem_cem_join(gctx);
                         golem_restore_ids();
                         for (int i = 0; i < sched->n_backends; i++) {
@@ -4659,15 +4694,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     bool redirected = false;
                     for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
                         struct ggml_tensor * n2 = split->graph.nodes[ni];
-                        if (n2->op == GGML_OP_MUL_MAT_ID && n2->src[0] == input_cpy) {
-                            golem_ids_redirects.emplace_back(&n2->src[0], n2->src[0]);
-                            n2->src[0] = st.slab;
-                            golem_ids_redirects.emplace_back(&n2->src[2], n2->src[2]);
-                            n2->src[2] = st.ids_dev;
+                        if (golem_is_expert_matmul(n2) && n2->src[0] == input_cpy) {
+                            golem_redirect_slots(golem_ids_redirects, n2, st.slab, st.ids_dev, st.K);
                             redirected = true;
                         }
                     }
-                    GGML_ASSERT(redirected && "golem device wait: plane without its MUL_MAT_ID");
+                    if (!redirected) {
+                        GGML_LOG_ERROR("%s: golem device wait: no expert matmul reads '%s'\n", __func__, input->name);
+                        gctx->sg_pending = false;
+                        return golem_cem_fail();
+                    }
                     continue;
                 }
                 // wait for the split backend to finish using the input before overwriting it
@@ -4687,7 +4723,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     node = nullptr;
                     for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
                         ggml_tensor * n2 = split->graph.nodes[ni];
-                        if (n2->op == GGML_OP_MUL_MAT_ID && n2->src[0] == input_cpy) {
+                        if (golem_is_expert_matmul(n2) && n2->src[0] == input_cpy) {
                             node = n2;
                             break;
                         }
@@ -4696,12 +4732,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (node != nullptr &&
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (
-                    (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
+                    (node->src[0] == input_cpy && golem_is_expert_matmul(node))
                     //|| (node->src[1] == input_cpy && node->op == GGML_OP_ADD_ID) /* GGML_OP_ADD_ID weights are small and not worth splitting */
                     )) {
 
-                    const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
-                    const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
+                    const int64_t n_expert   = golem_is_expert_matmul(node) ? input->ne[2] : input->ne[1];
+                    const size_t expert_size = golem_is_expert_matmul(node) ? input->nb[2] : input->nb[1];
 
                     ggml_backend_synchronize(input_backend);
 
@@ -4868,7 +4904,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                         for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
                             struct ggml_tensor * n2 = split->graph.nodes[ni];
-                            if (n2->op == GGML_OP_MUL_MAT_ID && n2->src[0] == input_cpy) {
+                            if (golem_is_expert_matmul(n2) && n2->src[0] == input_cpy) {
                                 golem_ids_redirects.emplace_back(&n2->src[0], n2->src[0]);
                                 n2->src[0] = sl.tensor;
                             }
@@ -4950,16 +4986,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             ggml_backend_synchronize(split_backend);
                         }
                         memcpy(st.ids_pin, st.remap.data(), st.remap.size() * sizeof(int32_t));
+#ifdef GOLEM_TEST_SUPPORT
+                        if (golem_plane_fault(gctx, GOLEM_PLANE_FAULT_BAD_SLOT, input->name)) {
+                            ((int32_t *) st.ids_pin)[0] = st.K;
+                        }
+#endif
                         ggml_backend_tensor_set_async(split_backend, st.ids_dev, st.ids_pin,
                             0, st.remap.size() * sizeof(int32_t));
-                        for (int ni = 0; ni < split->graph.n_nodes; ++ni) {
+                        bool redirected = false;
+                        bool hidden = false;
+#ifdef GOLEM_TEST_SUPPORT
+                        hidden = golem_plane_fault(gctx, GOLEM_PLANE_FAULT_HIDDEN, input->name);
+#endif
+                        for (int ni = 0; ni < split->graph.n_nodes && !hidden; ++ni) {
                             struct ggml_tensor * n2 = split->graph.nodes[ni];
-                            if (n2->op == GGML_OP_MUL_MAT_ID && n2->src[0] == input_cpy) {
-                                golem_ids_redirects.emplace_back(&n2->src[0], n2->src[0]);
-                                n2->src[0] = plan.slab;
-                                golem_ids_redirects.emplace_back(&n2->src[2], n2->src[2]);
-                                n2->src[2] = st.ids_dev;
+                            if (golem_is_expert_matmul(n2) && n2->src[0] == input_cpy) {
+                                golem_redirect_slots(golem_ids_redirects, n2, plan.slab, st.ids_dev, st.K);
+                                redirected = true;
                             }
+                        }
+                        if (!redirected) {
+                            GGML_LOG_ERROR("%s: golem slab: no expert matmul reads '%s'\n", __func__, input->name);
+                            golem_drop_unissued(input_id);
+                            gctx->sg_pending = false;
+                            return golem_cem_fail();
                         }
                         // Slots the hits_ready callback queued are skipped.
                         auto golem_slot_left = [&](size_t k4) {
@@ -6088,6 +6138,25 @@ golem_ctx_t golem_sched_get_ctx(struct ggml_backend_sched *sched) {
     return sched == NULL ? NULL : sched->golem_ctx;
 }
 
+int32_t golem_sched_take_compute_error(struct ggml_backend_sched *sched) {
+    if (sched == NULL) {
+        return 0;
+    }
+    int32_t err = 0;
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[i]);
+        if (dev == NULL) {
+            continue;
+        }
+        const auto * iface = (const golem_had_error_iface *)
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "golem_had_error_iface");
+        if (iface != NULL) {
+            err |= iface->take(sched->backends[i]);
+        }
+    }
+    return err;
+}
+
 const int32_t *golem_policy_order(golem_ctx_t ctx, const void *tensor, int32_t n_experts) {
     if (ctx == NULL || tensor == NULL) {
         return NULL;
@@ -6123,6 +6192,18 @@ void golem_inject_slab_alloc_failure(golem_ctx_t ctx, int32_t n) {
     if (ctx != NULL) {
         ctx->slab_fail_inject.store(n, std::memory_order_relaxed);
     }
+}
+
+int32_t golem_inject_plane_fault(golem_ctx_t ctx, int32_t fault, int32_t blk, int32_t kind) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    ctx->plane_fault_blk = blk;
+    ctx->plane_fault_kind = kind;
+    ctx->plane_fault = fault;
+    const int32_t fired = ctx->plane_fault_fired;
+    ctx->plane_fault_fired = 0;
+    return fired;
 }
 
 void golem_inject_victim_ring_alloc_failure(golem_ctx_t ctx) {

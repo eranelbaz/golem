@@ -6,8 +6,8 @@ use std::fs::File;
 use std::path::Path;
 
 use golem_gguf::{
-    KvVal, arch_kv_int, arch_kv_per_layer, blk_of, ggml_row_bytes, kv_int, live_layers, read_kvs,
-    shard_path, tensor_entries,
+    KvVal, arch_kv_int, arch_kv_per_layer, blk_of, ggml_row_bytes, is_exl3, kv_int, live_layers,
+    read_kvs, shard_path, tensor_entries,
 };
 use serde::Serialize;
 
@@ -179,6 +179,8 @@ pub struct ModelFacts {
     /// ctx below which llama skips indexer scoring (`n_ctx > top_k + kpool
     /// − 1`) and attention runs dense; 0 without an indexer.
     pub dense_below_ctx: u32,
+    /// Widest input of an EXL3 expert plane; 0 without EXL3 experts.
+    pub exl3_k_max: u32,
 }
 
 impl ModelFacts {
@@ -226,6 +228,7 @@ impl ModelFacts {
             rs_bytes: 0,
             sparse_attn_layers: 0,
             dense_below_ctx: 0,
+            exl3_k_max: 0,
         };
         let mut expert_blk = vec![false; live.end as usize];
         for i in 0..count {
@@ -245,6 +248,10 @@ impl ModelFacts {
                 match (t.expert_kind(), blk) {
                     (Some(_), Some(b)) => {
                         expert_blk[b as usize] = true;
+                        if is_exl3(t.ggml_type) {
+                            let k = u32::try_from(t.dims[0]).unwrap_or(u32::MAX);
+                            m.exl3_k_max = m.exl3_k_max.max(k);
+                        }
                         m.expert_bytes_total += bytes;
                         m.max_plane_stride =
                             m.max_plane_stride.max(bytes / u64::from(m.n_expert.max(1)));
@@ -574,6 +581,24 @@ impl WsModel {
     }
 }
 
+/// Scratch of the largest EXL3 expert matmul: the rotated input as F32, one
+/// row per routed (token, expert), plus the device pool's 5% margin. Target,
+/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B. The op measured
+/// 289,406,976 B there and 564,133,888 B at 4096 (RX 7900 XTX): up to 7.5 MB
+/// more for its routing table, 2 MiB rounding and first use, hence the 8 MiB.
+#[must_use]
+pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
+    if m.exl3_k_max == 0 {
+        return 0;
+    }
+    let rows = u64::from(ubatch) * u64::from(m.top_k);
+    let bytes = rows.saturating_mul(u64::from(m.exl3_k_max) * 4);
+    bytes
+        .saturating_mul(21)
+        .div_ceil(20)
+        .saturating_add(8 << 20)
+}
+
 /// Fitted on RX 7900 XTX, GLM-5.3-Flash UD-IQ3_XXS, flash attention on, KV
 /// q8_0 (§12, T8, 26 points, ctx 2048–131072 × ubatch 512–4096): llama's
 /// buffer is ubatch-linear at every ctx, ≈ 704 KB per ubatch token at ctx
@@ -883,7 +908,10 @@ pub fn vram_terms(m: &ModelFacts, mach: &Machine, i: &PlanInput) -> Vec<Term> {
         },
         Term {
             name: "ws",
-            bytes: i.ws.bytes(i.ctx, i.prefill_ubatch, m.dense_below_ctx),
+            bytes: i
+                .ws
+                .bytes(i.ctx, i.prefill_ubatch, m.dense_below_ctx)
+                .saturating_add(exl3_scratch_bytes(m, i.prefill_ubatch)),
         },
         Term {
             name: "stream_slabs",
@@ -1110,6 +1138,7 @@ mod tests {
             rs_bytes: 152_630_000,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
+            exl3_k_max: 0,
         }
     }
     fn box24() -> Machine {
@@ -1160,6 +1189,28 @@ mod tests {
             get(&off.vram, "device_expert_cache") - get(&on.vram, "device_expert_cache"),
             330_301_440
         );
+    }
+
+    #[test]
+    fn exl3_experts_add_scratch_to_the_workspace() {
+        let exl3 = ModelFacts {
+            exl3_k_max: 4096,
+            ..glm()
+        };
+        for (ubatch, scratch) in [(2048, 290_245_837), (4096, 572_103_066)] {
+            let i = PlanInput {
+                prefill_ubatch: ubatch,
+                ..PlanInput::default()
+            };
+            let ws = |m| get(&plan(m, &box24(), &i).vram, "ws");
+            assert_eq!(ws(&exl3) - ws(&glm()), scratch);
+        }
+        let absurd = ModelFacts {
+            exl3_k_max: u32::MAX,
+            top_k: u32::MAX,
+            ..glm()
+        };
+        assert!(exl3_scratch_bytes(&absurd, u32::MAX) > 1 << 59);
     }
 
     #[test]

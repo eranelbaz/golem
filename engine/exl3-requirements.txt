@@ -1,0 +1,56 @@
+--extra-index-url https://stable.repo.amd.com/rocm/pytorch/whl-next/
+--extra-index-url https://stable.repo.amd.com/rocm/core/whl-next/
+amd-torch-device-gfx1100==2.13.0+rocm10.0.0
+amd-torch-device-gfx110x==2.13.0+rocm10.0.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+# For its compiled extension; the Python code comes from vendor/exllamav3.
+exllamav3 @ https://github.com/turboderp-org/exllamav3/releases/download/v1.7.6/exllamav3-1.7.6+rocm10.0.torch2.13.0-cp314-cp314-linux_x86_64.whl#sha256=f90236d7660665f868fab69a5c029cc4aa70ceaffbb608a13253cdaa24380d9f
+filelock==4.7.0
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.18.2
+httpx2==2.18.2
+huggingface_hub==2.8.0
+idna==3.22
+Jinja2==3.1.6
+kernels==0.19.3
+llguidance==1.11.0
+marisa-trie==1.4.2
+markdown-it-py==4.4.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+ninja==1.13.2
+numpy==2.5.5
+packaging==26.4
+pillow==13.0.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.1
+PyYAML==6.0.5
+regex==2026.12.23
+rich==15.0.0
+rocm==10.0.0
+rocm-bootstrap==0.3.0
+rocm-sdk-core==10.0.0
+rocm-sdk-device-gfx1100==10.0.0
+rocm-sdk-libraries==10.0.0
+safetensors==0.8.0
+setuptools==84.2.1
+shellingham==1.5.4
+sympy==1.14.0
+tokenizers==0.23.3
+tomlkit==0.15.3
+torch==2.13.0+rocm10.0.0
+tqdm==4.70.2
+transformers==5.27.1
+triton==3.8.0+git4cff872c.rocm10.0.0
+truststore==0.10.5
+typer==0.29.5
+typing-inspection==0.4.5
+typing_extensions==4.16.0

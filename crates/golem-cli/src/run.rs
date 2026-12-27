@@ -2,7 +2,7 @@
 //! one-shot via `--prompt` or as a stdin multi-turn chat REPL.
 
 use std::error::Error;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +55,14 @@ pub struct RunArgs {
     /// instance builds its own sampler chain.
     #[arg(long, conflicts_with = "keep")]
     pub ignore_eos: bool,
+    /// Research: score the documents of a JSONL FILE (`id`, `domain`,
+    /// `tokens`) into `--nll-out`; compare runs with `cargo xtask nll`.
+    #[arg(long, value_name = "FILE", requires = "nll_out", conflicts_with_all = ["prompt", "keep", "parity_dump"])]
+    pub nll_tokens: Option<PathBuf>,
+    /// Per-token NLL of `--nll-tokens`, one line per document. Documents
+    /// already in FILE are skipped, so an interrupted run continues.
+    #[arg(long, value_name = "FILE", requires = "nll_tokens")]
+    pub nll_out: Option<PathBuf>,
     #[command(flatten)]
     pub engine: EngineArgs,
 }
@@ -480,6 +488,10 @@ pub fn engine_config(
     }
     let facts =
         golem_plan::ModelFacts::from_gguf_kv(model, config.cache_type_k, config.cache_type_v)?;
+    if config.prefill_stream && facts.exl3_k_max > 0 {
+        eprintln!("golem: prefill streaming does not support EXL3 experts yet: off");
+        config.prefill_stream = false;
+    }
     let (snap, pool) = fit_ram(&facts, ram_free, &config)?;
     if pool != config.ram_experts_gib {
         eprintln!(
@@ -602,6 +614,7 @@ pub(crate) fn parse_gib(s: &str) -> Result<f64, String> {
 pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
+    crate::mode::gguf_only("run", &model)?;
     let layers = layers.with_profile(
         &model,
         args.engine.no_optimize_profile,
@@ -617,12 +630,16 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     let (mut config, requested_snapshot) =
         engine_config(&args.engine, &model, 1, &layers, ram_free)?;
     config.ignore_eos = args.ignore_eos;
+    if args.nll_tokens.is_some() && config.kld_force.is_some() {
+        return Err("--nll-tokens and --kld-force both choose the next token".into());
+    }
     let eff = crate::serve::effective(&config, requested_snapshot)?;
     let reg = golem_registry::Registry::open()?;
     // A served instance samples with its own chain and was loaded with its
     // own page-in mode: an EOG-suppressed or role-major run must load
     // in-process.
-    let needs_in_process = config.ignore_eos || config.role_major_pagein;
+    let needs_in_process =
+        config.ignore_eos || config.role_major_pagein || args.nll_tokens.is_some();
     if !args.new && args.parity_dump.is_none() && !needs_in_process {
         // Same layers as `serve`: the key a `--keep` server was started
         // with, or the operator's configured key for an existing one.
@@ -699,21 +716,35 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         f.flush()?;
     }
 
-    let result = match (&args.prompt, &args.parity_dump) {
-        (Some(prompt), Some(dump)) => {
-            one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
-        }
-        (Some(prompt), None) => one_shot(
-            &mut session,
-            prompt,
+    let result = if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
+        let mut sch = golem_engine::Scheduler::new(session)?;
+        let scored = score_documents(
+            &mut sch,
+            &model,
+            (input, out),
             &shutdown,
             &mut timing_out,
             &mut trace_out,
-        ),
-        // The dump records exactly one prompt (header `prompt_tokens`), so a
-        // multi-turn REPL dump would be ill-defined — refuse it up front.
-        (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
-        (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
+        );
+        session = sch.into_session();
+        scored
+    } else {
+        match (&args.prompt, &args.parity_dump) {
+            (Some(prompt), Some(dump)) => {
+                one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
+            }
+            (Some(prompt), None) => one_shot(
+                &mut session,
+                prompt,
+                &shutdown,
+                &mut timing_out,
+                &mut trace_out,
+            ),
+            // The dump records exactly one prompt (header `prompt_tokens`), so a
+            // multi-turn REPL dump would be ill-defined — refuse it up front.
+            (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
+            (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
+        }
     };
     if let Err(e) = session.finish_kld() {
         eprintln!("error: kld dump: {e}");
@@ -927,6 +958,124 @@ pub(crate) fn fork_commit() -> String {
         .unwrap_or("unknown")
         .trim()
         .to_owned()
+}
+
+/// One `--nll-tokens` line.
+#[derive(serde::Deserialize)]
+struct NllDoc {
+    id: String,
+    domain: String,
+    tokens: Vec<i32>,
+}
+
+/// One `--nll-out` line. `model` and `tokens` tie the values to what was
+/// scored.
+#[derive(Serialize, serde::Deserialize)]
+struct NllRow {
+    id: String,
+    domain: String,
+    model: String,
+    tokens: Vec<i32>,
+    nll: Vec<f64>,
+}
+
+/// Whether `text`, which has no line end, is the start of an [`NllRow`] cut
+/// short by an interrupted write: neither a whole row nor another file's
+/// content.
+fn is_cut_row(text: &str) -> bool {
+    const START: &str = "{\"id\":";
+    START.starts_with(text)
+        || text.starts_with(START)
+            && serde_json::from_str::<NllRow>(text).is_err_and(|e| e.is_eof())
+}
+
+/// Scores the documents of `input` that `out` does not hold yet, one flushed
+/// line each. A partial last line (interrupted write) is dropped first.
+fn score_documents(
+    sch: &mut golem_engine::Scheduler,
+    model: &Path,
+    (input, out): (&Path, &Path),
+    shutdown: &crate::sys::Shutdown,
+    timing_out: &mut Option<std::fs::File>,
+    trace_out: &mut Option<std::fs::File>,
+) -> Result<(), Box<dyn Error>> {
+    let docs = std::fs::read_to_string(input)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<NllDoc>, _>>()?;
+    let mut ids = std::collections::HashSet::new();
+    for d in &docs {
+        if !ids.insert(&d.id) {
+            return Err(format!("{}: appears twice in {}", d.id, input.display()).into());
+        }
+        golem_engine::nll::check_document(sch, &d.tokens).map_err(|e| format!("{}: {e}", d.id))?;
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(out)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let last = text.rfind('\n').map_or(0, |i| i + 1);
+    if is_cut_row(&text[last..]) {
+        text.truncate(last);
+    }
+    let done = text
+        .lines()
+        .map(|l| serde_json::from_str::<NllRow>(l).map(|r| (r.id.clone(), r)))
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| format!("{}: not an --nll-out file: {e}", out.display()))?;
+    file.set_len(text.len() as u64)?;
+    file.seek(std::io::SeekFrom::Start(text.len() as u64))?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(file)?;
+    }
+
+    let model = model.to_string_lossy();
+    let total = docs.len();
+    for (i, doc) in docs.into_iter().enumerate() {
+        if let Some(row) = done.get(&doc.id) {
+            if row.model != model || row.tokens != doc.tokens {
+                return Err(format!(
+                    "{}: {} holds it for another model or text",
+                    doc.id,
+                    out.display()
+                )
+                .into());
+            }
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let scored = golem_engine::nll::score_document(sch, &doc.tokens, &shutdown.cancel);
+        if let Err(e) = flush_timing(sch.session(), timing_out) {
+            eprintln!("error: timing csv: {e}");
+        }
+        if let Err(e) = flush_trace(sch.session(), trace_out) {
+            eprintln!("error: routing trace: {e}");
+        }
+        shutdown.check()?;
+        let nll = scored.map_err(|e| format!("{}: {e}", doc.id))?;
+        eprintln!(
+            "golem: scored {}/{total} {} mean_nll={:.4} s={:.0}",
+            i + 1,
+            doc.id,
+            nll.iter().sum::<f64>() / nll.len() as f64,
+            t0.elapsed().as_secs_f64()
+        );
+        let row = NllRow {
+            id: doc.id,
+            domain: doc.domain,
+            model: model.to_string(),
+            tokens: doc.tokens,
+            nll,
+        };
+        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+        file.flush()?;
+    }
+    Ok(())
 }
 
 fn one_shot(
@@ -1459,6 +1608,23 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn only_a_cut_row_is_dropped_from_the_nll_file() {
+        let row = r#"{"id":"a","domain":"d","model":"m","tokens":[1],"nll":[0.5]}"#;
+        for n in 0..row.len() {
+            assert!(is_cut_row(&row[..n]), "{}", &row[..n]);
+        }
+        for other in [
+            row,
+            &format!("{row}{row}"),
+            r#"{"id":"a","domain":"d","tokens":[1]}"#,
+            r#"{"model_type":"glm5_next"}"#,
+            "text",
+        ] {
+            assert!(!is_cut_row(other), "{other}");
+        }
+    }
+
+    #[test]
     fn pool_stats_line_names_split_units_and_ensure_calls() {
         assert_eq!(pool_stats_line(3, 17), "pool split_units=3 ensure_calls=17");
     }
@@ -1478,6 +1644,7 @@ mod tests {
             rs_bytes: 152_630_000,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
+            exl3_k_max: 0,
         }
     }
 

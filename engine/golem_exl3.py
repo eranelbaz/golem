@@ -1,0 +1,699 @@
+"""The EXL3 engine loop golem runs inside its own process in exl3 mode.
+
+One JSON object per line over a socket; the other end is crates/golem-server/src/worker/exl3.rs.
+"""
+import contextlib
+import gc
+import glob
+import json
+import os
+import re
+import resource
+import select
+import socket
+import sys
+import traceback
+from dataclasses import dataclass
+
+GIB = 2**30
+PAGE = 256                      # exllamav3's cache page, in tokens
+# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 131072 and 15,350
+DRIVER = 3 * GIB // 2           # driver memory PyTorch does not count: 1.41 GiB measured
+WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk: at most 1.83 GiB measured
+HOST = 4 * GIB                  # RAM of the process besides pool and saved state: 3.5 GiB measured
+RAM_HEADROOM = 4 * GIB          # as golem's GGUF RAM rule
+PENALTY_TOKENS = 64             # generated tokens the penalties look at, as golem's GGUF sampler
+GRAMMAR_ITEMS = 500_000         # llguidance's default of 50,000 is too low for golem's tool-call grammars
+CACHE_BITS = {"q8_0": 8, "q5_0": 5, "q4_0": 4}
+TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")       # PARSER_TAGS in golem-engine's session.rs
+
+
+class Overflow(Exception):
+    def __init__(self, prompt_tokens, ctx):
+        super().__init__(prompt_tokens, ctx)
+        self.prompt_tokens, self.ctx = prompt_tokens, ctx
+
+
+class Broken(Exception):
+    """The engine failed in a way later requests would meet too"""
+
+
+class Lost(Exception):
+    """A model file cannot be read any more"""
+
+
+class Refused(Exception):
+    """This request cannot be served; the next one can"""
+
+
+def out_of_memory(e):
+    return type(e).__name__ == "OutOfMemoryError" or "out of memory" in str(e).lower()
+
+
+def failure(e):
+    """The reply to a request that ended in `e`. Its kind: `fatal`, later requests would fail too; `storage`, a model
+    file is gone; `memory`; `invalid`, it would fail again; or `request`, only this one is affected"""
+    kind = ("fatal" if isinstance(e, Broken) else "storage" if isinstance(e, Lost) else
+            "invalid" if isinstance(e, Refused) else "memory" if out_of_memory(e) else "request")
+    known = isinstance(e, (Broken, Lost, Refused))
+    return dict(event = "error", kind = kind, message = str(e) if known else f"{type(e).__name__}: {e}")
+
+
+@dataclass
+class Weights:
+    """Bytes of one model on the card, and how its experts are laid out"""
+    other: int                  # weights that are not experts
+    state: int                  # one full conversation
+    recurrent: int              # the part of it that is not K/V
+    experts: int
+    layers: int                 # with experts
+    count: int                  # experts per layer
+
+
+class Lines:
+    """JSON lines from a socket, with a check that does not block"""
+
+    def __init__(self, sock):
+        self.sock, self.data, self.closed = sock, b"", False
+
+    def _receive(self):
+        chunk = self.sock.recv(1 << 16)
+        self.closed = not chunk
+        self.data += chunk
+
+    def poll(self):
+        """A whole message is waiting, or the other end is gone"""
+        while b"\n" not in self.data and not self.closed and select.select([self.sock], [], [], 0)[0]:
+            self._receive()
+        return self.closed or b"\n" in self.data
+
+    def next(self):
+        while b"\n" not in self.data:
+            if self.closed:
+                return None
+            self._receive()
+        line, self.data = self.data.split(b"\n", 1)
+        return json.loads(line)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def kilobytes(path, field):
+    return next(int(line.split()[1]) * 1024 for line in read(path).splitlines() if line.startswith(field))
+
+
+def card_memory(domain, bus, device):
+    """(total, used by other programs) of the card at a PCI address, from the kernel"""
+    folder = f"/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0"
+    total, used = (int(read(f"{folder}/mem_info_vram_{what}")) for what in ("total", "used"))
+    for node in glob.glob("/sys/class/kfd/kfd/topology/nodes/*"):
+        place = dict(line.split() for line in read(f"{node}/properties").splitlines())
+        if (int(place["domain"]), int(place["location_id"])) == (domain, bus << 8 | device << 3):
+            own = f"/sys/class/kfd/kfd/proc/{os.getpid()}/vram_{read(f'{node}/gpu_id').strip()}"
+            if os.path.exists(own):
+                used -= int(read(own))
+    return total, used
+
+
+def log(text, out):
+    """Golem's output may be a closed pipe or a full disk, which must not fail a load or a request"""
+    with contextlib.suppress(OSError, ValueError):
+        print(text, file = out, flush = True)
+
+
+def drop_page_cache(folder):
+    """The fork's loader reads through the page cache, where expert bytes must not stay"""
+    for path in glob.glob(f"{glob.escape(folder)}/*.safetensors"):
+        with open(path, "rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def lockable_ram():
+    """RAM this process may still lock, less the margin exllamav3 asks for"""
+    limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+    if limit == resource.RLIM_INFINITY:
+        return sys.maxsize
+    return max(0, limit - kilobytes("/proc/self/status", "VmLck") - (64 << 20))
+
+
+def default_reserve(total):
+    """golem_plan::default_vram_reserve"""
+    return max(3 * GIB // 2, total // 100 * 6)
+
+
+def expert_room(total, others, reserve, loaded, weights, ctx, chunk):
+    """Bytes left on the card for a model's experts; `loaded` is what other models hold"""
+    # 4 bytes per ctx and chunk token, as GGUF's measured buffers grow (T8_MEASURED): 1 GiB more at ctx 131072
+    work = (WORK + 4 * ctx * 2048) * max(chunk, 2048) // 2048
+    return total - others - reserve - DRIVER - work - loaded - weights.other - weights.state
+
+
+def slot_size(weights):
+    """At least the fork's slot: one expert, padded to 256 bytes"""
+    return (weights.experts // (weights.layers * weights.count) + 511) // 256 * 256
+
+
+def experts_per_layer(room, weights, wanted, frac):
+    """(device_cache_experts to run with, why it is not the wanted number)"""
+    size = weights.layers * slot_size(weights)
+    fits = max(0, min(weights.count, room // size))
+    least = min(weights.count, -(-2 * weights.count // weights.layers))     # the fork's minimum, over all layers
+    share = fits if wanted else max(0, min(weights.count, int(room * frac) // size))
+    if share < least:
+        raise ValueError(f"at most {share} experts per layer fit in the free VRAM less vram_reserve_gib, "
+                         f"this model needs {least}; lower ctx or vram_reserve_gib, or raise vram_experts_frac")
+    if not wanted:
+        return share, None
+    if wanted < least:
+        return least, f"the exl3 engine needs {least}"
+    return min(wanted, fits), f"only {fits} fit" if fits < min(wanted, weights.count) else None
+
+
+def whole_pool(weights):
+    """RAM that holds every expert: the fork's slots are whole pages, and 32 of them are for staging"""
+    experts = weights.layers * weights.count
+    return (experts + 32) * ((weights.experts // experts + 2 * 4096 - 1) // 4096 * 4096)
+
+
+def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
+    """(expert pool, saved state, notes) in bytes, by golem's rules for GGUF: `fit_ram`, `suggest_pool_gib` and
+    `preflight_mlock` in golem-cli's run.rs. `experts` is 0 for a model that is on the card whole"""
+    snapshots = max(2 * GIB, 2 * state) if snapshot_ram is None else snapshot_ram
+    if 0 < snapshots < state:
+        raise ValueError(f"snapshot_ram_gib is below one full conversation ({state / GIB:.2f} GiB); raise it, or 0 for none")
+    pool = 0
+    if experts and wanted_gib:
+        pool = min(wanted_gib * GIB, experts)
+        if pool + snapshots > lockable:
+            raise ValueError(f"ram_experts_gib {wanted_gib} and {snapshots / GIB:.1f} GiB of saved state are above the limit "
+                             f"for locked memory ({lockable / GIB:.1f} GiB): raise it (ulimit -l, LimitMEMLOCK) or lower them")
+    elif experts:
+        if lockable - snapshots < GIB:
+            raise ValueError(f"the limit for locked memory ({lockable / GIB:.1f} GiB) leaves no room for an expert pool next to "
+                             f"{snapshots / GIB:.1f} GiB of saved state: raise it (ulimit -l, LimitMEMLOCK)")
+        pool = min(available * 3 // 4, lockable - snapshots, experts // GIB * GIB + GIB)
+        pool = min(max(0, pool) // GIB * GIB, experts)
+    if overcommit:
+        return pool, snapshots, []
+    budget = available - RAM_HEADROOM - HOST
+    if snapshot_ram is None and pool + snapshots > budget:
+        snapshots = max(state, budget - pool)
+    notes = []
+    if pool + snapshots > budget:
+        room = max(0, budget - snapshots) // GIB * GIB if experts else 0
+        notes.append(f"RAM short: expert pool shrunk {pool / GIB:.0f} -> {room / GIB:.0f} GiB")
+        pool = room
+    if experts and pool < GIB or not experts and snapshots > budget:
+        raise ValueError(f"not enough free RAM: {available / GIB:.1f} GiB, of which {snapshots / GIB:.1f} GiB for saved state")
+    return pool, snapshots, notes
+
+
+def split_snapshots(snapshots, weights):
+    """(K/V pages, recurrent checkpoints): a saved conversation needs both"""
+    if not snapshots or not weights.recurrent:
+        return snapshots, 0
+    recurrent = min(snapshots // 2, max(8 * weights.recurrent, snapshots * weights.recurrent // weights.state),
+                    snapshots - (weights.state - weights.recurrent))        # always room for one full conversation
+    return snapshots - recurrent, recurrent
+
+
+def cache_options(types, one_type):
+    """Arguments for a cache of golem's `k/v` types; `one_type`: the model stores K and V as one"""
+    k, v = types.split("/")
+    if one_type and k != v:
+        raise ValueError(f"this model does not support different cache_type_k ({k}) and cache_type_v ({v})")
+    if (k, v) == ("f16", "f16"):
+        return {}
+    if k not in CACHE_BITS or v not in CACHE_BITS:
+        raise ValueError(f"cache_type_k/cache_type_v {types}: exl3 mode takes f16/f16, or any two of {', '.join(CACHE_BITS)}")
+    return dict(k_bits = CACHE_BITS[k], v_bits = CACHE_BITS[v])
+
+
+def finish(result, stop):
+    """(finish, completion tokens, index of the stop string) of the generator's last result"""
+    reason, tokens = result["eos_reason"], result["new_tokens"]
+    if reason == "max_new_tokens":
+        return "length", tokens, None
+    if reason == "stop_string":
+        found = result["eos_triggering_string"]
+        held = result.get("held", {}).get("text") or found
+        return "stop", tokens, next((i for i, s in enumerate(stop) if s and held.startswith(s)), stop.index(found))
+    return "stop", tokens - (reason == "stop_token"), None
+
+
+def weigh(config, model, cache):
+    host = tuple(module.key + "." for module in model if module.caps.get("prefer_cpu"))
+    sizes = {key: config.stc.get_tensor_size(key)
+             for module in model.modules for key in config.stc.list_tensors(module.key) if not key.startswith(host)}
+    experts = {key: size for key, size in sizes.items() if ".experts." in key}
+    names = {tuple(key.split(".experts.")) for key in experts}
+    recurrent = int(sum(layer.storage_size() for layer in cache.recurrent_layers.values()))
+    return Weights(
+        other = sum(sizes.values()) - sum(experts.values()),
+        state = int(sum(layer.storage_size() for layer in cache.layers.values())) + recurrent,
+        recurrent = recurrent,
+        experts = sum(experts.values()),
+        layers = len({layer for layer, _ in names}),
+        count = len({rest.split(".")[0] for _, rest in names}))
+
+
+def hide_control_tokens(tokenizer):
+    """Control tokens produce no text, except the tags golem's output parser reads. By their look too, as the GGUF
+    converter does (`does_token_look_special`): GLM's <|begin_of_box|> is not marked special"""
+    pieces = tokenizer.get_id_to_piece_list(True)
+    for token, added in tokenizer.tokenizer.get_added_tokens_decoder().items():
+        control = added.special or re.fullmatch(r"<\|.*\|>|<｜.*｜>|<unused.*>", added.content)
+        if control and added.content not in TAGS:
+            pieces[token] = tokenizer.extended_id_to_piece[token] = ""      # the latter for text decoded again
+
+
+def grammar_vocabulary(tokenizer):
+    """The tokens for llguidance as the text they stand for: golem's grammars spell tags like <tool_call> as text,
+    while llguidance hides special tokens from text rules. Only the end tokens stay special"""
+    from llguidance import LLTokenizer, TokenizerWrapper
+    ends = list(tokenizer.config.eos_token_id_list)
+    base = LLTokenizer(tokenizer.tokenizer.to_str(), eos_token = ends)
+    added = tokenizer.tokenizer.get_added_tokens_decoder()
+
+    class Vocabulary:
+        eos_token_id, bos_token_id, special_token_ids = ends[0], None, ends
+        tokens = [added[i].content.encode() if i in added and i not in ends else base.decode_bytes([i])
+                  for i in range(base.vocab_size)]
+
+        def __call__(self, text):
+            text = text.decode() if isinstance(text, bytes) else text
+            return tokenizer.encode(text, encode_special_tokens = True)[0].tolist()
+
+    return LLTokenizer(TokenizerWrapper(Vocabulary()), eos_token = ends)
+
+
+GBNF = re.compile(r'"(?:\\.|[^"\\])*"|\[(?:\\.|[^\]\\])*\]|[A-Za-z0-9-]+|::=|\{\d+(?:,\d*)?\}|[()|*+?.]|\S')
+ESCAPE = re.compile(r"\\(?:x(..)|u(.{4})|U(.{8})|(.))|(.)", re.S)
+
+
+def characters(text):
+    """(code point, was it escaped) of the inside of a GBNF literal or character class"""
+    for x, u, long, short, plain in ESCAPE.findall(text):
+        if code := x or u or long:
+            yield int(code, 16), True
+        else:
+            yield ord({"n": "\n", "r": "\r", "t": "\t"}.get(short, short) or plain), bool(short)
+
+
+def character_class(text):
+    """The regex for a GBNF character class"""
+    inside = text[1:-1]
+    found = list(characters(inside.removeprefix("^")))
+    parts = [f"\\x{{{c:x}}}" if escaped or c != ord("-") or i in (0, len(found) - 1) else "-"
+             for i, (c, escaped) in enumerate(found)]
+    return f"/[{'^' if inside.startswith('^') else ''}{''.join(parts)}]/"
+
+
+def parse_grammar(text):
+    """{rule: alternatives} of a GBNF grammar. An alternative is a list of (atom, repetition), an atom a rule's name,
+    a single character as llguidance writes it, or alternatives"""
+    tokens = GBNF.findall(text)
+    at = 0
+
+    def alternatives():
+        nonlocal at
+        found = [[]]
+        while at < len(tokens) and tokens[at] != ")" and tokens[at + 1 : at + 2] != ["::="]:
+            token, at = tokens[at], at + 1
+            if token == "|":
+                found.append([])
+            elif token[0] == '"':
+                literal = [(json.dumps(chr(c)), "") for c, _ in characters(token[1:-1])] or [('""', "")]
+                repeated = at < len(tokens) and tokens[at][0] in "*+?{"         # as a whole, not its last character
+                found[-1] += [([literal], "")] if repeated else literal
+            elif token[0] == "[":
+                found[-1].append((character_class(token), ""))
+            elif token == ".":
+                found[-1].append(("/(?s:.)/", ""))
+            elif token == "(":
+                found[-1].append((alternatives(), ""))
+                at += 1
+            elif token[0] in "*+?{" and found[-1]:
+                atom, before = found[-1].pop()
+                if before:                              # `[a-z]+?` repeats what is repeated already
+                    atom = [[(atom, before)]]
+                found[-1].append((atom, re.sub(r"^\{(\d+)\}$", r"{\1,\1}", token)))
+            elif token[0].isalnum():
+                found[-1].append((token, ""))
+            else:
+                raise Refused(f"tool-call grammar: unexpected {token!r}")
+        return found
+
+    rules = {}
+    while at < len(tokens):
+        name, at = tokens[at], at + 2
+        rules[name] = alternatives()
+    return rules
+
+
+def left_recursive(rules):
+    """Turns llama.cpp's text scanners around, in place. It writes them one rule per state, `state ::= [c] next | ...`.
+    llguidance keeps every such rule open until the text ends, so its work grows with each character of reasoning;
+    `next ::= state [c] | ...` closes them as it goes. A scanner in `root` also takes in what comes before it, or it
+    would be open once per place it can start at"""
+    def names(alternatives):
+        for atom, _ in (item for alternative in alternatives for item in alternative):
+            yield from names(atom) if isinstance(atom, list) else [atom]
+
+    scanners = {}
+    for name in rules:
+        if family := re.fullmatch(r"((?:until|ac)-\d+)(?:-\d+)?", name):
+            scanners.setdefault(family[1], {})[name] = rules[name]
+    used = [name for rule, body in rules.items() if not re.match(r"(until|ac)-\d", rule) for name in names(body)]
+    for scanner, states in scanners.items():
+        before = []
+        root = rules["root"][0]
+        if len(rules["root"]) == 1 and used.count(scanner) == 1 and (scanner, "") in root:
+            place = root.index((scanner, ""))
+            before, root[:place] = root[:place], []
+        into, ends, queue = {scanner: [before]}, [], [scanner]
+        for state in queue:                             # only the states that can be reached
+            for step in states[state]:
+                following = step[1][0] if len(step) > 1 else None
+                item = [(f"{state}-at", ""), *step[:1]]
+                if following is None:
+                    ends.append(item)
+                    continue
+                if following not in into:
+                    into[following] = []
+                    queue.append(following)
+                into[following].append(item)
+        for state in states:
+            del rules[state]
+        rules[scanner] = ends
+        rules.update((f"{state}-at", steps) for state, steps in into.items())
+
+
+def lark(grammar):
+    """`grammar`, which is llama.cpp's GBNF, in llguidance's own syntax, one character at a time. llguidance's
+    converter joins characters into longer tokens, and its lexer then takes the longest one that fits and never goes
+    back: it would refuse the argument `output_mode` next to a number `offset`"""
+    rules = parse_grammar(grammar)
+    left_recursive(rules)
+    numbers = {name: "start" if name == "root" else f"r{i}" for i, name in enumerate(rules)}
+    lines = []
+
+    def write(name, alternatives):
+        def item(atom, repetition):
+            if isinstance(atom, list):
+                atom, inner = f"g{len(lines)}", atom
+                lines.append("")                        # keeps the name unique
+                write(atom, inner)
+            return numbers.get(atom, atom) + repetition
+
+        lines.append(f"{name}: " + " | ".join(" ".join(item(*i) for i in a) or '""' for a in alternatives))
+
+    for name, alternatives in rules.items():
+        write(numbers[name], alternatives)
+    return "%llguidance {}\n" + "\n".join(filter(None, lines)) + "\n"
+
+
+def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
+    """Constrains sampling to golem's tool-call grammar: from the `trigger` tag on, or from the start when there is
+    none, after `prefix`, which the prompt already holds"""
+    import numpy as np
+    import torch
+    from exllamav3.generator.filter import Filter
+    from llguidance import LLMatcher, LLParserLimits
+    first = tokenizer.encode(trigger.strip() or prefix, encode_special_tokens = True)[0].tolist()
+    if trigger and len(first) != 1:
+        raise Refused(f"tool calls: {trigger!r} is not one token of this model")
+    limits = LLParserLimits(max_items_in_row = GRAMMAR_ITEMS, step_max_items = GRAMMAR_ITEMS)
+    matcher = LLMatcher(vocabulary, lark(grammar), limits = limits)
+    mask = np.empty(((vocabulary.vocab_size + 31) // 32,), dtype = np.int32)
+
+    class ToolCalls(Filter):
+        def check(self):
+            if matcher.is_error():
+                raise Refused(f"tool-call grammar: {matcher.get_error().splitlines()[0]}")
+
+        def reset(self):
+            matcher.reset()
+            matcher.consume_tokens(first)
+            self.check()
+
+        def accept_token(self, token):
+            matcher.consume_token(token)
+            self.check()
+
+        def get_next_logit_mask(self):
+            matcher.unsafe_compute_mask_ptr(mask.ctypes.data, mask.nbytes)
+            self.check()
+            return torch.from_numpy(mask).unsqueeze(0)
+
+        def is_completed(self):
+            return matcher.is_stopped()
+
+    result = ToolCalls(tokenizer, first[0] if trigger else None, None, True)
+    result.check()
+    result.reset()
+    return result
+
+
+@dataclass
+class Loaded:
+    model: object
+    tokenizer: object
+    generator: object
+    ctx: int
+    eos: list
+    vocabulary: object = None       # built for the first request with tools
+
+
+class Engine:
+    def __init__(self):
+        self.models = {}
+
+    def load(self, model, path, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+             cache_types, prefill_ubatch, snapshot_ram, coresident, overcommit):
+        """Returns `notes` on settings that could not be met as given and the bytes of RAM `locked`"""
+        import torch
+        from exllamav3 import Cache, Config, Generator, Model, Tokenizer
+        from exllamav3.cache import CacheLayer_quant
+
+        self.recover()
+        if not 0 < vram_experts_frac <= 1:
+            raise ValueError(f"vram_experts_frac {vram_experts_frac} outside (0, 1]")
+        config = Config.from_directory(path)
+        options = cache_options(cache_types, getattr(config, "kv_lora_rank", None) is not None)
+        if options:
+            options["layer_type"] = CacheLayer_quant
+        config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
+        net = Model.from_config(config)
+        ctx = -(-ctx // PAGE) * PAGE
+        chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)
+        cache = Cache(net, max_num_tokens = ctx + PAGE, max_batch_size = 1, **options)     # exllamav3 keeps one token back
+        weights = weigh(config, net, cache)
+
+        place = torch.cuda.get_device_properties(0)
+        total, others = card_memory(place.pci_domain_id, place.pci_bus_id, place.pci_device_id)
+        reserve = default_reserve(total) if vram_reserve is None else vram_reserve
+        room = expert_room(total, others, reserve, torch.cuda.memory_allocated(), weights, ctx, chunk)
+        notes = []
+        per_layer = weights.count
+        if weights.count:
+            per_layer, why = experts_per_layer(room, weights, device_cache_experts, vram_experts_frac)
+            if why:
+                notes.append(f"device_cache_experts {device_cache_experts} -> {per_layer}: {why}")
+        elif room < 0:
+            raise ValueError(f"the model is {-room / GIB:.1f} GiB too big for the free VRAM less vram_reserve_gib")
+        streamed = per_layer < weights.count
+        if streamed and coresident:
+            raise ValueError("coresident models must fit on the card whole")
+        pool, snapshots, short = split_ram(
+            kilobytes("/proc/meminfo", "MemAvailable"), lockable_ram(), whole_pool(weights) if streamed else 0,
+            ram_experts_gib, snapshot_ram, weights.state, overcommit)
+        notes += short
+        pages, checkpoints = split_snapshots(snapshots, weights)
+        params = config.infer_params
+        params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0
+        params.moe_stream_ram_gib = pool / GIB
+        # An estimate that is too low then fails the request instead of taking the reserve
+        torch.cuda.set_per_process_memory_fraction(max(0.0, total - others - reserve - DRIVER) / total)
+        try:
+            net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
+            tokenizer = Tokenizer.from_config(config)
+            hide_control_tokens(tokenizer)
+            generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
+                                  max_chunk_size = chunk, cpu_cache_size = pages, recurrent_cache_size = checkpoints)
+        except BaseException:
+            net.unload()
+            config.stc.close()
+            raise
+        finally:
+            if weights.count and not streamed:
+                with contextlib.suppress(OSError):
+                    drop_page_cache(path)
+        self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list))
+        log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
+            f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
+            f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stdout)
+        return dict(notes = notes, locked = pool + pages)       # recurrent checkpoints are ordinary memory
+
+    def unload(self, model):
+        loaded = self.models.pop(model)
+        loaded.generator.close()
+        loaded.generator = None
+        loaded.model.unload()
+        loaded.model.config.stc.close()
+        del loaded
+        self.recover()
+
+    def recover(self):
+        """Frees what a failed request or a dropped model left in reference cycles; fails if the card is dead"""
+        import torch
+        gc.collect()
+        torch.cuda.empty_cache()
+        if torch.cuda.is_initialized():
+            try:
+                torch.zeros(1, device = "cuda:0").item()
+            except Exception as e:
+                if not out_of_memory(e):
+                    raise
+
+    def close(self):
+        for model in list(self.models):
+            self.unload(model)
+
+    def generate(self, request, emit, cancelled):
+        """Emits text and progress; returns the final reply once the job is gone from the generator"""
+        from exllamav3 import Job
+        from exllamav3.generator.sampler import ComboSampler
+        from exllamav3.generator.sampler.custom import SS_PresFreqP
+
+        loaded = self.models[request["model"]]
+        generator, tokenizer = loaded.generator, loaded.tokenizer
+        ids = tokenizer.encode(request["prompt"], encode_special_tokens = True)
+        prompt_tokens, stop = ids.shape[-1], request["stop"]
+        if prompt_tokens >= loaded.ctx:
+            raise Overflow(prompt_tokens, loaded.ctx)
+        filters = []
+        if tools := request["tool_grammar"]:
+            if loaded.vocabulary is None:
+                loaded.vocabulary = grammar_vocabulary(tokenizer)
+            filters.append(tool_filter(tokenizer, loaded.vocabulary, **tools))
+        sampler = ComboSampler(
+            temperature = request["temperature"], top_p = request["top_p"], top_k = request["top_k"],
+            freq_p = request["frequency_penalty"], pres_p = request["presence_penalty"],
+            rep_sustain_range = PENALTY_TOKENS,
+            temp_last = True)                           # the order golem's GGUF sampler uses
+        penalties = [step for step in sampler.steps if isinstance(step, SS_PresFreqP)]
+        job = Job(
+            input_ids = ids,
+            max_new_tokens = min(request["max_tokens"], loaded.ctx - prompt_tokens),
+            seed = request["seed"],
+            stop_conditions = [*loaded.eos, *filter(None, stop)],
+            decode_special_tokens = True,
+            filters = filters,
+            sampler = sampler)
+        done = dict(event = "done", prompt_tokens = prompt_tokens)
+        generator.enqueue(job)
+        try:
+            while not cancelled():
+                for step in penalties:                  # generated tokens only, never the prompt
+                    step.sustain_range = min(PENALTY_TOKENS, max(0, job.new_tokens))
+                last, sent = None, False
+                for result in self.step(generator.iterate):
+                    if result.get("text"):
+                        emit(event = "text", text = result["text"])
+                        sent = True
+                    if result["eos"]:
+                        last = result
+                if last is not None:
+                    reason, tokens, index = finish(last, stop)
+                    return dict(done, finish = reason, completion_tokens = tokens, stop_index = index)
+                if not sent:
+                    emit(event = "progress")
+            tokens = max(0, job.new_tokens)
+            self.step(lambda: generator.cancel(job))    # keeps a checkpoint, so a retry does not start over
+            return dict(done, finish = "cancelled", completion_tokens = tokens, stop_index = None)
+        except Broken:
+            raise                                       # the card may not answer any more
+        except BaseException:
+            pages = generator.pagetable
+            try:
+                generator.clear_queue()
+            except Exception as e:
+                if not out_of_memory(e):
+                    raise Broken(f"{type(e).__name__}: {e}") from e
+            finally:                                    # a page the failed prompt half overwrote would look valid
+                generator.active_jobs.clear()
+                generator.pending_jobs.clear()
+                age = pages.access_serial
+                pages.reset_page_table()
+                pages.access_serial = pages.last_defrag_serial = age    # saved pages in RAM keep their order
+            raise
+
+    @staticmethod
+    def step(work):
+        """Results of `work`, one call into the generator; what later requests would meet too becomes `Broken`"""
+        try:
+            results = work() or []
+            for result in results:
+                if result["stage"] == "error":
+                    raise result["error"]
+            return results
+        except Refused:
+            raise
+        except Exception as e:
+            if type(e).__name__ == "ExpertReadError" or "short read" in str(e):     # the latter from the n-gram table
+                raise Lost(f"{type(e).__name__}: {e}") from e
+            if out_of_memory(e) or isinstance(e, OSError):      # e.g. no room for Triton's kernel cache
+                raise
+            raise Broken(f"{type(e).__name__}: {e}") from e
+
+
+def serve(sock, engine):
+    """Answers every message but `cancel` with exactly one final reply, after its cleanup; a fatal one at once"""
+    lines = Lines(sock)
+
+    def emit(**event):
+        sock.sendall((json.dumps(event) + "\n").encode())
+
+    try:
+        emit(event = "ready")
+        while (message := lines.next()) is not None:
+            op, reply = message.pop("op"), None
+            try:
+                if op == "load":
+                    reply = dict(event = "loaded", **engine.load(**message))
+                elif op == "unload":
+                    engine.unload(**message)
+                    reply = dict(event = "unloaded")
+                elif op == "generate":
+                    reply = engine.generate(message, emit, lines.poll)
+            except ConnectionError:
+                raise
+            except Overflow as e:
+                reply = dict(event = "overflow", prompt_tokens = e.prompt_tokens, ctx = e.ctx)
+            except Exception as e:
+                log(traceback.format_exc(), sys.stderr)
+                reply = failure(e)
+            if reply is not None:
+                if reply["event"] == "error" and reply["kind"] != "fatal":  # outside `except`, which holds the traceback
+                    try:
+                        engine.recover()
+                    except Exception as e:
+                        reply = failure(Broken(f"{reply['message']}; then the card failed: {type(e).__name__}: {e}"))
+                emit(**reply)
+    except ConnectionError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):              # golem sees the end even if the card never answers again
+            sock.shutdown(socket.SHUT_RDWR)
+        engine.close()
+
+
+def main(fd):
+    """`fd` stays golem's: it closes it when this interpreter is done, so a crash here is noticed"""
+    import exllamav3    # noqa: F401    a broken installation then stops golem at start, not at the first request
+    with socket.socket(fileno = os.dup(fd)) as sock:
+        serve(sock, Engine())

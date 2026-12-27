@@ -54,6 +54,44 @@ pub struct Rendered {
     pub(crate) grammar: String,
 }
 
+/// A tool-call grammar for a sampler outside llama.cpp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGrammar {
+    /// GBNF source.
+    pub grammar: String,
+    /// The text that activates the grammar and is part of it; empty when the
+    /// grammar holds from the start.
+    pub trigger: String,
+    /// The end of the prompt a grammar without a trigger is advanced past.
+    pub prefix: String,
+}
+
+impl Rendered {
+    /// The request's tool-call grammar, `None` without one.
+    pub fn tool_grammar(&self) -> Result<Option<ToolGrammar>, EngineError> {
+        if self.grammar.is_empty() {
+            return Ok(None);
+        }
+        let (mut trigger, mut prefix) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let p = &self.parser;
+        // SAFETY: handle and request are live; outputs are written only on success.
+        let rc =
+            unsafe { raw::golem_chat_grammar_start(p.chat.0, p.handle, &mut trigger, &mut prefix) };
+        if rc != 0 {
+            return Err(EngineError::ChatTemplate(format!(
+                "golem_chat_grammar_start failed with code {rc}"
+            )));
+        }
+        // SAFETY: success → both are shim-allocated strings.
+        let (trigger, prefix) = unsafe { (take(trigger), take(prefix)) };
+        Ok(Some(ToolGrammar {
+            grammar: self.grammar.clone(),
+            trigger,
+            prefix,
+        }))
+    }
+}
+
 /// Parses one request's generated text; dropping it releases the request's
 /// parser params in the shim.
 pub struct OutputParser {

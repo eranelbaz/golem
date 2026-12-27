@@ -1,6 +1,7 @@
 //! The CLI's process-control FFI for `serve --detach`: pipe, fork, setsid,
 //! stdio redirection, the optimize child's parent-death signal, and the
-//! `run` shutdown signal handlers and `RLIMIT_MEMLOCK` read.
+//! `run` shutdown signal handlers and `RLIMIT_MEMLOCK` read; and Python inside
+//! the process for `exl3` mode.
 #![allow(unsafe_code)]
 
 use std::fs::File;
@@ -98,7 +99,8 @@ pub fn parent_pid() -> u32 {
 }
 
 /// `_exit(2)`: leave the intermediate fork child without running atexit
-/// handlers or destructors that belong to the parent's state.
+/// handlers or destructors that belong to the parent's state, or a process
+/// whose exit handlers may hang.
 pub fn exit_now(code: i32) -> ! {
     // SAFETY: terminates the process; nothing runs afterwards.
     unsafe { libc::_exit(code) }
@@ -301,6 +303,79 @@ impl StdinLines<'_> {
 
 fn utf8(b: Vec<u8>) -> io::Result<String> {
     String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Runs `script` in a new Python interpreter on this thread and returns when
+/// it ends. Once per process: a second call is an error. Python itself ends
+/// the process when it cannot initialise or `script` raises `SystemExit`.
+pub fn run_python(script: &std::ffi::CStr) -> Result<(), String> {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return Err("Python already ran in this process".into());
+    }
+    let fail = |what: &str| {
+        // SAFETY: dlerror returns NULL or a string valid until the next dl
+        // call on this thread.
+        let e = unsafe { libc::dlerror() };
+        if e.is_null() {
+            return what.to_owned();
+        }
+        // SAFETY: non-null, per above.
+        let e = unsafe { std::ffi::CStr::from_ptr(e) };
+        format!("{what}: {}", e.to_string_lossy())
+    };
+    // RTLD_GLOBAL: Python's extension modules look its symbols up globally.
+    // SAFETY: the name is NUL-terminated; the library is never closed.
+    let lib = unsafe {
+        libc::dlopen(
+            c"libpython3.14.so.1.0".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_GLOBAL,
+        )
+    };
+    if lib.is_null() {
+        return Err(fail("cannot open Python 3.14"));
+    }
+    let symbol = |name: &std::ffi::CStr| {
+        // SAFETY: `lib` is an open handle and `name` is NUL-terminated.
+        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+        if p.is_null() {
+            Err(fail("Python 3.14"))
+        } else {
+            Ok(p)
+        }
+    };
+    type Init = unsafe extern "C" fn(libc::c_int);
+    type Run = unsafe extern "C" fn(*const libc::c_char) -> libc::c_int;
+    type Save = unsafe extern "C" fn() -> *mut libc::c_void;
+    let (init, run, save) = (
+        symbol(c"Py_InitializeEx")?,
+        symbol(c"PyRun_SimpleString")?,
+        symbol(c"PyEval_SaveThread")?,
+    );
+    // SAFETY: the signatures are those of CPython 3.14, which the exact soname
+    // above pins.
+    let (init, run, save) = unsafe {
+        (
+            std::mem::transmute::<*mut libc::c_void, Init>(init),
+            std::mem::transmute::<*mut libc::c_void, Run>(run),
+            std::mem::transmute::<*mut libc::c_void, Save>(save),
+        )
+    };
+    // SAFETY: STARTED makes this the only interpreter start in the process;
+    // all three calls are on this thread, which holds the interpreter lock
+    // from `init` until `save` releases it. 0: Python installs no signal
+    // handlers. Without `save` the process hangs at exit.
+    let code = unsafe {
+        init(0);
+        let code = run(script.as_ptr());
+        save();
+        code
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err("the EXL3 engine stopped with a Python error (see above)".into())
+    }
 }
 
 /// `RLIMIT_MEMLOCK` bytes, `None` = unlimited.

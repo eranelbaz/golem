@@ -64,7 +64,7 @@ def main():
     readers = {f: gguf.GGUFReader(f) for f in files}
     first = files[0]
     arch = field_str(readers[first], "general.architecture")
-    if arch != EXPECT_ARCH:
+    if arch is None or arch.replace("-", "") != EXPECT_ARCH:
         sys.exit(f"GATE FAILED: arch is {arch!r}, expected {EXPECT_ARCH!r}")
     # Every shard that carries general.architecture must agree (GGUF continuation
     # shards legally omit it) — a mixed-in wrong-quant shard must not pass.
@@ -75,6 +75,8 @@ def main():
                      f"but {os.path.basename(f)} is {other!r}")
 
     block_count = field_int(readers[first], f"{arch}.block_count")
+    if block_count is None:
+        sys.exit(f"FATAL: {arch}.block_count missing in GGUF header")
     dense_count = field_int(readers[first], f"{arch}.leading_dense_block_count") or 0
     expert_count = field_int(readers[first], f"{arch}.expert_count")
     if expert_count is None or expert_count <= 0:

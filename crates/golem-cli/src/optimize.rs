@@ -103,6 +103,7 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     // Baseline = today's resolved config: env and file apply, no profile.
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
+    crate::mode::gguf_only("optimize", &model)?;
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut mach = machine();
     let (config, requested_snapshot) = engine_config(
@@ -911,6 +912,7 @@ mod tests {
                 rs_bytes: 152_633_344,
                 sparse_attn_layers: 11,
                 dense_below_ctx: 2_052,
+                exl3_k_max: 0,
             },
             golem_plan::Machine {
                 vram_total: 24 << 30,
