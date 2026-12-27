@@ -22,9 +22,13 @@ use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
 use crate::metrics::{MetricsSnapshot, code_index};
 
 mod engine;
+#[cfg(test)]
+mod engines;
+mod exl3;
 mod llama;
 
 use engine::{Engine, LoadedModel, Turn};
+pub use exl3::spawn_exl3_worker;
 use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
@@ -365,18 +369,28 @@ impl WorkerHandle {
     ) -> Result<(), ShutdownTimeout> {
         drop(self.jobs);
         in_flight_cancel();
-        let deadline = Instant::now() + timeout;
-        while !self.join.is_finished() {
-            if Instant::now() >= deadline {
-                return Err(ShutdownTimeout(timeout));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // A panic was already caught inside the thread; join cannot fail.
-        let _ = self.join.join();
-        Ok(())
+        join_within(self.join, timeout)
     }
 }
+
+fn join_within(
+    join: std::thread::JoinHandle<()>,
+    timeout: Duration,
+) -> Result<(), ShutdownTimeout> {
+    let deadline = Instant::now() + timeout;
+    while !join.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(ShutdownTimeout(timeout));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A panic was already caught inside the thread; join cannot fail.
+    let _ = join.join();
+    Ok(())
+}
+
+/// How long a failed start waits for the engine to let go of the card.
+const START_FAILED_JOIN: Duration = Duration::from_secs(60);
 
 /// Per-turn record files (`--timing-csv`, `--routing-trace`), opened by the
 /// caller; the worker appends each finished turn's rows (§11, §2.3 step 4).
@@ -392,7 +406,7 @@ pub struct TurnSinks {
 /// once the model is loaded, or the load error.
 pub fn spawn_worker(cfg: EngineConfig, sinks: TurnSinks) -> Result<WorkerHandle, EngineError> {
     spawn(
-        |h| LlamaEngine::new(1, None, h),
+        |h| Ok(LlamaEngine::new(1, None, h)),
         vec![(String::new(), cfg)],
         None,
         true,
@@ -451,7 +465,7 @@ pub fn spawn_worker_models(
     }
     let n = models.len();
     spawn(
-        move |h| LlamaEngine::new(n, snapshot_release, h),
+        move |h| Ok(LlamaEngine::new(n, snapshot_release, h)),
         models,
         idle_unload,
         preload,
@@ -469,7 +483,7 @@ pub fn spawn_worker_with_hooks(
     sinks: TurnSinks,
 ) -> Result<WorkerHandle, EngineError> {
     spawn(
-        |h| LlamaEngine::new(1, None, h),
+        |h| Ok(LlamaEngine::new(1, None, h)),
         vec![(String::new(), cfg)],
         None,
         true,
@@ -496,7 +510,7 @@ pub fn check_sinks(parallel: u32, recording: bool) -> Result<(), EngineError> {
 
 /// Runs the engine `start` makes on a new thread.
 fn spawn<E: Engine>(
-    start: impl FnOnce(Arc<HealthState>) -> E + Send + 'static,
+    start: impl FnOnce(Arc<HealthState>) -> Result<E, EngineError> + Send + 'static,
     models: Vec<(String, EngineConfig)>,
     idle_unload: Option<Duration>,
     preload: bool,
@@ -526,7 +540,17 @@ fn spawn<E: Engine>(
         .name("golem-decode".into())
         .spawn(move || {
             let names: Vec<&str> = models.iter().map(|(n, _)| n.as_str()).collect();
-            let mut engine = start(h.clone());
+            let mut engine = match start(h.clone()) {
+                Ok(e) => e,
+                Err(e) => {
+                    h.set(ServeState::Fatal);
+                    let _ = loaded_tx.send(Err(e));
+                    return;
+                }
+            };
+            // Dropped before the engine: a late job is refused, not held while
+            // the engine ends.
+            let rx = rx;
             let mut pool: Vec<Option<E::Model>> = models.iter().map(|_| None).collect();
             let mut cur: Option<usize> = None;
             let mut first = None;
@@ -665,11 +689,11 @@ fn spawn<E: Engine>(
             join,
         }),
         Ok(Err(e)) => {
-            let _ = join.join();
+            let _ = join_within(join, START_FAILED_JOIN);
             Err(e)
         }
         Err(_) => {
-            let _ = join.join();
+            let _ = join_within(join, START_FAILED_JOIN);
             Err(EngineError::InvalidConfig(
                 "decode worker died during load".into(),
             ))

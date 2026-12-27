@@ -16,7 +16,7 @@ pub use app::{AppState, router};
 pub use metrics::MetricsSnapshot;
 pub use worker::{
     Event, HealthSnapshot, HealthState, Job, ReasoningMode, ServeState, ShutdownTimeout, TurnSinks,
-    WorkerHandle, check_sinks, spawn_worker, spawn_worker_models,
+    WorkerHandle, check_sinks, spawn_exl3_worker, spawn_worker, spawn_worker_models,
 };
 
 /// Listener and API identity of one instance.

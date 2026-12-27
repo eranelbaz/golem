@@ -286,6 +286,41 @@ int golem_chat_grammar_sampler(golem_chat * chat, int handle, const llama_vocab 
     }
 }
 
+int golem_chat_grammar_start(golem_chat * chat, int handle, char ** out_trigger, char ** out_prefix) {
+    if (!chat || !out_trigger || !out_prefix) {
+        return 1;
+    }
+    try {
+        auto it = chat->requests.find(handle);
+        if (it == chat->requests.end()) {
+            return 2;
+        }
+        const request & r = it->second;
+        std::string trigger;
+        std::string prefix;
+        if (r.grammar_lazy) {
+            if (r.triggers.size() != 1 || r.triggers[0].type != COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+                return 3;
+            }
+            trigger = r.triggers[0].value;
+        } else if (!r.parser.generation_prompt.empty()) {
+            prefix = r.parser.generation_prompt.text;
+        }
+        char * t = dup(trigger);
+        char * p = dup(prefix);
+        if (!t || !p) {
+            std::free(t);
+            std::free(p);
+            return 4;
+        }
+        *out_trigger = t;
+        *out_prefix  = p;
+        return 0;
+    } catch (...) {
+        return 5;
+    }
+}
+
 int golem_chat_parse(golem_chat * chat, int handle, const char * text, int is_partial, char ** out_msg_json) {
     if (!chat || !text || !out_msg_json) {
         return 1;

@@ -47,6 +47,9 @@ pub enum EngineError {
         /// `llama_n_ctx_seq` of the live context.
         n_ctx: u32,
     },
+    /// The EXL3 engine failed a load or a request.
+    #[error("exl3 engine: {0}")]
+    Exl3(String),
     /// llama_sampler_chain_init returned null.
     #[error("llama_sampler_chain_init returned null")]
     SamplerInit,

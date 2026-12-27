@@ -601,7 +601,7 @@ fn probe_templates(
 }
 
 /// Renders `req`'s transcript (raw JSON, else its `ChatTurn`s) and tools.
-fn render(chat: &ChatTemplates, req: &TurnRequest<'_>) -> Result<Rendered, EngineError> {
+pub fn render(chat: &ChatTemplates, req: &TurnRequest<'_>) -> Result<Rendered, EngineError> {
     let built;
     let messages = match req.messages_json {
         Some(m) => m,
