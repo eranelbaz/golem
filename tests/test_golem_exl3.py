@@ -28,20 +28,22 @@ def per_layer(weights, reserve, wanted = 0, frac = 1.0, total = CARD, ctx = 4096
 def test_the_reserve_and_the_model_decide_how_many_experts_fit():
     assert default_reserve(CARD) == 3 * GIB // 2
     assert default_reserve(100 * GIB) == 100 * GIB // 100 * 6
-    assert (per_layer(GLM, 1.5), per_layer(GLM, 4)) == (40, 32)
+    assert (per_layer(GLM, 1.5), per_layer(GLM, 4)) == (39, 31)
     assert per_layer(QWEN4, 1.5) == 256                 # every expert fits: no streaming
-    assert per_layer(QWEN4, 4) == 232
-    assert per_layer(GLM, 1.5, total = 16 * GIB) < 16 < per_layer(GLM, 1.5, total = 32 * GIB)
+    assert per_layer(QWEN4, 4) == 223
+    assert (per_layer(GLM, 1.5, total = 20 * GIB), per_layer(GLM, 1.5, total = 32 * GIB)) == (26, 65)
+    with pytest.raises(ValueError, match = "at most 13 experts per layer fit"):
+        per_layer(GLM, 1.5, total = 16 * GIB)
     room = [expert_room(CARD, 0, 4 * GIB, 0, GLM, ctx, 2048) for ctx in (0, 131072)]
     assert room[0] - room[1] == GIB                     # the work buffers grow with ctx, next to the state
-    assert per_layer(GLM, 1.5, chunk = 4096) < 40
+    assert per_layer(GLM, 1.5, chunk = 4096) < 39
 
 
 def test_explicit_experts_are_clamped_to_what_fits_and_to_the_minimum():
     assert per_layer(GLM, 1.5, wanted = 20) == 20
-    assert per_layer(GLM, 1.5, wanted = 100) == 40
+    assert per_layer(GLM, 1.5, wanted = 100) == 39
     assert per_layer(GLM, 1.5, wanted = 8) == 14        # two layers of experts: 576 / 42
-    assert per_layer(GLM, 1.5, frac = 0.5) == 20
+    assert per_layer(GLM, 1.5, frac = 0.5) == 19
     for reserve, frac in ((13.5, 1.0), (1.5, 0.1)):
         with pytest.raises(ValueError, match = "this model needs 14"):
             per_layer(GLM, reserve, frac = frac)
