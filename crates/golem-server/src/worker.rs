@@ -796,11 +796,12 @@ fn load_for<E: Engine>(
                 ErrorCode::BackendUnavailable,
                 format!("loading model `{}`: {e}", models[next].0),
             );
-            h.queued.fetch_sub(1, Ordering::SeqCst);
-            let _ = job.events.try_send(Event::Failed(err.clone()));
-            while let Ok(queued) = rx.try_recv() {
+            // Taken before the first answer: a client that has one may already
+            // ask for another model.
+            let waiting: Vec<Job> = rx.try_iter().collect();
+            for job in std::iter::once(job).chain(&waiting) {
                 h.queued.fetch_sub(1, Ordering::SeqCst);
-                let _ = queued.events.try_send(Event::Failed(err.clone()));
+                let _ = job.events.try_send(Event::Failed(err.clone()));
             }
             h.swap_state(ServeState::Idle);
             false
