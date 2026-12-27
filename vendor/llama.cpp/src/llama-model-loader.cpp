@@ -1409,6 +1409,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     if (ggml_is_exl3(tensor->type)) {
+        is_lazy = false; // the rotations are loaded, also those of a lazy weight
         llama_weight_aux & aux = waux[tensor];
         for (const auto & [suffix, dst] : { std::pair{ "rot_in", &aux.rot_in }, std::pair{ "rot_out", &aux.rot_out } }) {
             const std::string rname = weight_aux_name(&t_meta, suffix);
@@ -1431,6 +1432,10 @@ void llama_model_loader::check_weight_aux(const ggml_tensor * w) const {
         return;
     }
     const char * name = ggml_get_name(w);
+    if (get_arch() != LLM_ARCH_GLM5_NEXT) { // other graphs use ggml_mul_mat, which aborts on EXL3 weights
+        throw std::runtime_error(format("EXL3 tensor '%s' in a model of architecture '%s', only glm5-next supports them",
+                name, arch_name.c_str()));
+    }
     if (w->ne[0] % 128 != 0 || w->ne[1] % 128 != 0 || w->ne[3] != 1) {
         throw std::runtime_error(format("EXL3 tensor '%s' has shape %s, the first two dims must be multiples of 128",
                 name, llama_format_tensor_shape(w).c_str()));

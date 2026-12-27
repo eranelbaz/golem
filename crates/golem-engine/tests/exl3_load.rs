@@ -65,6 +65,7 @@ fn refuses_dims_off_the_block() {
 mod hip {
     use super::*;
     use golem_engine::error::EngineError;
+    use golem_engine::session::expert_placement;
 
     #[test]
     fn refuses_cpu_expert_math() {
@@ -97,7 +98,14 @@ mod hip {
             ..host_experts.clone()
         };
         // Host experts first: the first load sets the op-offload threshold.
-        let runs = [host_experts, all_gpu].map(|c| logits(&c));
+        let runs = [host_experts, all_gpu].map(|c| {
+            let before = expert_placement();
+            let run = logits(&c);
+            let after = expert_placement();
+            assert!(after.on_gpu > before.on_gpu, "no expert node on the GPU");
+            assert_eq!(after.on_cpu, before.on_cpu, "expert nodes on the CPU");
+            run
+        });
         let (n, want) = logits(&config());
         for (got_n, got) in runs {
             assert_eq!((got_n, got.len()), (n, want.len()));

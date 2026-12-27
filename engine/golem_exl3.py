@@ -118,6 +118,12 @@ def card_memory(domain, bus, device):
     return total, used
 
 
+def log(text, out):
+    """Golem's output may be a closed pipe or a full disk, which must not fail a load or a request"""
+    with contextlib.suppress(OSError, ValueError):
+        print(text, file = out, flush = True)
+
+
 def drop_page_cache(folder):
     """The fork's loader reads through the page cache, where expert bytes must not stay"""
     for path in glob.glob(f"{glob.escape(folder)}/*.safetensors"):
@@ -164,6 +170,12 @@ def experts_per_layer(room, weights, wanted, frac):
     if wanted < least:
         return least, f"the exl3 engine needs {least}"
     return min(wanted, fits), f"only {fits} fit" if fits < min(wanted, weights.count) else None
+
+
+def whole_pool(weights):
+    """RAM that holds every expert: the fork's slots are whole pages, and 32 of them are for staging"""
+    experts = weights.layers * weights.count
+    return (experts + 32) * ((weights.experts // experts + 2 * 4096 - 1) // 4096 * 4096)
 
 
 def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
@@ -497,7 +509,7 @@ class Engine:
         if streamed and coresident:
             raise ValueError("coresident models must fit on the card whole")
         pool, snapshots, short = split_ram(
-            kilobytes("/proc/meminfo", "MemAvailable"), lockable_ram(), weights.experts if streamed else 0,
+            kilobytes("/proc/meminfo", "MemAvailable"), lockable_ram(), whole_pool(weights) if streamed else 0,
             ram_experts_gib, snapshot_ram, weights.state, overcommit)
         notes += short
         pages, checkpoints = split_snapshots(snapshots, weights)
@@ -508,8 +520,6 @@ class Engine:
         torch.cuda.set_per_process_memory_fraction(max(0.0, total - others - reserve - DRIVER) / total)
         try:
             net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
-            if weights.count and not streamed:
-                drop_page_cache(path)
             tokenizer = Tokenizer.from_config(config)
             hide_control_tokens(tokenizer)
             generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
@@ -518,10 +528,14 @@ class Engine:
             net.unload()
             config.stc.close()
             raise
+        finally:
+            if weights.count and not streamed:
+                with contextlib.suppress(OSError):
+                    drop_page_cache(path)
         self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list))
-        print(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
-              f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
-              f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", flush = True)
+        log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
+            f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
+            f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stdout)
         return notes
 
     def unload(self, model):
@@ -661,7 +675,7 @@ def serve(sock, engine):
             except Overflow as e:
                 reply = dict(event = "overflow", prompt_tokens = e.prompt_tokens, ctx = e.ctx)
             except Exception as e:
-                traceback.print_exc()
+                log(traceback.format_exc(), sys.stderr)
                 reply = failure(e)
             if reply is not None:
                 if reply["event"] == "error" and reply["kind"] != "fatal":  # outside `except`, which holds the traceback

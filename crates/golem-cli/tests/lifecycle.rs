@@ -224,8 +224,9 @@ fn detach_reports_child_load_failure() {
     assert!(ids(&rt).is_empty());
 }
 
-/// `exl3` mode without its Python packages, then with a PyTorch that fails to
-/// import: the second gets past the relaunch and into the engine's start.
+/// `exl3` mode without its Python packages, then with ones that do not work
+/// (without libpython3.14, as in CI, Python itself does not open): the second
+/// gets past the relaunch and into the engine's start.
 #[test]
 fn exl3_mode_reports_a_broken_installation() {
     let rt = common::tempdir_env();

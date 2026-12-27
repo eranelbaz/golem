@@ -192,7 +192,9 @@ pub fn read_metadata(path: &Path) -> Result<GgufMetadata, EngineError> {
     let first = shards.next().unwrap_or_else(|| path.to_path_buf());
     let mut metadata = read_file(&first)?;
     for shard in shards {
-        metadata.tensors.extend(read_file(&shard)?.tensors);
+        let part = read_file(&shard)
+            .map_err(|e| EngineError::InvalidModel(format!("{}: {e}", shard.display())))?;
+        metadata.tensors.extend(part.tensors);
     }
     Ok(metadata)
 }
@@ -320,6 +322,13 @@ mod tests {
         let names: Vec<_> = m.tensors.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["t0", "t1"]);
         assert_eq!(m.kv_u64("split.no"), Some(0));
+
+        std::fs::remove_file(dir.join("m-00002-of-00002.gguf")).unwrap();
+        let e = read_metadata(&dir.join("m-00001-of-00002.gguf"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("m-00002-of-00002.gguf"), "{e}");
     }
 
     #[test]

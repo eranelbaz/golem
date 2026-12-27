@@ -1,6 +1,7 @@
 // EXL3 trellis weights (mul1 codebook)
 // format and codebook: ExLlamaV3, Copyright (c) 2025 Turboderp, MIT license
-// decoder and tile order: ranma.cpp, MIT license
+// decoder and tile order: ranma.cpp by Saturnsky (https://github.com/saturnsky/ranma.cpp, commit 18734d11), MIT license,
+// see LICENSE
 //
 // A weight is ne = [K, N(, E)] with ne0 = input. EXL3 stores 16x16 tiles of 256 states each.
 // The bytes of a tile are the original bytes. Only the tile order changes: the N rows are split in

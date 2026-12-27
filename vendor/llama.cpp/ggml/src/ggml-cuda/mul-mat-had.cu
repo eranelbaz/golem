@@ -1,5 +1,5 @@
 // GGML_OP_MUL_MAT_HAD for EXL3 weights: y = rot_out * H(W^T H(rot_in * x)), see ggml_mul_mat_had()
-// from ranma.cpp, MIT license
+// from ranma.cpp by Saturnsky (https://github.com/saturnsky/ranma.cpp, commit 18734d11), MIT license, see LICENSE
 // EXL3 trellis format and mul1 codebook: ExLlamaV3, Copyright (c) 2025 Turboderp, MIT license
 //
 // 1. prologue: one block per output row (token, or token x expert slot with ids) writes H(rot_in * x) once.
@@ -968,7 +968,8 @@ bool ggml_cuda_mul_mat_had_supported(const ggml_tensor * op, const int warp_size
     return warp_size == 32 && ggml_is_exl3(w->type) && ggml_get_op_params_i32(op, 0) == MMH_NG &&
         b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float) && op->type == GGML_TYPE_F32 &&
         rot_in->nb[0] == ggml_type_size(rot_in->type) && rot_out->nb[0] == ggml_type_size(rot_out->type) &&
-        rot_in->ne[1] <= MMH_MAX_EXPERTS && ggml_nrows(op) <= INT_MAX/2;
+        rot_in->ne[1] <= MMH_MAX_EXPERTS && ggml_nrows(op) <= INT_MAX/2 &&
+        rot_in->ne[1] + ggml_nrows(op)/8 + 1 <= 65535; // max_items of mmh_launch_routed
 }
 
 int32_t ggml_cuda_mul_mat_had_take_error(ggml_backend_cuda_context & ctx) {

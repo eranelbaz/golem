@@ -4,6 +4,7 @@ import os
 import socket
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +76,31 @@ def test_ram_follows_the_rules_for_gguf():
         ram(snapshots = GIB, state = 2 * GIB)
     with pytest.raises(ValueError, match = "free RAM"):
         ram(available = 9 * GIB, wanted = 40)
+
+
+def test_the_whole_pool_has_a_slot_for_every_expert():
+    for weights in (GLM, QWEN4):
+        experts = weights.layers * weights.count
+        slot = (weights.experts // experts + 8191) // 4096 * 4096       # `ram_stride` in expert_stream.py
+        assert golem_exl3.whole_pool(weights) // slot - 32 == experts > weights.experts // slot - 32
+
+
+def test_a_closed_output_does_not_fail_a_request():
+    class Closed:
+        def write(self, _):
+            raise BrokenPipeError
+    golem_exl3.log("text", Closed())
+
+
+def test_control_tokens_are_silent_except_golems_tags():
+    contents = [("a", False), ("<|user|>", True), ("<|begin_of_box|>", False), ("<think>", True), ("</tool_call>", False)]
+    added = {i: SimpleNamespace(content = c, special = s) for i, (c, s) in enumerate(contents)}
+    pieces = [c for c, _ in contents]
+    tokenizer = SimpleNamespace(
+        extended_id_to_piece = dict(enumerate(pieces)), get_id_to_piece_list = lambda _: pieces,
+        tokenizer = SimpleNamespace(get_added_tokens_decoder = lambda: added))
+    golem_exl3.hide_control_tokens(tokenizer)
+    assert pieces == ["a", "", "", "<think>", "</tool_call>"] == list(tokenizer.extended_id_to_piece.values())
 
 
 def test_saved_state_holds_pages_and_checkpoints():

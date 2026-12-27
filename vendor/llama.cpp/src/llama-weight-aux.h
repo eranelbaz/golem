@@ -5,7 +5,7 @@
 #include <unordered_map>
 
 // EXL3 weights (ggml_is_exl3) are used with ggml_mul_mat_had and need <base>.rot_in and <base>.rot_out
-// after ranma.cpp (MIT)
+// after ranma.cpp by Saturnsky (https://github.com/saturnsky/ranma.cpp, commit 18734d11), MIT license, see LICENSE
 struct llama_weight_aux {
     ggml_tensor * rot_in  = nullptr; // [ne0(, ne2)]
     ggml_tensor * rot_out = nullptr; // [ne1(, ne2)]

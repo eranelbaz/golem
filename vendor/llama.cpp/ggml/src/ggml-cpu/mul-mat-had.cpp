@@ -1,5 +1,5 @@
 // GGML_OP_MUL_MAT_HAD: y = rot_out * H(W^T H(rot_in * x)), see ggml_mul_mat_had()
-// from ranma.cpp, MIT license
+// from ranma.cpp by Saturnsky (https://github.com/saturnsky/ranma.cpp, commit 18734d11), MIT license, see LICENSE
 
 #include "ops.h"
 

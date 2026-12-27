@@ -35,6 +35,9 @@
 //   v24 golem_set_miss_policy / golem_miss_policy_stats / golem_gate_outputs_on:
 //       research policy (golem_arm_miss_policy gates it per compute) that rewrites weak-gate VRAM misses' ids and weights
 //       on 1-token host-sync decode before expert selection.
+//   v25 EXL3 experts (MUL_MAT_HAD): golem_is_expert_matmul,
+//       golem_sched_take_compute_error over golem_had_error_iface, and the
+//       golem_inject_plane_fault test seam.
 // Part of the vendored ggml include tree; the ABI is versioned -- a change
 // updates the Rust bindings and both sides together.
 // Hook STATE lives in a per-model `golem_ctx` (created by the engine, attached

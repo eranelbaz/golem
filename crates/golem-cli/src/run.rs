@@ -614,6 +614,7 @@ pub(crate) fn parse_gib(s: &str) -> Result<f64, String> {
 pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
+    crate::mode::gguf_only("run", &model)?;
     let layers = layers.with_profile(
         &model,
         args.engine.no_optimize_profile,
@@ -978,6 +979,15 @@ struct NllRow {
     nll: Vec<f64>,
 }
 
+/// Whether `text`, which has no line end, is an [`NllRow`] cut short by an
+/// interrupted write, and not some other file's content.
+fn is_cut_row(text: &str) -> bool {
+    const START: &str = "{\"id\":";
+    let other = serde_json::from_str::<serde_json::Value>(text).is_ok()
+        && serde_json::from_str::<NllRow>(text).is_err();
+    (text.starts_with(START) || START.starts_with(text)) && !other
+}
+
 /// Scores the documents of `input` that `out` does not hold yet, one flushed
 /// line each. A partial last line (interrupted write) is dropped first.
 fn score_documents(
@@ -1013,7 +1023,7 @@ fn score_documents(
         .lines()
         .map(|l| serde_json::from_str::<NllRow>(l).map(|r| (r.id.clone(), r)))
         .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-    if !partial.is_empty() && !partial.starts_with('{') {
+    if !is_cut_row(partial) {
         return Err(format!("{}: not an --nll-out file", out.display()).into());
     }
     file.set_len(whole.len() as u64)?;
@@ -1591,6 +1601,21 @@ mod tests {
     use golem_engine::ParityStep;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn only_a_cut_row_is_dropped_from_the_nll_file() {
+        let row = r#"{"id":"a","domain":"d","model":"m","tokens":[1],"nll":[0.5]}"#;
+        for n in 0..=row.len() {
+            assert!(is_cut_row(&row[..n]), "{}", &row[..n]);
+        }
+        for other in [
+            r#"{"id":"a","domain":"d","tokens":[1]}"#,
+            r#"{"model_type":"glm5_next"}"#,
+            "text",
+        ] {
+            assert!(!is_cut_row(other), "{other}");
+        }
+    }
 
     #[test]
     fn pool_stats_line_names_split_units_and_ensure_calls() {

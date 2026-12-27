@@ -249,7 +249,8 @@ impl ModelFacts {
                     (Some(_), Some(b)) => {
                         expert_blk[b as usize] = true;
                         if is_exl3(t.ggml_type) {
-                            m.exl3_k_max = m.exl3_k_max.max(t.dims[0] as u32);
+                            let k = u32::try_from(t.dims[0]).unwrap_or(u32::MAX);
+                            m.exl3_k_max = m.exl3_k_max.max(k);
                         }
                         m.expert_bytes_total += bytes;
                         m.max_plane_stride =
@@ -591,8 +592,11 @@ pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
         return 0;
     }
     let rows = u64::from(ubatch) * u64::from(m.top_k);
-    let bytes = rows * u64::from(m.exl3_k_max) * 4;
-    (bytes * 21).div_ceil(20) + (8 << 20)
+    let bytes = rows.saturating_mul(u64::from(m.exl3_k_max) * 4);
+    bytes
+        .saturating_mul(21)
+        .div_ceil(20)
+        .saturating_add(8 << 20)
 }
 
 /// Fitted on RX 7900 XTX, GLM-5.3-Flash UD-IQ3_XXS, flash attention on, KV

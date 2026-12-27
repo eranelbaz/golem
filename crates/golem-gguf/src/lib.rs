@@ -307,7 +307,7 @@ pub struct TensorEntry {
     /// Data offset RELATIVE to the aligned tensor-data section start
     /// ([`data_section_offset`]).
     pub offset: u64,
-    /// Rank as stored in the file (1..=3).
+    /// Rank (1..=3); a stored rank of 4 whose last dimension is 1 counts as 3.
     pub n_dims: u32,
     /// First three dimensions; `0`-padded below rank 3.
     pub dims: [u64; 3],

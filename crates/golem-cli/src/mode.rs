@@ -130,6 +130,17 @@ pub fn wrong_kind(path: &Path, mode: Mode) -> Option<&'static str> {
     })
 }
 
+/// Refuses an EXL3 folder for a command that knows only GGUF.
+pub fn gguf_only(command: &str, path: &Path) -> Result<(), String> {
+    match wrong_kind(path, Mode::Gguf) {
+        Some(kind) => Err(format!(
+            "{} is {kind}; golem {command} supports GGUF models only",
+            path.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 fn warning(name: &str, kind: &str, mode: Mode) -> String {
     format!("skipping model \"{name}\": it is {kind} and Golem runs in {mode} mode (wrong mode)")
 }
@@ -168,6 +179,9 @@ mod tests {
         let gguf = Path::new("/nonexistent/m.gguf");
         assert_eq!(wrong_kind(gguf, Mode::Exl3), Some("a GGUF model"));
         assert_eq!(wrong_kind(&awq, Mode::Exl3), None, "refused, not skipped");
+        assert!(gguf_only("run", gguf).is_ok());
+        let e = gguf_only("run", &exl3).unwrap_err();
+        assert!(e.ends_with("golem run supports GGUF models only"), "{e}");
     }
 
     #[test]

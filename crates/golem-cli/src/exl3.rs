@@ -299,10 +299,11 @@ pub struct Exl3;
 
 impl ModelFiles for Exl3 {
     fn default_name(&self, path: &Path) -> Result<String, Box<dyn Error>> {
-        Ok(path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default())
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        // `.` and `..` have none.
+        name(path)
+            .or_else(|| name(&path.canonicalize().ok()?))
+            .ok_or_else(|| format!("{}: set model_name", path.display()).into())
     }
 
     fn stamp(&self, path: &Path) -> Result<(u64, u64), Box<dyn Error>> {
@@ -338,7 +339,7 @@ impl ModelFiles for Exl3 {
         }
         // Whole GiB below: 0.5 would become 0, which derives the largest pool.
         if let Some(g) = l.opt(args.engine.ram_experts_gib, "ram_experts_gib")?
-            && g > 0.0
+            && g != 0.0
             && g < 1.0
         {
             return Err(format!(
@@ -579,8 +580,10 @@ mod tests {
         }
         let mixed = "cache_type_k = \"q8_0\"\ncache_type_v = \"q4_0\"\n";
         assert_eq!(err("cache-ok", mixed), None);
-        let e = err("half", "ram_experts_gib = 0.5\n").unwrap();
-        assert!(e.contains("use at least 1"), "{e}");
+        for (test, g) in [("half", 0.5), ("negative", -1.0)] {
+            let e = err(test, &format!("ram_experts_gib = {g:?}\n")).unwrap();
+            assert!(e.contains("use at least 1"), "{e}");
+        }
         assert_eq!(err("zero", "ram_experts_gib = 0\n"), None);
     }
 
@@ -602,6 +605,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(Exl3.stamp(&d).unwrap(), (200, 70));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let name = d.file_name().unwrap().to_str().unwrap();
+        assert_eq!(Exl3.default_name(&d).unwrap(), name);
+        assert_eq!(Exl3.default_name(&d.join("sub/..")).unwrap(), name);
+        assert!(Exl3.default_name(Path::new("/")).is_err());
     }
 
     #[test]

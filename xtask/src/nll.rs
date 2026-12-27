@@ -31,9 +31,14 @@ fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
 
-/// Mean, sample standard deviation and 95% half-width of 2 to 32 values.
+/// Mean, sample standard deviation and 95% half-width of at least 2 values.
 fn interval(d: &[f64]) -> Option<(f64, f64, f64)> {
-    let t = T975.get(d.len().checked_sub(2)?)?;
+    let i = d.len().checked_sub(2)?;
+    // Past the table: within 0.002 of the exact value.
+    let t = T975
+        .get(i)
+        .copied()
+        .unwrap_or_else(|| 1.96 + 2.4 / (i + 1) as f64);
     let m = mean(d);
     let var = d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (d.len() - 1) as f64;
     Some((m, var.sqrt(), t * (var / d.len() as f64).sqrt()))
@@ -65,7 +70,7 @@ fn parse(text: &str) -> Result<BTreeMap<String, Row>, String> {
 fn line(name: &str, pairs: &[Pair]) -> Result<String, String> {
     let d: Vec<f64> = pairs.iter().map(|(a, b)| mean(a) - mean(b)).collect();
     let (m, _, half) =
-        interval(&d).ok_or_else(|| format!("{name}: {} documents, expected 2..=32", d.len()))?;
+        interval(&d).ok_or_else(|| format!("{name}: {} documents, expected 2 or more", d.len()))?;
     let side = |i: usize| {
         let v: Vec<f64> = pairs
             .iter()
@@ -150,8 +155,11 @@ mod tests {
         let (m, sd, half) = interval(&[1.0, 2.0, 3.0]).unwrap();
         assert_eq!((m, sd), (2.0, 1.0));
         assert!((half - 2.48434).abs() < 1e-5);
-        assert!(interval(&[1.0]).is_none() && interval(&[0.0; 33]).is_none());
-        assert!(interval(&[0.0; 32]).is_some());
+        assert!(interval(&[1.0]).is_none());
+        // 61 values, past the table: t(60) = 2.000.
+        let d: Vec<f64> = (0..61).map(|i| f64::from(i % 3) - 1.0).collect();
+        let (_, sd, half) = interval(&d).unwrap();
+        assert!((half * 61f64.sqrt() / sd - 2.000).abs() < 0.002);
     }
 
     #[test]

@@ -186,6 +186,16 @@ impl Link {
     }
 }
 
+/// Bytes this process has locked, which is the engine's expert pool and saved
+/// state, from the text of `/proc/self/status`.
+fn locked_ram(status: &str) -> u64 {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmLck:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map_or(0, |kb| kb * 1024)
+}
+
 struct OnExit<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Drop for OnExit<F> {
@@ -453,7 +463,10 @@ impl LoadedModel for Exl3Model {
         None
     }
 
-    fn metrics(&mut self, _: &mut MetricsSnapshot) {}
+    fn metrics(&mut self, m: &mut MetricsSnapshot) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        m.locked_ram_bytes = locked_ram(&status);
+    }
 
     fn expert_tiers(&mut self) -> Option<ExpertTierView> {
         None
@@ -960,6 +973,26 @@ pub(super) mod tests {
         }
         stop(w);
         assert_eq!(ops(&t.join().unwrap()), ["load a"]);
+    }
+
+    #[test]
+    fn a_card_that_dies_beside_a_resident_model_is_not_retried() {
+        let (link, t) = engine(|m| match m["op"].as_str().unwrap() {
+            "load" if m["model"] == "b" => error("RuntimeError: HIP error", "fatal"),
+            _ => usual(m),
+        });
+        let w = spawn(vec![model("a"), model("b")], None, false, true, link).unwrap();
+        finished(&w, ask("a"));
+        assert!(failure(&w, ask("b")).1.contains("HIP error"));
+        assert_eq!(w.health.get(), ServeState::Fatal);
+        stop(w);
+        assert_eq!(ops(&t.join().unwrap()), ["load a", "generate a", "load b"]);
+    }
+
+    #[test]
+    fn locked_ram_is_read_from_the_process_status() {
+        assert_eq!(locked_ram("VmPin:\t 1 kB\nVmLck:\t  2048 kB\n"), 2 << 20);
+        assert_eq!(locked_ram(""), 0);
     }
 
     #[test]

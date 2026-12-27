@@ -40,7 +40,7 @@ class ExpertReadError(OSError):
 def get_expert_stream(module, device):
     config = module.config
     params = config.infer_params
-    if torch.device(device).type != "cuda" or not params.moe_stream_vram_gib:
+    if not params.moe_stream_vram_gib or torch.device(device).type != "cuda":
         return None
     if params.moe_cpu_component != "text":                          # the budget is the main model's, not an MTP head's
         return None
@@ -326,7 +326,9 @@ class ExpertStream:
                 misses.append(g)
             if g in self.ram_of and not scan:
                 self.ram_of.move_to_end(g)
-        in_ram = [g for g in misses if g in self.ram_of]
+        # A guess whose read failed leaves the pool here and is read again
+        in_ram = [g for g in misses if g in self.ram_of
+                  and (self._is_reading(g) or self._finish_read(g, self.ram_of[g]) is None)]
         waiting = [g for g in in_ram if self._is_reading(g)]
         ready = [g for g in in_ram if g not in waiting]
         absent = [g for g in misses if g not in self.ram_of]
