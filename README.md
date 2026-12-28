@@ -10,13 +10,15 @@ on demand. v1 target model: [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5
 
 Supported models:
 
-| Model | `general.architecture` | Status |
-|---|---|---|
-| [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | `glm5next` / `glm5-next` | target, measured |
-| [DeepSeek-V4.1-Flash](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | `deepseek41` | target, measured |
-| [GLM-4.7-Flash](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | `deepseek2` | experimental |
-| [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | `qwen35moe` | experimental |
-| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | target, measured |
+| Model | GGUF `general.architecture` | GGUF | EXL3 |
+|---|---|---|---|
+| GLM-5.3-Flash | `glm5next` / `glm5-next` | [UD-IQ3_XXS](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF), measured | [2.5bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw), measured |
+| DeepSeek-V4.1-Flash | `deepseek41` | [1017 UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF), measured | not yet ([#256](https://github.com/eranelbaz/golem/issues/256)) |
+| Qwen4-35B-A3B | `qwen4exp` | [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), measured | [v3 24GB (4.0bpw)](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB), tested |
+| GLM-4.7-Flash | `deepseek2` | [experimental](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | not tested |
+| Qwen3.6-35B-A3B | `qwen35moe` | [experimental](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | not tested |
+
+The quants listed are the ones that were run; other GGUF quants of these models should work too. How to run EXL3: [EXL3 models](#exl3-models).
 
 ## My hardware
 
