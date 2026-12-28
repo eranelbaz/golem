@@ -44,6 +44,18 @@ A cancel waits for the running step, so this sets `CLOSE_DEADLINE` (30 s). With 
 
 Registry, `ctx` 4096, `device_cache_experts = 22`, `vram_reserve_gib = 4`: 21.07 GiB planned, 15.13 GiB used at the peak. The plan includes the reserve.
 
-## Not measured
+## Long uptime
 
-Long uptime: the soak run (`EXL3_CHECK_SOAK`) has not been run.
+The soak of `scripts/exl3-serve-check.py` (`ctx` 32768, `parallel = 2`, `prefill_stream = true`, `vram_reserve_gib = 4`), its two phases run separately:
+
+| | without unloads | an unload in every round |
+|---|---|---|
+| length | 7 h of the planned 8.4 h, 242 rounds | 1.7 h, 30 rounds |
+| answers, tool calls, refusals | all correct | all correct |
+| RAM (RSS) | 46.5–46.8 GiB after warming up | 45.1 → 45.5 GiB |
+| VRAM | 18.7 GiB for 5 h, then +0.36 GiB in three equal steps within 25 minutes, then flat for 1.5 h | golem's own after an unload: 2,089 → 2,302 MiB, about 7 MiB per unload, not levelling off |
+| end | kernel crash | passed |
+
+1. The first phase did not finish: Linux 7.3.9 hit a NULL pointer in `bio_iov_iter_get_pages`, called by a direct read of an expert from btrfs. The read never returned, so golem stopped answering and its stop took the full 120 s.
+2. The second phase passed its check of loaded VRAM only because the growth cost one expert per layer (26 → 25) on the way.
+3. The causes of both kinds of VRAM growth are unknown. About 1.7 GiB of what stays after an unload is driver memory, more than the 1.5 GiB that `DRIVER` in `engine/golem_exl3.py` allows; the difference comes out of `vram_reserve_gib`.
