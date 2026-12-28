@@ -17,9 +17,9 @@ from golem_exl3 import (GIB, Broken, Lines, Overflow, Weights, cache_options, de
 CARD = 25753026560                  # RX 7900 XTX
 FREE = 86 * GIB
 GLM = Weights(other = int(5.49 * GIB), state = int(0.21 * GIB), recurrent = int(0.14 * GIB),
-              experts = int(89.01 * GIB), layers = 42, count = 288)
+              experts = int(89.01 * GIB), layers = 42, count = 288, largest = int(89.01 * GIB) // (42 * 288))
 QWEN4 = Weights(other = int(1.91 * GIB), state = int(0.15 * GIB), recurrent = int(0.05 * GIB),
-                experts = int(15.15 * GIB), layers = 40, count = 256)
+                experts = int(15.15 * GIB), layers = 40, count = 256, largest = int(15.15 * GIB) // (40 * 256))
 
 
 def per_layer(weights, reserve, wanted = 0, frac = 1.0, total = CARD, ctx = 4096, chunk = 2048):
@@ -34,8 +34,8 @@ def test_the_reserve_and_the_model_decide_how_many_experts_fit():
     assert per_layer(QWEN4, 1.5) == 256                 # every expert fits: no streaming
     assert per_layer(QWEN4, 4) == 223
     assert (per_layer(GLM, 1.5, total = 20 * GIB), per_layer(GLM, 1.5, total = 32 * GIB)) == (26, 65)
-    with pytest.raises(ValueError, match = "at most 13 experts per layer fit"):
-        per_layer(GLM, 1.5, total = 16 * GIB)
+    with pytest.raises(ValueError, match = "at most 6 experts per layer fit"):
+        per_layer(GLM, 1.5, total = 14 * GIB)
     room = [expert_room(CARD, 0, 4 * GIB, 0, GLM, ctx, 2048) for ctx in (0, 131072)]
     assert room[0] - room[1] == GIB                     # the work buffers grow with ctx, next to the state
     assert per_layer(GLM, 1.5, chunk = 4096) < 39
@@ -44,10 +44,10 @@ def test_the_reserve_and_the_model_decide_how_many_experts_fit():
 def test_explicit_experts_are_clamped_to_what_fits_and_to_the_minimum():
     assert per_layer(GLM, 1.5, wanted = 20) == 20
     assert per_layer(GLM, 1.5, wanted = 100) == 39
-    assert per_layer(GLM, 1.5, wanted = 8) == 14        # two layers of experts: 576 / 42
+    assert per_layer(GLM, 1.5, wanted = 4) == 7         # one layer of experts: 288 / 42
     assert per_layer(GLM, 1.5, frac = 0.5) == 19
     for reserve, frac in ((13.5, 1.0), (1.5, 0.1)):
-        with pytest.raises(ValueError, match = "this model needs 14"):
+        with pytest.raises(ValueError, match = "this model needs 7"):
             per_layer(GLM, reserve, frac = frac)
 
 
@@ -88,12 +88,12 @@ def test_state_grows_with_parallel():
 def test_two_long_conversations_need_a_small_reserve():
     two = replace(GLM, state = int(2.29 * GIB)).times(2)
     assert [per_layer(two, reserve, ctx = 131072) for reserve in (1.5, 3)] == [21, 17]
-    with pytest.raises(ValueError, match = "at most 13 experts per layer fit"):
-        per_layer(two, 4, ctx = 131072)
+    with pytest.raises(ValueError, match = "at most 4 experts per layer fit"):
+        per_layer(two, 7, ctx = 131072)
 
 
 def test_saved_state_default_and_minimum_follow_parallel():
-    four = Weights(0, state = GIB, recurrent = 0, experts = 0, layers = 0, count = 0).times(4)
+    four = Weights(0, state = GIB, recurrent = 0, experts = 0, layers = 0, count = 0, largest = 0).times(4)
     assert ram(experts = 0, state = four.state) == (0, 8, 0)
     assert ram(experts = 0, state = four.state, snapshots = 4 * GIB) == (0, 4, 0)
     with pytest.raises(ValueError, match = "below one full conversation"):
@@ -139,9 +139,9 @@ def test_saved_state_holds_pages_and_checkpoints():
     pages, checkpoints = split_snapshots(4 * GIB, GLM)
     assert pages + checkpoints == 4 * GIB and pages >= 2 * GIB and checkpoints >= 8 * GLM.recurrent
     assert split_snapshots(0, GLM) == (0, 0)
-    assert split_snapshots(GIB, Weights(0, GIB, 0, 0, 0, 0)) == (GIB, 0)
+    assert split_snapshots(GIB, Weights(0, GIB, 0, 0, 0, 0, 0)) == (GIB, 0)
     # GLM at ctx 131072: the least that is accepted still holds one full conversation
-    long = Weights(0, state = 229, recurrent = 14, experts = 0, layers = 0, count = 0)
+    long = Weights(0, state = 229, recurrent = 14, experts = 0, layers = 0, count = 0, largest = 0)
     assert split_snapshots(229, long) == (215, 14)
 
 
@@ -228,7 +228,7 @@ class ExpertReadError(OSError):
 def test_load_takes_what_golem_sends():
     """The other end's list is in `every_setting_reaches_the_engine` in worker/exl3.rs"""
     assert set(inspect.signature(golem_exl3.Engine.load).parameters) == {
-        "self", "model", "path", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
+        "self", "model", "path", "engram_dir", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
         "cache_types", "prefill_ubatch", "snapshot_ram", "parallel", "coresident", "overcommit", "others"}
 
 
@@ -649,7 +649,8 @@ def test_a_failing_grammar_is_recorded_not_raised(monkeypatch):
     monkeypatch.setitem(sys.modules, "exllamav3.generator.filter", SimpleNamespace(
         Filter = type("Filter", (), {"__init__": lambda self, *_: None})))
     monkeypatch.setitem(sys.modules, "llguidance", SimpleNamespace(LLMatcher = Matcher, LLParserLimits = lambda **_: None))
-    tokenizer = SimpleNamespace(encode = lambda *_, **__: [SimpleNamespace(tolist = lambda: [5])])
+    tokenizer = SimpleNamespace(encode = lambda *_, **__: [SimpleNamespace(tolist = lambda: [5])],
+                                tokenizer = SimpleNamespace(get_added_tokens_decoder = dict))
     tools = golem_exl3.tool_filter(tokenizer, SimpleNamespace(vocab_size = 32), 'root ::= "a"', "<tool_call>", "")
     assert tools.failed is None
     tools.accept_token(1)                                                   # inside `iterate`, so it must not raise
@@ -736,7 +737,7 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
     def load(engine, parallel = 2, others = (0, 0)):
-        return engine.load("m", "", ctx = 4096, ram_experts_gib = 40, device_cache_experts = 0, vram_experts_frac = 1.0,
+        return engine.load("m", "", None, ctx = 4096, ram_experts_gib = 40, device_cache_experts = 0, vram_experts_frac = 1.0,
                            vram_reserve = 2 * GIB, cache_types = "f16/f16", prefill_ubatch = 2048, snapshot_ram = None,
                            coresident = False, overcommit = False, parallel = parallel, others = others)
     return made, config, load
@@ -878,3 +879,118 @@ def test_the_tiers_are_the_forks_counts():
         vram_free = 1, vram_total = 4, ram_fill = 0.5, experts = dict(needed = 10, vram_hits = 7, ram_hits = 2, disk_reads = 3))
     whole = golem_exl3.Engine.read_tiers(torch, 32, None)
     assert whole["experts"] is None and whole["ram_fill"] is None
+
+
+def test_slots_and_the_whole_pool_fit_the_largest_expert():
+    mixed = Weights(0, 0, 0, experts = 4 * 1000 + 4 * 9000, layers = 2, count = 4, largest = 9000)
+    assert golem_exl3.slot_size(mixed) >= 9000
+    assert golem_exl3.whole_pool(mixed) == (8 + 32) * 16384        # 9000 B from any offset in a page, in whole pages
+
+
+exl3_env = pytest.mark.skipif(os.environ.get("GOLEM_EXL3_TESTS") != "1",
+                              reason = "set GOLEM_EXL3_TESTS=1 and run in the exl3 environment")
+
+
+@exl3_env
+def test_a_model_with_two_expert_sizes_is_weighed_by_the_largest(tmp_path):
+    import torch
+    from exllamav3.loader.safetensors import SafetensorsCollection
+    from safetensors.torch import save_file
+    tensors = {"layers.0.norm.weight": torch.zeros(100, dtype = torch.uint8)}
+    for layer, size in (("layers.0", 1000), ("layers.1", 3000), ("mtp.0", 10000)):
+        for expert in range(4):
+            for part in ("w1", "w2", "w3"):
+                tensors[f"{layer}.ffn.experts.{expert}.{part}.trellis"] = torch.zeros(size, dtype = torch.uint8)
+    save_file(tensors, tmp_path / "model.safetensors")
+
+    class Model(list):                  # the text model: it has no module over `mtp.`
+        modules = property(lambda self: self)
+
+    model = Model(SimpleNamespace(key = f"layers.{i}", caps = {}) for i in range(2))
+    cache = SimpleNamespace(layers = {}, recurrent_layers = {})
+    weights = golem_exl3.weigh(SimpleNamespace(stc = SafetensorsCollection(str(tmp_path))), model, cache, 1)
+    assert (weights.layers, weights.count, weights.largest) == (2, 4, 9000)
+    assert (weights.experts, weights.other) == (4 * 3000 + 4 * 9000, 100)
+    room = 3 * weights.layers * golem_exl3.slot_size(weights)
+    assert experts_per_layer(room, weights, 0, 1.0) == (3, None)
+
+
+@exl3_env
+def test_the_engram_rows_are_not_weighed_as_weights_on_the_card(tmp_path):
+    import torch
+    from exllamav3.loader.safetensors import SafetensorsCollection
+    from safetensors.torch import save_file
+    (tmp_path / "model").mkdir()
+    (tmp_path / "engram").mkdir()
+    save_file({"layers.1.norm.weight": torch.zeros(100, dtype = torch.uint8),
+               "layers.1.engram.wkv.weight": torch.zeros(10, dtype = torch.uint8)}, tmp_path / "model" / "a.safetensors")
+    save_file({f"layers.1.engram.embed.{n}": torch.zeros(5000, dtype = torch.uint8) for n in ("weight", "scale")},
+              tmp_path / "engram" / "b.safetensors")
+
+    class Model(list):                  # the rows' module is inside the layer
+        modules = property(lambda self: self[:1])
+
+    model = Model([SimpleNamespace(key = "layers.1", caps = {}),
+                   SimpleNamespace(key = "layers.1.engram.embed", caps = {"prefer_cpu": True})])
+    cache = SimpleNamespace(layers = {}, recurrent_layers = {})
+    config = SimpleNamespace(stc = SafetensorsCollection(str(tmp_path / "model")))
+    assert golem_exl3.weigh(config, model, cache, 1).other == 110
+    config.stc = SafetensorsCollection(str(tmp_path / "model"))     # listing caches the keys
+    golem_exl3.add_engram(config.stc, SafetensorsCollection(str(tmp_path / "engram")))
+    assert golem_exl3.weigh(config, model, cache, 1).other == 110
+    assert config.stc.get_tensor_size("layers.1.engram.embed.weight") == 5000
+
+
+@exl3_env
+def test_a_tool_call_grammar_starts_at_the_dsml_token():
+    import torch
+    from llguidance import LLTokenizer, TokenizerWrapper
+    mark, eos = 256, 257
+
+    class Vocabulary:
+        eos_token_id, bos_token_id, special_token_ids = eos, None, [eos]
+        tokens = [bytes([i]) for i in range(256)] + ["｜DSML｜".encode(), b"<eos>"]
+
+        def __call__(self, text):
+            text = text.decode() if isinstance(text, bytes) else text
+            ids = []
+            for i, part in enumerate(text.split("｜DSML｜")):
+                ids += [mark] * bool(i) + list(part.encode())
+            return ids
+
+    vocabulary = LLTokenizer(TokenizerWrapper(Vocabulary()), eos_token = [eos])
+    tokenizer = SimpleNamespace(
+        encode = lambda text, **_: torch.tensor([Vocabulary()(text)]),
+        tokenizer = SimpleNamespace(get_added_tokens_decoder = lambda: {mark: None}))
+    calls = golem_exl3.tool_filter(tokenizer, vocabulary, 'root ::= "<｜DSML｜ calls>"', "<｜DSML｜ calls>", "")
+    assert calls.trigger_token == mark                              # `<` is already out when it activates
+    for token in b" calls>":
+        mask = calls.get_next_logit_mask()[0].tolist()
+        assert [i for i in range(258) if mask[i >> 5] >> (i & 31) & 1] == [token]
+        calls.accept_token(token)
+    assert calls.is_completed()
+
+
+def test_models_with_one_cache_type():
+    assert golem_exl3.one_type(SimpleNamespace(kv_lora_rank = 512))
+    assert golem_exl3.one_type(SimpleNamespace(compress_ratios = [0, 2]))
+    assert not golem_exl3.one_type(SimpleNamespace())
+
+
+def test_only_the_engram_rows_are_taken_from_the_original_shards():
+    stc = SimpleNamespace(tensor_file_map = {"layers.1.engram.wkv.weight": "exl3"}, file_headers = {"exl3": 1},
+                          handles = {"exl3": None})
+    names = ("embed.weight", "embed.scale", "wkv.weight", "wkv.scale")
+    extra = SimpleNamespace(tensor_file_map = {f"layers.1.engram.{n}": "deepseek" for n in names},
+                            file_headers = {"deepseek": 2})
+    golem_exl3.add_engram(stc, extra)
+    assert stc.tensor_file_map == {"layers.1.engram.wkv.weight": "exl3", "layers.1.engram.embed.weight": "deepseek",
+                                   "layers.1.engram.embed.scale": "deepseek"}
+    assert stc.file_headers["deepseek"] == 2 and stc.handles["deepseek"] is None
+
+
+def test_a_tool_call_triggers_on_its_one_added_token():
+    assert golem_exl3.trigger_at([7], {}) == 0
+    assert golem_exl3.trigger_at([60, 128825, 900, 62], {128825: None}) == 1
+    with pytest.raises(golem_exl3.Refused, match = "one token"):
+        golem_exl3.trigger_at([60, 61], {})

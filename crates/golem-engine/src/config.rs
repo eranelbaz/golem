@@ -110,6 +110,8 @@ pub struct EngineConfig {
     /// Jinja chat template overriding the model's own (`None`: model
     /// metadata, else chatml).
     pub chat_template: Option<String>,
+    /// EXL3 mode: folder of the original shards that hold the Engram tables.
+    pub engram_dir: Option<PathBuf>,
     /// Routing-trace destination (§11 timing-CSV pattern): when set, every
     /// routing readback is appended to a preallocated per-step ring and
     /// flushed at turn end as `step\tphase\tlayer\tid,id,...` under a
@@ -364,6 +366,7 @@ impl Default for EngineConfig {
             snapshot_ram_bytes: Some(0),
             model_facts: None,
             chat_template: None,
+            engram_dir: None,
             io_cpuset: None,
             decode_cpuset: None,
             pin_auto: false,

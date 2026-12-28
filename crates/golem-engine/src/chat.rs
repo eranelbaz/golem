@@ -408,6 +408,68 @@ mod tests {
         assert!(p.contains("<|user|>"), "{p}");
         assert!(p.contains("weather in Paris?<|assistant|>"), "{p}");
     }
+
+    const DS41_1214: &str = include_str!("../tests/fixtures/deepseek-v4.1-flash-1214.jinja");
+
+    #[test]
+    fn deepseek_v41_1214_tool_calls_parse_and_trigger_on_dsml() {
+        let t = ChatTemplates::from_source(DS41_1214).unwrap();
+        let r = t
+            .render(&user(), Some(&tools()), None, false, None, false)
+            .unwrap();
+        assert_eq!(
+            r.tool_grammar().unwrap().unwrap().trigger,
+            "<｜DSML｜ calls>"
+        );
+        let text = "need weather</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n\
+                    <｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n\
+                    </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let msg = r.parser.parse(text, false).unwrap();
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn deepseek_v41_1214_renders_earlier_turns_with_their_markers() {
+        assert!(!DS41_1214.contains("bos_token") && !DS41_1214.contains("eos_token"));
+        let t = ChatTemplates::from_source(DS41_1214).unwrap();
+        let chat = serde_json::json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Bye"}])
+        .to_string();
+        let r = t.render(&chat, None, None, false, None, false).unwrap();
+        assert_eq!(
+            r.prompt,
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the \
+             value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜></think>Hello.\
+             <｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+        );
+    }
+
+    #[test]
+    fn deepseek_v41_1214_renders_a_tool_round_trip() {
+        let t = ChatTemplates::from_source(DS41_1214).unwrap();
+        let chat = serde_json::json!([
+            {"role": "user", "content": "weather in Paris?"},
+            {"role": "assistant", "content": "", "reasoning_content": "need weather",
+             "tool_calls": [{"id": "c1", "type": "function", "function": {
+                 "name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18 C"}])
+        .to_string();
+        let r = t
+            .render(&chat, Some(&tools()), None, false, None, false)
+            .unwrap();
+        assert!(r.prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>"));
+        let turns = &r.prompt[r.prompt.find("<｜User｜>").unwrap()..];
+        assert_eq!(
+            turns,
+            "<｜User｜>weather in Paris?<｜Assistant｜><think>need weather</think>\n\n\
+             <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n\
+             <｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>\
+             <｜User｜><tool_result>18 C</tool_result><｜Assistant｜><think>"
+        );
+    }
 }
 
 #[cfg(test)]
