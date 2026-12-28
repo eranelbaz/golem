@@ -580,8 +580,8 @@ impl<'g> Sim<'g> {
     /// §6.3 promotion between steps (inclusive residency): the best-scored
     /// RAM-resident experts not in VRAM displace their layer's weakest slot
     /// when they beat it by the 20% swap margin, at most `promote` per step.
-    /// The copy lands before the next step (≤ 8 × 15.2 MB ≈ 4.5 ms at 27
-    /// GB/s), so a promoted slot serves that step.
+    /// The copy (≤ 8 × 15.2 MB) is assumed to land before the next step, so a
+    /// promoted slot serves that step.
     fn promote(&mut self, now: u64) -> u64 {
         const SWAP_MARGIN: f64 = 1.2;
         if self.promote_budget == 0 || self.exclusive {

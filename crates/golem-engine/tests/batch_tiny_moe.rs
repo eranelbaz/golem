@@ -85,7 +85,7 @@ fn batched_equals_solo(cfg: EngineConfig) {
     for (i, (s, t)) in want.iter().zip(&got.text).enumerate() {
         assert_eq!(
             s, t,
-            "slot {i}: batch>1 delta — if this is reduction order, record it in docs/baselines/m4.4-batching.md and switch this to the T2 tolerance check"
+            "slot {i}: batch>1 delta — if this is reduction order, record it in the PR description and switch this to the T2 tolerance check"
         );
     }
 }

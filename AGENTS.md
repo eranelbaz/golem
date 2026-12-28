@@ -9,7 +9,7 @@
   - Machine: 24 GiB VRAM, 93 GiB RAM.
 - Fixtures match the real shape where it matters: `.weight` tensor names, split GGUF, quantized mixed-stride planes, a device budget smaller than one expert tensor.
 - Performance claims cite a number measured on this machine, cold and warm separately, A/B in both orders.
-- `docs/tech-design.md` is design only and carries no measurements: they go in PR descriptions, or `docs/baselines/` and `BENCHMARKS.md` for benchmarks.
+- `docs/tech-design.md` is design only and carries no measurements. Code and comments carry no measured numbers either: they change as Golem and the models improve. Measurements go in PR descriptions, or `BENCHMARKS.md` for benchmarks.
 
 ## Decode hot path
 

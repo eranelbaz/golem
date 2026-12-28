@@ -1,4 +1,4 @@
-//! `golem plan` (tech design §10): the per-tier memory table, the four
+//! `golem plan` (tech design §10): the per-tier memory table, the three
 //! governing numbers and a fit verdict, from the GGUF header alone — no
 //! model load. Infeasible → exit 2 with a `golem_plan_infeasible` envelope.
 
@@ -8,10 +8,6 @@ use std::path::PathBuf;
 use crate::run::Gib;
 use golem_api::{ErrorCode, ErrorEnvelope};
 use golem_plan::{Machine, ModelFacts, PlanInput, PlanReport, Term, WS_MEASURED, total};
-
-/// Disk read bandwidth across both drives, measured in M3.3 (4.73 GB/s,
-/// docs/baselines/m3.3-store-bench.md); prices the cold-expert latency.
-const DISK_BPS: f64 = 4.73e9;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -97,14 +93,12 @@ fn bytes(gib: Option<f64>) -> u64 {
     gib.map_or(0, |g| (g * GIB) as u64)
 }
 
-/// The four §10 governing numbers.
+/// The three §10 governing numbers.
 #[derive(Debug, serde::Serialize)]
 struct Governing {
     vram_headroom: i64,
     ram_pool: u64,
     kv_per_token: u64,
-    /// One cold expert-layer (3 planes at the max stride) read from disk.
-    cold_expert_ms: f64,
 }
 
 fn governing(m: &ModelFacts, r: &PlanReport) -> Governing {
@@ -112,7 +106,6 @@ fn governing(m: &ModelFacts, r: &PlanReport) -> Governing {
         vram_headroom: r.vram_headroom,
         ram_pool: r.term("ram_pool"),
         kv_per_token: m.kv_per_token,
-        cold_expert_ms: 3.0 * m.max_plane_stride as f64 / DISK_BPS * 1e3,
     }
 }
 
@@ -255,11 +248,10 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
         print!("{}", table("VRAM", &r.vram, mach.vram_total));
         print!("{}", table("RAM", &r.ram, mach.ram_free));
         println!(
-            "VRAM headroom {:.2} GiB | RAM pool {:.2} GiB | KV {} B/token | cold expert ≈ {:.1} ms",
+            "VRAM headroom {:.2} GiB | RAM pool {:.2} GiB | KV {} B/token",
             g.vram_headroom as f64 / GIB,
             g.ram_pool as f64 / GIB,
-            g.kv_per_token,
-            g.cold_expert_ms
+            g.kv_per_token
         );
         println!(
             "ws: fitted on gfx1100 ({} MiB floor, {} + {}·ctx B/ubatch token, \

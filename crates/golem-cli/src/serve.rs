@@ -37,8 +37,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub port: Option<u16>,
     /// Decode slots batched by the scheduler. Values > 1 are refused until
-    /// the `parallel ∈ {2,4}` HW leg passes (`docs/baselines/m4.4-batching.md`,
-    /// `m4.6-plan-t8.md`); `GOLEM_ALLOW_PARALLEL=1` lifts that for testing.
+    /// the `parallel ∈ {2,4}` HW leg passes; `GOLEM_ALLOW_PARALLEL=1` lifts
+    /// that for testing.
     /// [default: 1]
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub parallel: Option<u32>,

@@ -32,8 +32,7 @@ pub use exl3::{Reserve, spawn_exl3_worker};
 use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
-/// never fills it; at ≤ ~10 tok/s cold decode on the target that is ≥ 25 s
-/// of slack.
+/// never fills it.
 pub(crate) const EVENT_CAPACITY: usize = 256;
 
 /// One accepted request.
@@ -138,7 +137,6 @@ pub struct HealthSnapshot {
 /// `/health` reports `degraded:stalled` past this gap between decode
 /// progress marks while a job is active: one cold streamed default
 /// `prefill_ubatch` on the target plus a 30 s margin.
-// 2048 tok / 5.6 tok/s (docs/baselines/m3.6-prefill-stream.md) ≈ 365.7 s + 30 s = 395.7 s.
 pub const STALL_MS: u64 = 2048 * 10_000 / 56 + 30_000;
 
 /// Published every [`METRICS_EVERY`] steps and at turn end.

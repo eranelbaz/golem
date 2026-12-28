@@ -103,7 +103,7 @@ pub struct PageRead {
 
 /// Default total reader threads for [`IoEngine::new`] when
 /// `EngineConfig::io_threads` is unset: 1–2 in-flight reads per drive is the
-/// measured optimum (t8 legs regress to ~2 GiB/s per drive vs 5.8/2.2 at t1).
+/// optimum; more threads regress.
 pub const DEFAULT_IO_THREADS: usize = 2;
 
 /// §5.2 pread engine: owns the shared [`ChunkQueue`] feeding demand-first

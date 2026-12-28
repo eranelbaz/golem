@@ -17,10 +17,10 @@ from dataclasses import dataclass, replace
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
-# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 131072 and 15,350
-DRIVER = 3 * GIB // 2           # driver memory PyTorch does not count: 1.41 GiB measured
-WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk: at most 1.83 GiB measured
-HOST = 4 * GIB                  # RAM of the process besides pool and saved state: 3.5 GiB measured
+# Sized with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 131072 and 15,350
+DRIVER = 3 * GIB // 2           # driver memory PyTorch does not count
+WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk
+HOST = 4 * GIB                  # RAM of the process besides pool and saved state
 RAM_HEADROOM = 4 * GIB          # as golem's GGUF RAM rule
 PENALTY_TOKENS = 64             # generated tokens the penalties look at, as golem's GGUF sampler
 GRAMMAR_ITEMS = 500_000         # llguidance's default of 50,000 is too low for golem's tool-call grammars
