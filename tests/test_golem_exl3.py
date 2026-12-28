@@ -736,8 +736,8 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "lockable_ram", lambda: sys.maxsize)
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
-    def load(engine, parallel = 2, others = (0, 0)):
-        return engine.load("m", "", None, ctx = 4096, ram_experts_gib = 40, device_cache_experts = 0, vram_experts_frac = 1.0,
+    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40):
+        return engine.load("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib, device_cache_experts = 0, vram_experts_frac = 1.0,
                            vram_reserve = 2 * GIB, cache_types = "f16/f16", prefill_ubatch = 2048, snapshot_ram = None,
                            coresident = False, overcommit = False, parallel = parallel, others = others)
     return made, config, load
@@ -769,6 +769,14 @@ def test_a_load_makes_room_for_every_conversation_and_for_other_instances(fake_f
     assert made["generator"]["cpu_cache_size"] + made["generator"]["recurrent_cache_size"] == 4 * GIB
     assert 3.6 < one - experts(golem_exl3.Engine(), 1, others = (4 * GIB, 0)) < 4.4
     assert load(golem_exl3.Engine())["locked"] == 40 * GIB                  # the pages could not be pinned
+
+
+def test_a_pool_below_the_forks_minimum_is_refused(fake_fork, monkeypatch):
+    _, _, load = fake_fork
+    monkeypatch.setattr(golem_exl3, "weigh", lambda *_: replace(GLM, state = GIB, largest = 13_315_596))
+    with pytest.raises(ValueError, match = "below the 1.19 GiB"):
+        load(golem_exl3.Engine(), ram_experts_gib = 1)
+    load(golem_exl3.Engine(), ram_experts_gib = 2)
 
 
 def test_a_load_reports_what_it_needs(fake_fork, monkeypatch):
@@ -963,8 +971,15 @@ def test_a_tool_call_grammar_starts_at_the_dsml_token():
         encode = lambda text, **_: torch.tensor([Vocabulary()(text)]),
         tokenizer = SimpleNamespace(get_added_tokens_decoder = lambda: {mark: None}))
     calls = golem_exl3.tool_filter(tokenizer, vocabulary, 'root ::= "<｜DSML｜ calls>"', "<｜DSML｜ calls>", "")
-    assert calls.trigger_token == mark                              # `<` is already out when it activates
-    for token in b" calls>":
+    assert calls.trigger_token == ord(" ")
+    calls._journal = []
+    for token in [ord(" "), ord("<"), mark, ord("<"), ord(" ")]:
+        calls.feed(token)
+        assert not calls.is_active                                  # `｜DSML｜` or the next token alone is prose
+    calls._journal = [(0, ord(".")), (0, mark)]                     # `<` came as part of the token before the mark
+    calls.feed(ord(" "))
+    assert calls.is_active
+    for token in b"calls>":
         mask = calls.get_next_logit_mask()[0].tolist()
         assert [i for i in range(258) if mask[i >> 5] >> (i & 31) & 1] == [token]
         calls.accept_token(token)

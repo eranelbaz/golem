@@ -35,11 +35,11 @@ const POLL: Duration = Duration::from_millis(100);
 /// broken. Repeats of one prompt count once: clients retry.
 const MEMORY_FAILURES: usize = 3;
 
-/// The templates the GGUF files of these models carry. GLM's EXL3 folder has
-/// one that needs a filter llama.cpp's jinja lacks, which breaks tool calls;
-/// Qwen4's has a Python encoder instead, which renders the same prompts.
-/// DeepSeek-V4.1's folder template uses `**`, which llama.cpp's jinja cannot
-/// parse.
+/// Templates llama.cpp's jinja can run, for folders whose own it cannot. GLM's
+/// needs a filter it lacks, which breaks tool calls; GLM's and Qwen4's here
+/// are those their GGUF files carry. Qwen4's folder has a Python encoder
+/// instead, which renders the same prompts. DeepSeek-V4.1's folder template
+/// uses `**`; the one here is release 1214's, as the EXL3 weights.
 const GLM: &str = include_str!("../../../golem-engine/tests/fixtures/glm-5.3-flash.jinja");
 const QWEN4: &str = include_str!("../../../golem-engine/tests/fixtures/qwen4-35b-a3b.jinja");
 const DEEPSEEK41: &str =
@@ -1557,7 +1557,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn deepseek_v41_gets_the_template_of_its_gguf() {
+    fn deepseek_v41_gets_a_template_that_parses() {
         let (_, config) = folder(
             "ds41",
             json!({"model_type": "deepseek_v41"}),

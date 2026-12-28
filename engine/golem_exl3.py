@@ -186,9 +186,19 @@ def experts_per_layer(room, weights, wanted, frac):
     return min(wanted, fits), f"only {fits} fit" if fits < min(wanted, weights.count) else None
 
 
+def ram_slot(weights):
+    """The fork's slot in RAM: whole pages around the largest expert"""
+    return (weights.largest + 2 * 4096 - 1) // 4096 * 4096
+
+
 def whole_pool(weights):
-    """RAM that holds every expert: the fork's slots are whole pages, and 32 of them are for staging"""
-    return (weights.layers * weights.count + 32) * ((weights.largest + 2 * 4096 - 1) // 4096 * 4096)
+    """RAM that holds every expert, and the fork's 32 staging slots"""
+    return (weights.layers * weights.count + 32) * ram_slot(weights)
+
+
+def least_pool(weights):
+    """The fork's minimum: the staging slots and 64 experts, the most one decode call takes"""
+    return (32 + 64) * ram_slot(weights)
 
 
 def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
@@ -474,7 +484,10 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
     first = tokenizer.encode(trigger.strip() or prefix, encode_special_tokens = True)[0].tolist()
     at = trigger_at(first, tokenizer.tokenizer.get_added_tokens_decoder()) if trigger else 0
     if trigger:
-        first = first[: at + 1]                     # the grammar holds the text before the token too
+        # The grammar holds the text before the token too. An added token alone, as ｜DSML｜, also turns up in prose:
+        # the token after it has to follow
+        first = first[: at + 2]
+        at = len(first) - 1
     limits = LLParserLimits(max_items_in_row = GRAMMAR_ITEMS, step_max_items = GRAMMAR_ITEMS)
     matcher = LLMatcher(vocabulary, lark(grammar), limits = limits)
     mask = np.empty(((vocabulary.vocab_size + 31) // 32,), dtype = np.int32)
@@ -485,6 +498,14 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
         def check(self):
             if self.failed is None and matcher.is_error():
                 self.failed = f"tool-call grammar: {matcher.get_error().splitlines()[0]}"
+
+        def feed(self, token):
+            # only the added token before it: the tokenizer merges `<` with the text before, as `.<`
+            alone = at and [t for _, t in self._journal[-1:]] != first[at - 1 : at]
+            if not self.is_active and token == self.trigger_token and alone:
+                self._journal.append((0, token))            # FJ_PASS
+                return False
+            return super().feed(token)
 
         def reset(self):
             matcher.reset()
@@ -590,6 +611,9 @@ class Engine:
             free, lockable_ram(), whole_pool(weights) if streamed else 0,
             ram_experts_gib, snapshot_ram, held.state, overcommit)
         notes += short
+        if streamed and pool < least_pool(weights):
+            raise ValueError(f"an expert pool of {pool / GIB:.0f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
+                             "needs: raise ram_experts_gib or free RAM")
         pages, checkpoints = split_snapshots(snapshots, held)
         params = config.infer_params
         params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0
