@@ -15,8 +15,8 @@ use std::time::Duration;
 pub use app::{AppState, router};
 pub use metrics::MetricsSnapshot;
 pub use worker::{
-    Event, HealthSnapshot, HealthState, Job, ReasoningMode, ServeState, ShutdownTimeout, TurnSinks,
-    WorkerHandle, check_sinks, spawn_exl3_worker, spawn_worker, spawn_worker_models,
+    Event, HealthSnapshot, HealthState, Job, ReasoningMode, Reserve, ServeState, ShutdownTimeout,
+    TurnSinks, WorkerHandle, check_sinks, spawn_exl3_worker, spawn_worker, spawn_worker_models,
 };
 
 /// Listener and API identity of one instance.
@@ -82,10 +82,11 @@ pub enum ServeError {
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bound on closing connections once the drain ended: a cancelled stream
-/// stops within one plane (≈0.11 s cold) and only its last frames remain to
-/// flush; a reader that stalls past 10 s is cut (30 s grace + 10 s + 60 s
-/// join = 100 s, under `golem stop`'s 180 s exit wait).
-const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+/// stops within one plane (≈0.11 s cold), in exl3 mode only after its prompt
+/// chunks (≈9 s each, one per loading prompt), and its last frames remain to
+/// flush; a reader that stalls past 30 s is cut (30 s grace + 30 s + 60 s
+/// join = 120 s, under `golem stop`'s 180 s exit wait).
+const CLOSE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Binds `cfg.host:cfg.port`, prints `listening on {addr}` to stderr, serves
 /// until `shutdown` resolves, then drains (in-flight job cancelled, answered
@@ -844,5 +845,82 @@ mod tests {
             out.starts_with("HTTP/1.1 200") && out.ends_with("ok"),
             "{out}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_a_long_engine_step_answers_golem_busy() {
+        use std::io::{BufRead, BufReader};
+        let dir = std::env::temp_dir().join(format!("golem-slow-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type": "glm5_next"}"#).unwrap();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            writeln!(&theirs, r#"{{"event": "ready"}}"#).unwrap();
+            for line in BufReader::new(theirs.try_clone().unwrap()).lines() {
+                let m: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let reply = match m["op"].as_str().unwrap() {
+                    "load" => serde_json::json!({"event": "loaded", "notes": [], "locked": 0}),
+                    "cancel" => {
+                        std::thread::sleep(Duration::from_secs(15));
+                        serde_json::json!({"event": "done", "id": m["id"], "finish": "cancelled",
+                            "prompt_tokens": 1, "completion_tokens": 0, "stop_index": null})
+                    }
+                    "unload" => serde_json::json!({"event": "unloaded"}),
+                    _ => continue,
+                };
+                let _ = writeln!(&theirs, "{reply}");
+            }
+        });
+        let config = golem_engine::config::EngineConfig {
+            model_path: dir.clone(),
+            n_ctx: 4096,
+            n_predict: 64,
+            ..Default::default()
+        };
+        let models = vec![("a".into(), config)];
+        let worker = spawn_exl3_worker(
+            models,
+            None,
+            false,
+            false,
+            false,
+            ours,
+            || {},
+            Box::new(|_| (0, 0)),
+        )
+        .unwrap();
+        let health = worker.health.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scfg = ServerConfig {
+            models: vec!["a".into()],
+            ..test_support::test_server_config()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_listener(listener, scfg, worker, async move {
+            let _ = rx.await;
+        }));
+        let client = tokio::task::spawn_blocking(move || {
+            let body = r#"{"model":"a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            write!(
+                s,
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        while !health.busy() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.send(()).unwrap();
+        let out = client.await.unwrap();
+        assert!(out.contains("golem_busy"), "{out}");
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

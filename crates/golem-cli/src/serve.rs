@@ -411,11 +411,11 @@ pub fn new_id() -> String {
 /// `--parallel > 1` is gated on the target HW leg (4 slots ≈ 30.7 unique
 /// experts/layer/step vs 8 solo → up to ≈ 3.8× bytes/step on misses, so
 /// aggregate tok/s may fall below solo); recommended only once measured.
-fn check_parallel(parallel: u32, allowed: bool) -> Result<(), String> {
+pub(crate) fn check_parallel(parallel: u32, allowed: bool) -> Result<(), String> {
     if parallel > 1 && !allowed {
         return Err(format!(
-            "--parallel {parallel}: batching > 1 awaits its HW leg \
-             (docs/baselines/m4.4-batching.md); set GOLEM_ALLOW_PARALLEL=1 to override"
+            "--parallel {parallel}: batching > 1 awaits its HW leg; \
+             set GOLEM_ALLOW_PARALLEL=1 to override"
         ));
     }
     Ok(())
@@ -692,15 +692,44 @@ pub fn serve(
     let model_limits: Vec<(u32, u32)> =
         models.iter().map(|(_, c)| (c.n_ctx, c.n_predict)).collect();
     let names = models.iter().map(|(n, _)| n.clone()).collect();
+    // A load cannot be stopped from outside: a signal ends the process, and the
+    // kernel frees the card. The registry drops the entry of a dead PID.
+    let early = {
+        let _rt = rt.enter();
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        rt.spawn(async move {
+            let code = tokio::select! {
+                _ = term.recv() => 143,
+                _ = int.recv() => 130,
+            };
+            crate::sys::exit_now(code);
+        })
+    };
+    let (r, g, total) = (
+        reg.clone(),
+        guard.clone(),
+        mode.files().machine().vram_total,
+    );
+    let overcommit = args.allow_overcommit;
+    let reserve: golem_server::Reserve = Box::new(move |used| {
+        let others = r.reserve(&g, used, total).unwrap_or_else(|e| {
+            tracing::warn!("registry: {e}");
+            (0, 0)
+        });
+        if overcommit { (0, 0) } else { others }
+    });
     let worker = mode.files().spawn(Spawn {
         models,
         idle_unload,
         snapshot_release,
         preload,
         coresident,
-        overcommit: args.allow_overcommit,
+        overcommit,
         sinks,
+        reserve,
     })?;
+    early.abort();
     tracing::info!(
         device_cache_experts = worker.device_cache_experts,
         "resolved device expert cache K"
@@ -851,6 +880,26 @@ mod tests {
         assert!(super::check_parallel(1, false).is_ok());
         assert!(super::check_parallel(4, false).is_err());
         assert!(super::check_parallel(4, true).is_ok());
+    }
+
+    #[test]
+    fn gguf_config_checks_parallel() {
+        use crate::mode::ModelFiles as _;
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            a: super::ServeArgs,
+        }
+        assert!(
+            std::env::var_os("GOLEM_ALLOW_PARALLEL").is_none(),
+            "unset GOLEM_ALLOW_PARALLEL"
+        );
+        let a = <P as clap::Parser>::parse_from(["serve"]).a;
+        let l = crate::config::Layers::none();
+        let e = super::Gguf
+            .config("m", "/m.gguf".as_ref(), &a, &l, 2, 0)
+            .unwrap_err();
+        assert!(e.to_string().contains("GOLEM_ALLOW_PARALLEL"), "{e}");
     }
 
     /// §9.4: `GOLEM_PORT` beats the file and the default; the flag beats it.

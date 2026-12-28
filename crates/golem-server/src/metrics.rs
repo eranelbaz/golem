@@ -50,6 +50,9 @@ pub struct MetricsSnapshot {
     pub cpu_expert: golem_engine::timing::CpuExpertStats,
     /// Expert pool + snapshot arena bytes, mlocked.
     pub locked_ram_bytes: u64,
+    /// `exl3` mode: needed experts found in VRAM, found in RAM, waited for from
+    /// the disk, and all disk reads, since the process started.
+    pub exl3_experts: Option<[u64; 4]>,
     /// Device free bytes (`hipMemGetInfo`); `None` off HIP.
     pub vram_free: Option<u64>,
     /// Device total bytes.
@@ -248,6 +251,21 @@ pub(crate) fn render(h: &HealthState) -> String {
              golem_stream_expert_ranges_total{{source=\"pool\"}} {}\n\
              golem_stream_expert_ranges_total{{source=\"staged\"}} {}",
             st.pool_hits, st.staged
+        );
+    }
+    if let Some([vram, ram, disk, reads]) = m.exl3_experts {
+        g(
+            "golem_exl3_disk_reads_total",
+            "counter",
+            "Experts read from the disk, guesses included",
+            reads as f64,
+        );
+        let _ = writeln!(
+            labeled,
+            "# HELP golem_exl3_experts_total Experts needed, by where they were found\n# TYPE golem_exl3_experts_total counter\n\
+             golem_exl3_experts_total{{source=\"vram\"}} {vram}\n\
+             golem_exl3_experts_total{{source=\"ram\"}} {ram}\n\
+             golem_exl3_experts_total{{source=\"disk\"}} {disk}"
         );
     }
     if let Some(early) = m.early_h2d_units {
@@ -542,6 +560,21 @@ mod tests {
         );
         h.metrics.lock().unwrap().stream = None;
         assert!(!render(&h).contains("golem_stream_"));
+    }
+
+    #[test]
+    fn exl3_counters_render() {
+        let h = HealthState::new();
+        h.metrics.lock().unwrap().exl3_experts = Some([7, 2, 1, 3]);
+        let body = render(&h);
+        for line in [
+            "golem_exl3_experts_total{source=\"vram\"} 7\n",
+            "golem_exl3_experts_total{source=\"ram\"} 2\n",
+            "golem_exl3_experts_total{source=\"disk\"} 1\n",
+            "golem_exl3_disk_reads_total 3\n",
+        ] {
+            assert!(body.contains(line), "{line}: {body}");
+        }
     }
 
     #[test]

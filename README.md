@@ -173,10 +173,11 @@ path = "<path-to>/GLM-5.3-Flash-EXL3-2.5bpw"
 path = "<path-to>/Qwen4-35B-A3B-EXL3"
 ```
 
-- One mode runs at a time. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
-- The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start.
+- One mode runs at a time: `gguf` runs llama.cpp, `exl3` runs ExLlamaV3. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
+- The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start. `parallel` above 1 needs `GOLEM_ALLOW_PARALLEL=1`.
 - The main differences: `golem run`, `plan` and `optimize` support GGUF only. A model without a name is served under its folder's name. Without `ram_experts_gib`, Golem locks up to 75% of free RAM for experts. Saved conversations are lost when a model unloads. The cache types are `f16` for both, or any two of `q8_0`, `q5_0` and `q4_0`.
 - Golem fits as many experts per layer into VRAM as each model allows. `vram_reserve_gib` sets how much VRAM stays free, `device_cache_experts` asks for a number, which is adjusted with a warning to what fits and to the engine's minimum.
+- A stop can take up to two minutes. If a systemd unit runs Golem, set `TimeoutStopSec=180`: the default of 90 s can cut a stop short. Add `SuccessExitStatus=130 143`, the exit codes of a stop while the first model loads.
 - Tested with GLM-5.3-Flash 2.5bpw and Qwen4-35B-A3B. Models whose experts differ in size, such as DeepSeek-V4.1-Flash 2.9bpw, are refused unless they fit in VRAM whole. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
 
 ## Reasoning control

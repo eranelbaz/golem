@@ -68,6 +68,7 @@ fn exl3(names: &[&str], idle: Option<Duration>, hooks: TestHooks) -> WorkerHandl
         link,
         || {},
         health(hooks),
+        Box::new(|_| (0, 0)),
     )
     .unwrap()
 }

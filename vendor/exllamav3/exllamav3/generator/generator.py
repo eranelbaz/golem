@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .sampler import Sampler
 from .visualizer import CacheVisualizer
 import time
+import traceback
 from ..util.device_copy import to_device
 import threading
 from collections import deque
@@ -2593,6 +2594,11 @@ class Generator:
         escaping to _run_iteration, which latches AsyncGenerator.error permanently and kills
         the iteration task for every job.
         """
+        for seq in job.sequences:                   # a revert would restore a hash over half written K/V
+            for page in seq.allocated_pages or []:
+                page.can_revert = False
+        # The tensors of the failed step, while other jobs run on. The stack stays readable
+        traceback.clear_frames(error.__traceback__)
         try:
             job.deallocate_pages()
         except Exception:

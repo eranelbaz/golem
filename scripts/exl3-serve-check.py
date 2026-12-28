@@ -4,6 +4,8 @@
 usage: exl3-serve-check.py <golem> <GLM EXL3 folder> <Qwen4 EXL3 folder> <reference text> <vram_reserve_gib> <new log>
 Kills golem at once if it takes more than half of the reserve or the card cannot be read. Stops after the first run
 with a failure. <log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
+EXL3_CHECK_ORDER=beside-first measures an answer beside a long prompt before the answer alone.
+EXL3_CHECK_SOAK=<seconds> adds a soak run at the end; it needs several hours for its 25 rounds with unloads.
 """
 import contextlib
 import glob
@@ -18,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 URL = "http://127.0.0.1:18253"
 PROMPT = ("Write a detailed technical explanation of how a modern database engine executes a SQL query, "
@@ -103,7 +106,7 @@ def interrupted():
 class Golem:
     """`golem serve` in its own systemd scope and instance registry, watched for memory"""
 
-    def __init__(self, program, reserve, log, models, settings, ram = "60G", stop = signal.SIGTERM):
+    def __init__(self, program, reserve, log, models, settings, ram = "60G", stop = signal.SIGTERM, runtime = 1500):
         self.stop, self.log = stop, log
         self.limit, self.reserve, self.peak = card("total") - reserve / 2, reserve, 0
         self.before, self.ram_before = card(), ram_free()
@@ -117,7 +120,7 @@ class Golem:
         self.env.update(GOLEM_CONFIG_DIR = self.config.name, HIP_VISIBLE_DEVICES = "0")
         # Every step execs the next, so this PID is golem's. setpriv: golem dies with this script, however that ends
         self.command = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={ram}", "-p", "MemorySwapMax=0",
-                        "-p", "RuntimeMaxSec=1500", "setpriv", "--pdeathsig", "KILL",
+                        "-p", f"RuntimeMaxSec={runtime}", "setpriv", "--pdeathsig", "KILL",
                         "env", f"XDG_RUNTIME_DIR={self.config.name}", f"XDG_STATE_HOME={self.config.name}", program, "serve"]
 
     def watch(self):
@@ -162,7 +165,7 @@ class Golem:
         start = time.time()
         self.process.send_signal(self.stop)
         try:
-            code = self.process.wait(90)
+            code = self.process.wait(130)                   # golem allows itself 120 s
         except subprocess.TimeoutExpired:
             self.process.kill()
             code = "killed"
@@ -239,6 +242,140 @@ def everything(golem, ctx, gguf):
         capital(f"switch to {name}", model = name)
 
 
+class Answer:
+    """A long streamed answer; `times` has one entry per piece received"""
+
+    def __init__(self):
+        self.times, self.ended = [], False
+        self.response = post(messages = [{"role": "user", "content": PROMPT}], max_tokens = 4000, stream = True)
+        self.thread = threading.Thread(target = self.read, daemon = True)
+        self.thread.start()
+        end = time.time() + 120
+        while len(self.times) < 20 and time.time() < end:
+            time.sleep(0.1)
+
+    def read(self):
+        with contextlib.suppress(OSError, ValueError, AttributeError):      # the last: closed while reading
+            for line in self.response:
+                if line.startswith(b"data: {"):
+                    delta = (json.loads(line[6:]).get("choices") or [{}])[0].get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        self.times.append(time.time())
+        self.ended = True
+
+    def pieces(self, start, end):
+        return sum(start <= t < end for t in self.times)
+
+    def rate(self, start, end):
+        return self.pieces(start, end) / (end - start)
+
+    def worst_gap(self, start, end):
+        inside = [start, *(t for t in self.times if start <= t < end), end]
+        return max(b - a for a, b in zip(inside, inside[1:]))
+
+
+def experts():
+    """{source: experts so far}, as of the last finished request"""
+    ask("Say hi.", max_tokens = 4)
+    with urllib.request.urlopen(f"{URL}/metrics", timeout = 5) as r:
+        found = re.findall(r'golem_exl3_experts_total\{source="(\w+)"\} (\d+)', r.read().decode())
+    return {source: int(n) for source, n in found}
+
+
+# Varied text: one repeated word would use the same few experts over and over
+TEXT = read(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "tech-design.md"))[:90_000]
+
+
+def beside(golem, run, chunk):
+    """`chunk`: prompt tokens per step while an answer runs"""
+    answer, moved = Answer(), {}                            # moved: (experts brought into VRAM, answer pieces) of each leg
+    try:
+        def leg(name, work):
+            before, start = experts(), time.time()
+            end = work(start)
+            after = experts()
+            moved[name] = sum(after[s] - before[s] for s in ("ram", "disk")), answer.pieces(start, time.time())
+            say(f"{run} {name}: {answer.rate(start, end):.2f} pieces/s, worst gap {answer.worst_gap(start, end):.1f} s, "
+                f"{end - start:.1f} s, {moved[name][0]} experts brought into VRAM")
+
+        def alone(start):
+            time.sleep(60)
+            return time.time()
+
+        def together(start):
+            _, usage, _ = ask(f"Text {run}.\n{TEXT}", max_tokens = 4, timeout = 1800)
+            end = start + golem.last("prefill_s")           # the last log line is the long prompt's
+            tokens["prompt"] = usage["prompt_tokens"]
+            check(not answer.ended and answer.times[-1] > end, f"{run}: the answer ran through the whole prompt load")
+            check(tokens["prompt"] >= 20_000, f"{run}: {tokens['prompt']} prompt tokens")
+            return end
+
+        tokens = {}
+        legs = [("alone", alone), ("beside a prompt", together)]
+        for each in legs[::-1] if os.environ.get("EXL3_CHECK_ORDER") == "beside-first" else legs:
+            leg(*each)
+        check(not answer.ended, f"{run}: the answer was still going at the end")
+        (own, alone_pieces), (both, pieces) = moved["alone"], moved["beside a prompt"]
+        prompts = both - own * pieces / max(1, alone_pieces)            # less what the answer itself brings in
+        check(prompts > tokens["prompt"] / chunk * 42 * 288 / 2, f"{run}: the prompt brought in {prompts:.0f} experts")
+    finally:
+        answer.response.close()
+
+
+def two_at_once():
+    """Each answer must come from its own text, with its own token count"""
+    def request(step):
+        story = "".join(f"Line {i}: the {i * step % 97}th lamp is lit.\n" for i in range(550 + 10 * step))
+        choice, usage, _ = ask(f"{story}Which lamp is lit on line 500?", max_tokens = 400)
+        return said(choice), usage["prompt_tokens"]
+
+    with ThreadPoolExecutor(2) as pool:
+        together = list(pool.map(request, (5, 11)))
+    for step, (text, tokens) in zip((5, 11), together):
+        check(f"{500 * step % 97}th" in text, f"two at once: line 500 is the {500 * step % 97}th")
+        _, alone = request(step)
+        check(tokens == alone, f"two at once: {tokens} prompt tokens, alone {alone}")
+
+
+def usage_now(golem):
+    """(VRAM, RSS) in GiB"""
+    return card(), int(re.search(r"VmRSS:\s+(\d+)", read(f"/proc/{golem.process.pid}/status"))[1]) / 2**20
+
+
+def mixed_round(golem, n, unload):
+    """What a busy server sees: two requests, a tool call beside an answer, a disconnect, a prompt that is too long"""
+    answer = Answer()
+    ask(f"Round {n}.\n{TEXT[n * 997 % 40_000 :][:40_000]}", max_tokens = 16)
+    choice, _, _ = ask("What is the weather in Paris?", max_tokens = 600, tools = WEATHER, tool_choice = "required")
+    calls = choice["message"].get("tool_calls") or []
+    check(any("Paris" in c["function"]["arguments"] for c in calls), f"round {n}: a tool call beside an answer: {calls}")
+    check(answer.times and not answer.ended, f"round {n}: the answer ran beside the others")
+    answer.response.close()
+    try:
+        ask("word " * 40_000)
+        check(False, "a prompt above the context was accepted")
+    except urllib.error.HTTPError as e:
+        check(e.code == 400, f"round {n}: a prompt above the context gives {e.code}")
+    if unload:
+        time.sleep(90)                                      # idle_unload_min = 1
+        check(card() < golem.before + 1.5, f"round {n}: idle unload: card {card():.2f} GiB, before {golem.before:.2f}")
+    capital(f"round {n}")
+
+
+def soak(golem, seconds, unload):
+    end, seen = time.time() + seconds, []
+    while time.time() < end and not failures:
+        mixed_round(golem, len(seen), unload)
+        seen.append(usage_now(golem))
+    seen = seen[5:]                                         # pools and kernel caches fill first
+    check(len(seen) >= 20, f"{len(seen)} rounds")
+    if len(seen) < 20:
+        return
+    for i, (what, limit) in enumerate((("VRAM", 0.2), ("RSS", 1))):
+        first, last = (sorted(row[i] for row in part)[5] for part in (seen[:10], seen[-10:]))
+        check(last - first < limit, f"{what} grew {last - first:.2f} GiB over {seconds} s")
+
+
 def idle(before):
     capital("defaults, q8_0 cache")
     time.sleep(80)
@@ -271,6 +408,16 @@ def main():
                    "ctx = 131072\nram_experts_gib = 40\nprefill_stream = true") as golem:
             everything(golem, 131072, "gguf")
         passed()
+        say("== two requests at once")
+        os.environ["GOLEM_ALLOW_PARALLEL"] = "1"
+        for chunk, setting in ((1024, "prefill_stream = true"), (256, "")):     # half of 2,048, and of the default 512
+            with Golem(program, float(reserve), log, {"glm": glm},
+                       f"ctx = 32768\nram_experts_gib = 40\nparallel = 2\n{setting}", runtime = 7200) as golem:
+                for run in ("cold", "warm"):                # another first line, so no page is reused
+                    beside(golem, f"{run}, chunks of {chunk}", chunk)
+                two_at_once()
+            passed()
+        del os.environ["GOLEM_ALLOW_PARALLEL"]
         # The derived pool is up to 75% of free RAM: about 70 GiB in all.
         say("== RAM golem derives too, idle unload, Ctrl-C during an answer")
         with Golem(program, float(reserve), log, {"glm": glm}, 'ctx = 4096\nidle_unload_min = 1\ncache_type_k = "q8_0"\n'
@@ -279,6 +426,15 @@ def main():
             answering = interrupted()
         answering.close()
         passed()
+        if seconds := int(os.environ.get("EXL3_CHECK_SOAK", 0)):
+            say("== soak")
+            os.environ["GOLEM_ALLOW_PARALLEL"] = "1"
+            for unload, share in ((False, 0.7), (True, 0.3)):
+                settings = "ctx = 32768\nram_experts_gib = 40\nparallel = 2\nprefill_stream = true"
+                with Golem(program, float(reserve), log, {"glm": glm}, settings + "\nidle_unload_min = 1" * unload,
+                           runtime = seconds + 3600) as golem:
+                    soak(golem, seconds * share, unload)
+                passed()
 
 
 main()

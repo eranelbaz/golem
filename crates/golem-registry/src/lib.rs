@@ -564,6 +564,29 @@ impl Registry {
         )?;
         Ok(self.register(i)?)
     }
+
+    /// Sets the VRAM and RAM `guard` holds to `used`, or with `None` its VRAM
+    /// to all that no other instance holds. Returns the VRAM and RAM those
+    /// have planned.
+    pub fn reserve(
+        &self,
+        guard: &Guard,
+        used: Option<(u64, u64)>,
+        vram_total: u64,
+    ) -> Result<(u64, u64), RegistryError> {
+        let _lock = self.lock()?;
+        let own = guard.instance().id;
+        let others = self
+            .live_locked()?
+            .iter()
+            .filter(|i| i.id != own)
+            .fold((0, 0), |(v, r), i| (v + i.planned_vram, r + i.planned_ram));
+        guard.update(|i| match used {
+            Some((vram, ram)) => (i.planned_vram, i.planned_ram) = (vram, ram),
+            None => i.planned_vram = vram_total.saturating_sub(others.0),
+        });
+        Ok(others)
+    }
 }
 
 /// #81: an `optimize` sweep measures the whole machine, so it starts only

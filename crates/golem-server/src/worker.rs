@@ -28,7 +28,7 @@ mod exl3;
 mod llama;
 
 use engine::{Engine, LoadedModel, Turn};
-pub use exl3::spawn_exl3_worker;
+pub use exl3::{Reserve, spawn_exl3_worker};
 use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
@@ -644,16 +644,25 @@ fn spawn<E: Engine>(
                         if matches!(exit, Exit::Idle) {
                             engine.park(i, model);
                         }
-                        // Per-load counters restart at zero (the parked cache's
-                        // too); only its locked arena outlives the session.
-                        *h.metrics.lock().unwrap_or_else(|p| p.into_inner()) = MetricsSnapshot {
-                            locked_ram_bytes: engine.parked_bytes(),
-                            ..MetricsSnapshot::default()
-                        };
                         let swap = match exit {
                             Exit::Swap(job) => Some(*job),
                             _ => None,
                         };
+                        // Per-load counters restart at zero (the parked cache's
+                        // too); only its locked arena outlives the session.
+                        {
+                            let mut m = h.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                            *m = MetricsSnapshot {
+                                // Coresident models stay loaded on a swap.
+                                locked_ram_bytes: if swap.is_some() && coresident {
+                                    m.locked_ram_bytes
+                                } else {
+                                    engine.parked_bytes()
+                                },
+                                exl3_experts: m.exl3_experts,
+                                ..MetricsSnapshot::default()
+                            };
+                        }
                         if swap.is_none() || !coresident {
                             // Dropped before any next load: two never fit; the
                             // endpoint must not report the dropped model.
@@ -778,6 +787,10 @@ fn load_for<E: Engine>(
             models[next].0
         );
         unload_all(engine, pool);
+        h.metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .locked_ram_bytes = engine.parked_bytes();
         loaded = engine.load(next, &models[next].1);
     }
     match loaded {
@@ -896,16 +909,20 @@ fn run(
                     }
                 }
             };
-            // A cancelled or draining job takes `admit`'s refusal, never a
-            // minutes-long swap. Another model's job waits, held, for the
-            // running slots to finish; nothing is admitted behind it.
-            if models
+            // Another model's job waits, held, for the running slots to
+            // finish; nothing is admitted behind it. It never starts a
+            // minutes-long swap when cancelled (`admit` drops it) or while
+            // draining (refused here: this model must not answer it).
+            let other = models
                 .iter()
                 .position(|n| *n == job.req.model)
-                .is_some_and(|n| n != cur)
-                && !job.cancel.load(Ordering::SeqCst)
-                && !health.stopping()
-            {
+                .is_some_and(|n| n != cur);
+            if other && !job.cancel.load(Ordering::SeqCst) {
+                if health.stopping() {
+                    health.queued.fetch_sub(1, Ordering::SeqCst);
+                    let _ = job.events.try_send(Event::Failed(draining()));
+                    continue;
+                }
                 if runs.iter().all(Option::is_none) {
                     health.queued.fetch_sub(taken, Ordering::SeqCst);
                     return Exit::Swap(Box::new(job));

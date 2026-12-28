@@ -385,6 +385,27 @@ fn bare_child_of_another_parent_is_not_signalled() {
     stranger.wait().unwrap();
 }
 
+#[test]
+fn reserve_leaves_what_others_have_planned() {
+    const GIB: u64 = 1 << 30;
+    let d = tempfile_dir();
+    let r = Registry::at(d.clone(), d.parent().unwrap().join("admit.lock"));
+    let with = |id: &str, vram: u64| Instance {
+        planned_vram: vram * GIB,
+        ..inst(id, std::process::id(), now())
+    };
+    let first = r.register(&with("a", 8)).unwrap();
+    let _second = r.register(&with("b", 4)).unwrap();
+    let others = r.reserve(&first, None, 24 * GIB).unwrap();
+    assert_eq!(others, (4 * GIB, 60 * GIB));
+    let a = r.find("a").unwrap();
+    assert_eq!((a.planned_vram, a.planned_ram), (20 * GIB, 60 * GIB));
+    r.reserve(&first, Some((6 * GIB, 50 * GIB)), 24 * GIB)
+        .unwrap();
+    let a = r.find("a").unwrap();
+    assert_eq!((a.planned_vram, a.planned_ram), (6 * GIB, 50 * GIB));
+}
+
 /// A legacy bare child pid the owner spawned is signalled with it.
 #[test]
 fn bare_child_of_owner_is_signalled() {

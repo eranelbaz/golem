@@ -149,7 +149,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         model: _,
         host: _,
         port: _,
-        parallel,
+        parallel: _,
         model_name: _,
         reasoning: _,
         detach: _,
@@ -206,7 +206,6 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         full_verify,
     } = engine;
     let settings = [
-        ("parallel", text(parallel), "1"),
         ("threads", text(threads), ""),
         ("n_gpu_layers", text(n_gpu_layers), "99"),
         ("flash_attn", on(*flash_attn), "false"),
@@ -326,6 +325,10 @@ impl ModelFiles for Exl3 {
         parallel: u32,
         _: u64,
     ) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
+        crate::serve::check_parallel(
+            parallel,
+            std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
+        )?;
         if !path.exists() {
             return Err(format!("model `{name}`: {} not found", path.display()).into());
         }
@@ -387,6 +390,7 @@ impl ModelFiles for Exl3 {
             move || {
                 let _ = engine.join();
             },
+            s.reserve,
         )?)
     }
 }
@@ -552,11 +556,8 @@ mod tests {
             err("not-direct", &["serve"], "o_direct = false\n"),
             Some(format!("{no}o_direct = false"))
         );
-        // Before the advice to set GOLEM_ALLOW_PARALLEL, which would not help.
-        assert_eq!(
-            err("parallel", &["serve", "--parallel", "2"], ""),
-            Some(format!("{no}parallel = 2"))
-        );
+        let e = err("parallel", &["serve", "--parallel", "2"], "").unwrap();
+        assert!(e.contains("set GOLEM_ALLOW_PARALLEL=1"), "{e}");
         assert_eq!(err("wait", &["serve"], "device_wait = \"off\"\n"), None);
     }
 
