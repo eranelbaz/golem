@@ -1292,7 +1292,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // host rotations would be copied to the device for every token
         if (rot && t_meta->ne[2] > 1 && ggml_backend_buft_is_host(buft) &&
-                std::any_of(buft_list->begin(), buft_list->end(), [](const auto & e) { return !ggml_backend_buft_is_host(e.second); })) {
+                std::any_of(buft_list->begin(), buft_list->end(), [](const auto & e) {
+                    // the CPU's own extra types (AMX, repack) are not marked host either
+                    return ggml_backend_dev_type(e.first) != GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(e.second);
+                })) {
             throw std::runtime_error(format("EXL3 rotation '%s' must be in device memory", rot));
         }
 
