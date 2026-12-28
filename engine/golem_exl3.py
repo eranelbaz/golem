@@ -718,10 +718,8 @@ class Engine:
                 pages.access_serial = pages.last_defrag_serial = age    # saved pages in RAM keep their order
         rids, self.running = list(self.running), {}
         error = failure(e)
-        for i, rid in enumerate(rids):
-            # One shortage is one failure to golem: the last reply, when no other request seems to be answering
-            last = i == len(rids) - 1
-            emit(**{**error, "kind": "request"} if error["kind"] == "memory" and not last else error, id = rid)
+        for rid in rids:
+            emit(**error, id = rid)
 
     def tiers(self, model):
         """For `done`. `None` if they cannot be read: that must not cost the request its answer"""
@@ -836,6 +834,8 @@ def serve(sock, engine):
             log(traceback.format_exc(), sys.stderr)
             why = f"then the card failed: {type(e).__name__}: {e}"
             failed[:] = [{**event, **failure(Broken(f"{event['message']}; {why}"))} for event in failed]
+        for event in [event for event in failed if event["kind"] == "memory"][:-1]:
+            event["kind"] = "request"               # one step's shortages are one failure to golem
         for event in failed:
             send(event)
         failed.clear()

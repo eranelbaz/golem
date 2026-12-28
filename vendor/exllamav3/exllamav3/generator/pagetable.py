@@ -597,8 +597,19 @@ class PageTable:
         return None
 
 
-    def allocate_pages(
+    def allocate_pages(self, *args, **kwargs):
+        """See _claim_pages. After a failure no page stays claimed: the sequence never learns of them"""
+        allocated_pages = []
+        try:
+            return self._claim_pages(allocated_pages, *args, **kwargs)
+        except BaseException:
+            self.deallocate_pages(allocated_pages)
+            raise
+
+
+    def _claim_pages(
         self,
+        allocated_pages: list,
         page_hashes: list,
         new_unique_pages: int,
         recurrent_pages: list[int] | None,
@@ -619,7 +630,6 @@ class PageTable:
         checkpoints; the usable cached prefix is capped to the longest page prefix that has both valid K/V pages
         and the matching recurrent state.
         """
-        allocated_pages = []
         available_pages = None
 
         def next_evictable():
@@ -659,6 +669,7 @@ class PageTable:
                 else:
                     op = next_evictable()
                     op.add_ref_clear(self.access_serial, h)
+                    allocated_pages.append(op)
                     op.salt_hash = salt_hash if lp == 0 else None
                     tier = self.cpu_tier
                     if tier is not None and (restore_limit is None or lp < restore_limit):
@@ -678,7 +689,6 @@ class PageTable:
                             # the prefetch or this allocation brought it in; from then on it is a tier entry
                             if entry.pop("from_disk", False):
                                 self.metrics["alloc_disk_pages"] += 1
-                    allocated_pages.append(op)
 
         # Allocate unique pages
         prev = allocated_pages[-1] if allocated_pages else None

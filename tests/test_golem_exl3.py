@@ -428,6 +428,19 @@ def test_the_cleanup_does_not_wait_for_the_other_request(link):
     assert engine.calls == [("recover",), ("unload", "m")]
 
 
+def test_shortages_of_one_step_are_one_failure_to_golem(link):
+    ask, reply, engine = link
+
+    def advance(emit):
+        for rid in list(engine.running):
+            del engine.running[rid]
+            emit(**golem_exl3.failure(OutOfMemoryError("no room")), id = rid)
+    engine.advance = advance
+    engine.running.update({1: "a", 2: "b"})
+    ask(op = "generate", id = 3, prompt = "c")
+    assert [reply()["kind"] for _ in range(3)] == ["request", "request", "memory"]
+
+
 class Generator:
     def __init__(self, *steps, fails = ()):
         self.steps, self.fails, self.log = list(steps), fails, []
@@ -523,7 +536,7 @@ def test_a_failed_grammar_is_no_answer_even_when_the_job_ended():
 
 
 @pytest.mark.parametrize("error, kinds, cleaned", [
-    (OutOfMemoryError("x"), ["request", "memory"], True),
+    (OutOfMemoryError("x"), ["memory", "memory"], True),
     (OSError("disk full"), ["request", "request"], True),
     (ExpertReadError("expert 7"), ["storage", "storage"], True),
     (RuntimeError("HIP error"), ["fatal", "fatal"], False)])
@@ -755,6 +768,99 @@ def test_a_load_makes_room_for_every_conversation_and_for_other_instances(fake_f
     assert made["generator"]["cpu_cache_size"] + made["generator"]["recurrent_cache_size"] == 4 * GIB
     assert 3.6 < one - experts(golem_exl3.Engine(), 1, others = (4 * GIB, 0)) < 4.4
     assert load(golem_exl3.Engine())["locked"] == 40 * GIB                  # the pages could not be pinned
+
+
+def test_a_load_reports_what_it_needs(fake_fork, monkeypatch):
+    _, _, load = fake_fork
+    limits, weighed, split = [], [], []
+    sys.modules["torch"].cuda.set_per_process_memory_fraction = limits.append
+    monkeypatch.setattr(golem_exl3, "weigh", lambda *a: weighed.append(a[3]) or replace(GLM, state = GIB))
+    monkeypatch.setattr(golem_exl3, "split_snapshots", lambda s, w: split.append(w.state) or (s, 0))
+    reply = load(golem_exl3.Engine(), 2, (4 * GIB, 0))
+    assert weighed == [2] and split == [2 * GIB]
+    assert limits == [(CARD - 4 * GIB - 2 * GIB - golem_exl3.DRIVER) / CARD]
+    assert reply["vram"] == golem_exl3.DRIVER + golem_exl3.work_bytes(4096, 2048) + 2 * GIB
+    assert reply["ram"] == golem_exl3.HOST + 44 * GIB
+
+
+def test_a_request_becomes_a_job_with_its_own_id(monkeypatch):
+    class Penalty:
+        pass
+
+    made, grammar = [], SimpleNamespace(failed = None)
+    monkeypatch.setitem(sys.modules, "exllamav3", SimpleNamespace(Job = lambda **k: made.append(k) or SimpleNamespace(**k)))
+    monkeypatch.setitem(sys.modules, "exllamav3.generator.sampler", SimpleNamespace(
+        ComboSampler = lambda **_: SimpleNamespace(steps = [Penalty(), object()])))
+    monkeypatch.setitem(sys.modules, "exllamav3.generator.sampler.custom", SimpleNamespace(SS_PresFreqP = Penalty))
+    monkeypatch.setattr(golem_exl3, "tool_filter", lambda *_, **__: grammar)
+    monkeypatch.setattr(golem_exl3, "grammar_vocabulary", lambda _: "words")
+    engine = golem_exl3.Engine()
+    tokenizer = SimpleNamespace(encode = lambda *_, **__: SimpleNamespace(shape = (1, 90)))
+    engine.models["m"] = golem_exl3.Loaded(None, tokenizer, Generator(), 100, [7], 0)
+    request = dict(id = 3, model = "m", prompt = "p", max_tokens = 50, stop = ["x", ""], seed = 11, temperature = 0.5,
+                   top_p = 0.9, top_k = 4, frequency_penalty = 0.1, presence_penalty = 0.2,
+                   tool_grammar = dict(grammar = "g", trigger = "t", prefix = ""))
+    engine.start(request)
+    job, running = made[0], engine.running[3]
+    assert (job["identifier"], job["max_new_tokens"], job["seed"]) == (3, 10, 11)       # what is left of ctx
+    assert job["stop_conditions"] == [7, "x"] and job["filters"] == [grammar]
+    assert (running.grammar, running.model, running.prompt_tokens, len(running.penalties)) == (grammar, "m", 90, 1)
+    engine.models["m"].ctx = 90
+    with pytest.raises(Overflow):
+        engine.start({**request, "id": 4})
+    assert list(engine.running) == [3]
+
+
+def test_an_unload_frees_the_model(monkeypatch):
+    calls = []
+    note = lambda name: lambda *_: calls.append(name)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda = SimpleNamespace(
+        empty_cache = note("empty"), is_initialized = lambda: False)))
+    engine = golem_exl3.Engine()
+    net = SimpleNamespace(unload = note("unload"), config = SimpleNamespace(stc = SimpleNamespace(close = note("files"))))
+    engine.generator = SimpleNamespace(close = note("generator"))
+    engine.models["m"] = golem_exl3.Loaded(net, None, engine.generator, 0, [], 0)
+    engine.unload("m")
+    assert calls == ["generator", "unload", "files", "empty"] and engine.models == {} and engine.generator is None
+
+
+def test_the_cleanup_notices_a_dead_card(monkeypatch):
+    def recover(message):
+        def zeros(*_, **__):
+            raise RuntimeError(message)
+        monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(zeros = zeros, cuda = SimpleNamespace(
+            empty_cache = lambda: None, is_initialized = lambda: True)))
+        golem_exl3.Engine().recover()
+
+    recover("HIP out of memory")
+    with pytest.raises(RuntimeError, match = "HIP error"):
+        recover("HIP error")
+
+
+def test_a_shortage_in_a_load_is_not_fatal():
+    e = RuntimeError("HIP out of memory")
+    with pytest.raises(RuntimeError) as raised:
+        golem_exl3.Engine().load_failed(None, None, e)
+    assert raised.value is e
+
+
+def test_abandoned_jobs_leave_the_generator():
+    generator = Generator(OutOfMemoryError("x"))
+    engine = running_engine(generator)
+    generator.pending_jobs = [engine.running[1].job]
+    generator.pagetable.reset_page_table = lambda: setattr(generator.pagetable, "access_serial", 0)
+    advance(engine)
+    assert generator.active_jobs == generator.pending_jobs == []
+    assert (generator.pagetable.access_serial, generator.pagetable.last_defrag_serial) == (7, 7)
+
+
+def test_a_finished_request_carries_its_models_tiers(monkeypatch):
+    ended = dict(text(0), eos = True, eos_reason = "end_filter", new_tokens = 3)
+    engine, out = running_engine(Generator([ended])), []
+    engine.running[0].model = "m"
+    monkeypatch.setattr(engine, "tiers", lambda model: f"tiers of {model}")
+    engine.advance(lambda **event: out.append(event))
+    assert out[1]["tiers"] == "tiers of m"
 
 
 def test_only_pinned_pages_count_as_locked():

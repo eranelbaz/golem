@@ -9,6 +9,7 @@ EXL3_CHECK_SOAK=<seconds> adds a soak run at the end; it needs several hours for
 """
 import contextlib
 import glob
+import http.client
 import json
 import os
 import re
@@ -344,12 +345,12 @@ def usage_now(golem):
 
 def mixed_round(golem, n, unload):
     """What a busy server sees: two requests, a tool call beside an answer, a disconnect, a prompt that is too long"""
-    answer = Answer()
+    answer, start = Answer(), time.time()
     ask(f"Round {n}.\n{TEXT[n * 997 % 40_000 :][:40_000]}", max_tokens = 16)
     choice, _, _ = ask("What is the weather in Paris?", max_tokens = 600, tools = WEATHER, tool_choice = "required")
     calls = choice["message"].get("tool_calls") or []
     check(any("Paris" in c["function"]["arguments"] for c in calls), f"round {n}: a tool call beside an answer: {calls}")
-    check(answer.times and not answer.ended, f"round {n}: the answer ran beside the others")
+    check(answer.pieces(start, time.time()) >= 20 and not answer.ended, f"round {n}: the answer ran beside the others")
     answer.response.close()
     try:
         ask("word " * 40_000)
@@ -366,8 +367,11 @@ def mixed_round(golem, n, unload):
 def soak(golem, seconds, unload):
     end, seen = time.time() + seconds, []
     while time.time() < end and not failures:
-        mixed_round(golem, len(seen), unload)
-        seen.append(usage_now(golem))
+        try:
+            mixed_round(golem, len(seen), unload)
+            seen.append(usage_now(golem))
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            check(False, f"round {len(seen)}: {type(e).__name__}: {e}")
     seen = seen[5:]                                         # pools and kernel caches fill first
     check(len(seen) >= 20, f"{len(seen)} rounds")
     if len(seen) < 20:

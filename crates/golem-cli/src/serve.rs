@@ -670,6 +670,20 @@ pub fn serve(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // A load cannot be stopped from outside: a signal ends the process, and the
+    // kernel frees the card. The registry drops the entry of a dead PID.
+    let early = {
+        let _rt = rt.enter();
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        rt.spawn(async move {
+            let code = tokio::select! {
+                _ = term.recv() => 143,
+                _ = int.recv() => 130,
+            };
+            crate::sys::exit_now(code);
+        })
+    };
     // Installed before the worker exists so a failure here leaks nothing.
     let (mut term, mut int) = {
         let _rt = rt.enter();
@@ -692,20 +706,6 @@ pub fn serve(
     let model_limits: Vec<(u32, u32)> =
         models.iter().map(|(_, c)| (c.n_ctx, c.n_predict)).collect();
     let names = models.iter().map(|(n, _)| n.clone()).collect();
-    // A load cannot be stopped from outside: a signal ends the process, and the
-    // kernel frees the card. The registry drops the entry of a dead PID.
-    let early = {
-        let _rt = rt.enter();
-        let mut term = signal(SignalKind::terminate())?;
-        let mut int = signal(SignalKind::interrupt())?;
-        rt.spawn(async move {
-            let code = tokio::select! {
-                _ = term.recv() => 143,
-                _ = int.recv() => 130,
-            };
-            crate::sys::exit_now(code);
-        })
-    };
     let (r, g, total) = (
         reg.clone(),
         guard.clone(),

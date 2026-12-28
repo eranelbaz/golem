@@ -22,7 +22,7 @@ async fn stream_with_usage_matches_golden() {
 async fn client_disconnect_cancels_slot() {
     let logs = test_support::capture_logs();
     test_support::drop_after_first_frame(
-        r#"{"model":"tiny-moe","messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"stream":true}"#,
+        r#"{"model":"tiny-moe","messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"temperature":0,"stream":true}"#,
     )
     .await;
     assert!(logs.wait_for("cancel: sequence removed", Duration::from_secs(10)));

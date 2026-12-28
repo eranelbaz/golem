@@ -263,18 +263,20 @@ impl HealthState {
         self.errors[code_index(code)].fetch_add(1, Ordering::Relaxed);
     }
 
-    fn mark_progress(&self) {
+    pub(crate) fn mark_progress(&self) {
         self.last_progress
             .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// A job is active and no decode progressed for [`STALL_MS`].
+    /// A job is active or waiting (also for a load or unload) and no decode
+    /// progressed for [`STALL_MS`].
     pub fn stalled(&self) -> bool {
         self.stalled_at(self.epoch.elapsed().as_millis() as u64)
     }
 
     fn stalled_at(&self, now_ms: u64) -> bool {
-        self.busy() && now_ms.saturating_sub(self.last_progress.load(Ordering::Relaxed)) > STALL_MS
+        self.pending()
+            && now_ms.saturating_sub(self.last_progress.load(Ordering::Relaxed)) > STALL_MS
     }
 
     /// Jobs on the worker.
@@ -1889,6 +1891,9 @@ mod tests {
     fn stalled_only_with_an_active_job_past_the_bound() {
         let h = HealthState::new();
         assert!(!h.stalled_at(STALL_MS + 1), "idle is never stalled");
+        h.queued.store(1, Ordering::SeqCst);
+        assert!(h.stalled_at(STALL_MS + 1), "waiting for a hung unload");
+        h.queued.store(0, Ordering::SeqCst);
         h.publish_in_flight(std::iter::once(Arc::new(AtomicBool::new(false))));
         assert!(!h.stalled_at(STALL_MS));
         assert!(h.stalled_at(STALL_MS + 1));

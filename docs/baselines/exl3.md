@@ -1,10 +1,10 @@
 # #254: exl3 mode, two requests at once
 
-Machine: 93 GiB RAM, 24 GiB VRAM (gfx1100), ROCm 10.0 from the exl3 environment. Model: GLM-5.3-Flash EXL3 2.5bpw, 42 MoE layers × 288 experts, `ram_experts_gib = 40`. The desktop holds 1.3 GiB of the card.
+Machine: 93 GiB RAM, 24 GiB VRAM (gfx1100), ROCm 10.0 from the exl3 environment. Model: GLM-5.3-Flash EXL3 2.5bpw, 42 MoE layers × 288 experts, `ram_experts_gib = 40`. The desktop holds 1.3 GiB of the card, unless noted. Engine steps, pauses and memory below come from a one-off script that is not in the repo.
 
 ## An answer beside a long prompt
 
-`scripts/exl3-serve-check.py`, `ctx` 32768, `parallel = 2`, `vram_reserve_gib = 4`: 24 experts per layer in VRAM. One run in each order (`EXL3_CHECK_ORDER`), one sample per cell. The prompt has 24,802 tokens. Only the first leg after a load is cold: cold "alone" is from the default order, cold "beside" from `beside-first`. The page cache was not dropped between loads. A piece is about one token.
+`scripts/exl3-serve-check.py`, `ctx` 32768, `parallel = 2`, `vram_reserve_gib = 4`: 24 experts per layer in VRAM. One run in each order (`EXL3_CHECK_ORDER`): one sample per cold cell, three per warm cell. The prompt has 24,802 tokens. Only the first leg after a load is cold: cold "alone" is from the default order, cold "beside" from `beside-first`. The page cache was not dropped between loads. A piece is about one token.
 
 | `prefill_stream` | prompt tokens per step beside an answer | | alone, pieces/s | beside the prompt, pieces/s | worst gap | prompt load |
 |---|---|---|---|---|---|---|
@@ -25,8 +25,8 @@ One `iterate()` call, `prefill_stream = true`, `ctx` 32768, cold prompts of abou
 
 | | median step with a chunk | longest | prompt load |
 |---|---|---|---|
-| `parallel = 1`, one prompt | 8.9 s | 11.7 s | 146 s |
-| `parallel = 2`, two prompts together | 17.8 s | 20.1 s | 283 s |
+| `parallel = 1`, one prompt | 8.9 s | 11.7 s | 142 s |
+| `parallel = 2`, two prompts together | 17.8 s | 20.1 s | 278 s |
 
 A cancel waits for the running step, so this sets `CLOSE_DEADLINE` (30 s). With four prompts loading at once a step would take about 36 s, longer than that. `golem stop --now` during the two prompts: both clients got `golem_busy`, and the stop took 6.6 s.
 
@@ -54,8 +54,9 @@ The soak of `scripts/exl3-serve-check.py` (`ctx` 32768, `parallel = 2`, `prefill
 | answers, tool calls, refusals | all correct | all correct |
 | RAM (RSS) | 46.5–46.8 GiB after warming up | 45.1 → 45.5 GiB |
 | VRAM | 18.7 GiB for 5 h, then +0.36 GiB in three equal steps within 25 minutes, then flat for 1.5 h | golem's own after an unload: 2,089 → 2,302 MiB, about 7 MiB per unload, not levelling off |
-| end | kernel crash | passed |
+| end | kernel crash; VRAM growth of 0.38 GiB is above the check's limit of 0.2 | passed on the third run |
 
 1. The first phase did not finish: Linux 7.3.9 hit a NULL pointer in `bio_iov_iter_get_pages`, called by a direct read of an expert from btrfs. The read never returned, so golem stopped answering and its stop took the full 120 s.
-2. The second phase passed its check of loaded VRAM only because the growth cost one expert per layer (26 → 25) on the way.
-3. The causes of both kinds of VRAM growth are unknown. About 1.7 GiB of what stays after an unload is driver memory, more than the 1.5 GiB that `DRIVER` in `engine/golem_exl3.py` allows; the difference comes out of `vram_reserve_gib`.
+2. The first run of the second phase failed the limit of 1.5 GiB left after an unload, since raised to 2.5. The second failed when a desktop session started.
+3. In the third run other programs held 0.6–0.75 GiB. They took 0.12 GiB more on the way, so later loads got 25 experts per layer instead of 26. The check of loaded VRAM does not see what stays after an unload.
+4. The causes of both kinds of VRAM growth are unknown. About 1.7 GiB of what stays after an unload is driver memory, more than the 1.5 GiB that `DRIVER` in `engine/golem_exl3.py` allows; the difference comes out of `vram_reserve_gib`.
