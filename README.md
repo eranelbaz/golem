@@ -12,9 +12,9 @@ Supported models:
 
 | Model | GGUF `general.architecture` | GGUF | EXL3 |
 |---|---|---|---|
-| GLM-5.3-Flash | `glm5next` / `glm5-next` | [UD-IQ3_XXS](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF), measured | [2.5bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw), measured |
-| DeepSeek-V4.1-Flash | `deepseek41` | [1017 UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF), measured | not yet ([#256](https://github.com/eranelbaz/golem/issues/256)) |
-| Qwen4-35B-A3B | `qwen4exp` | [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), measured | [v3 24GB (4.0bpw)](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB), tested |
+| GLM-5.3-Flash | `glm5next` / `glm5-next` | [UD-IQ3_XXS](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | [2.5bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) |
+| DeepSeek-V4.1-Flash | `deepseek41` | [1017 UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | not yet ([#256](https://github.com/eranelbaz/golem/issues/256)) |
+| Qwen4-35B-A3B | `qwen4exp` | [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | [v3 24GB (4.0bpw)](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) |
 | GLM-4.7-Flash | `deepseek2` | [experimental](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | not tested |
 | Qwen3.6-35B-A3B | `qwen35moe` | [experimental](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | not tested |
 
