@@ -402,6 +402,9 @@ impl EngineArgs {
             prefill_gate: l.get(self.prefill_gate, "prefill_gate", d.prefill_gate)?,
             snapshot_ram_bytes: snapshot_ram_gib.map(|g| (g * (1u64 << 30) as f64) as u64),
             full_verify: l.get(flag(self.full_verify), "full_verify", false)?,
+            engram_dir: l
+                .opt(None::<PathBuf>, "engram_dir")?
+                .map(|p| crate::config::expand_tilde(p, l.env)),
             decode_cpuset,
             io_cpuset,
             pin_auto: pin == Pin::Auto,

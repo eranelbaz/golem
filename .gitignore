@@ -24,11 +24,10 @@ vendor/llama.cpp/build/
 __pycache__/
 *.pyc
 
-# docs/ carries the tech design, baselines and procedures; plans and the
-# product spec stay local
+# docs/ carries the tech design and procedures; plans and the product spec
+# stay local
 docs/*
 !docs/tech-design.md
-!docs/baselines/
 !docs/procedures/
 
 # Split substrate build trees (Task 7)

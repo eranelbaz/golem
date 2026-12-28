@@ -17,10 +17,10 @@ from dataclasses import dataclass, replace
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
-# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 131072 and 15,350
-DRIVER = 3 * GIB // 2           # driver memory PyTorch does not count: 1.41 GiB measured
-WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk: at most 1.83 GiB measured
-HOST = 4 * GIB                  # RAM of the process besides pool and saved state: 3.5 GiB measured
+# Sized with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 131072 and 15,350
+DRIVER = 3 * GIB // 2           # driver memory PyTorch does not count
+WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk
+HOST = 4 * GIB                  # RAM of the process besides pool and saved state
 RAM_HEADROOM = 4 * GIB          # as golem's GGUF RAM rule
 PENALTY_TOKENS = 64             # generated tokens the penalties look at, as golem's GGUF sampler
 GRAMMAR_ITEMS = 500_000         # llguidance's default of 50,000 is too low for golem's tool-call grammars
@@ -68,6 +68,7 @@ class Weights:
     experts: int
     layers: int                 # with experts
     count: int                  # experts per layer
+    largest: int                # bytes of one expert
 
     def times(self, parallel):
         """The same model holding `parallel` conversations"""
@@ -165,15 +166,15 @@ def expert_room(total, others, reserve, loaded, weights, ctx, chunk):
 
 
 def slot_size(weights):
-    """At least the fork's slot: one expert, padded to 256 bytes"""
-    return (weights.experts // (weights.layers * weights.count) + 511) // 256 * 256
+    """At least the fork's slot: the largest expert, padded to 256 bytes"""
+    return (weights.largest + 511) // 256 * 256
 
 
 def experts_per_layer(room, weights, wanted, frac):
     """(device_cache_experts to run with, why it is not the wanted number)"""
     size = weights.layers * slot_size(weights)
     fits = max(0, min(weights.count, room // size))
-    least = min(weights.count, -(-2 * weights.count // weights.layers))     # the fork's minimum, over all layers
+    least = min(weights.count, -(-weights.count // weights.layers))     # the fork's minimum, over all layers
     share = fits if wanted else max(0, min(weights.count, int(room * frac) // size))
     if share < least:
         raise ValueError(f"at most {share} experts per layer fit in the free VRAM less vram_reserve_gib, "
@@ -185,10 +186,19 @@ def experts_per_layer(room, weights, wanted, frac):
     return min(wanted, fits), f"only {fits} fit" if fits < min(wanted, weights.count) else None
 
 
+def ram_slot(weights):
+    """The fork's slot in RAM: whole pages around the largest expert"""
+    return (weights.largest + 2 * 4096 - 1) // 4096 * 4096
+
+
 def whole_pool(weights):
-    """RAM that holds every expert: the fork's slots are whole pages, and 32 of them are for staging"""
-    experts = weights.layers * weights.count
-    return (experts + 32) * ((weights.experts // experts + 2 * 4096 - 1) // 4096 * 4096)
+    """RAM that holds every expert, and the fork's 32 staging slots"""
+    return (weights.layers * weights.count + 32) * ram_slot(weights)
+
+
+def least_pool(weights):
+    """The fork's minimum: the staging slots and 64 experts, the most one decode call takes"""
+    return (32 + 64) * ram_slot(weights)
 
 
 def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
@@ -252,6 +262,21 @@ def cache_options(types, one_type):
     return dict(k_bits = CACHE_BITS[k], v_bits = CACHE_BITS[v])
 
 
+def one_type(config):
+    """MLA and DeepSeek-V4 store K and V as one"""
+    return getattr(config, "kv_lora_rank", None) is not None or getattr(config, "compress_ratios", None) is not None
+
+
+def add_engram(stc, extra):
+    """Takes only the Engram rows from DeepSeek's own shards. Their other tensors repeat names of the EXL3 folder,
+    or would rescale its weights"""
+    for key, filename in extra.tensor_file_map.items():
+        if ".engram.embed." in key:
+            stc.tensor_file_map[key] = filename
+            stc.file_headers[filename] = extra.file_headers[filename]
+            stc.handles[filename] = None
+
+
 def finish(result, stop):
     """(finish, completion tokens, index of the stop string) of the generator's last result"""
     reason, tokens = result["eos_reason"], result["new_tokens"]
@@ -269,15 +294,20 @@ def weigh(config, model, cache, parallel):
     sizes = {key: config.stc.get_tensor_size(key)
              for module in model.modules for key in config.stc.list_tensors(module.key) if not key.startswith(host)}
     experts = {key: size for key, size in sizes.items() if ".experts." in key}
-    names = {tuple(key.split(".experts.")) for key in experts}
+    per_expert = {}
+    for key, size in experts.items():
+        layer, rest = key.split(".experts.")
+        name = layer, rest.split(".")[0]
+        per_expert[name] = per_expert.get(name, 0) + size
     recurrent = int(sum(layer.storage_size() for layer in cache.recurrent_layers.values())) // parallel
     return Weights(
         other = sum(sizes.values()) - sum(experts.values()),
         state = int(sum(layer.storage_size() for layer in cache.layers.values())) // parallel + recurrent,
         recurrent = recurrent,
         experts = sum(experts.values()),
-        layers = len({layer for layer, _ in names}),
-        count = len({rest.split(".")[0] for _, rest in names}))
+        layers = len({layer for layer, _ in per_expert}),
+        count = len({expert for _, expert in per_expert}),
+        largest = max(per_expert.values(), default = 0))
 
 
 def hide_control_tokens(tokenizer):
@@ -436,6 +466,14 @@ def lark(grammar):
     return "%llguidance {}\n" + "\n".join(filter(None, lines)) + "\n"
 
 
+def trigger_at(ids, added):
+    """Which token of the trigger text starts the grammar: its only one, or its only added one (｜DSML｜)"""
+    marks = [0] if len(ids) == 1 else [i for i, token in enumerate(ids) if token in added]
+    if len(marks) != 1:
+        raise Refused("tool calls: the trigger is not one token of this model")
+    return marks[0]
+
+
 def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
     """Constrains sampling to golem's tool-call grammar: from the `trigger` tag on, or from the start when there is
     none, after `prefix`, which the prompt already holds"""
@@ -444,8 +482,12 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
     from exllamav3.generator.filter import Filter
     from llguidance import LLMatcher, LLParserLimits
     first = tokenizer.encode(trigger.strip() or prefix, encode_special_tokens = True)[0].tolist()
-    if trigger and len(first) != 1:
-        raise Refused(f"tool calls: {trigger!r} is not one token of this model")
+    at = trigger_at(first, tokenizer.tokenizer.get_added_tokens_decoder()) if trigger else 0
+    if trigger:
+        # The grammar holds the text before the token too. An added token alone, as ｜DSML｜, also turns up in prose:
+        # the token after it has to follow
+        first = first[: at + 2]
+        at = len(first) - 1
     limits = LLParserLimits(max_items_in_row = GRAMMAR_ITEMS, step_max_items = GRAMMAR_ITEMS)
     matcher = LLMatcher(vocabulary, lark(grammar), limits = limits)
     mask = np.empty(((vocabulary.vocab_size + 31) // 32,), dtype = np.int32)
@@ -456,6 +498,14 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
         def check(self):
             if self.failed is None and matcher.is_error():
                 self.failed = f"tool-call grammar: {matcher.get_error().splitlines()[0]}"
+
+        def feed(self, token):
+            # only the added token before it: the tokenizer merges `<` with the text before, as `.<`
+            alone = at and [t for _, t in self._journal[-1:]] != first[at - 1 : at]
+            if not self.is_active and token == self.trigger_token and alone:
+                self._journal.append((0, token))            # FJ_PASS
+                return False
+            return super().feed(token)
 
         def reset(self):
             matcher.reset()
@@ -478,7 +528,7 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
         def is_completed(self):
             return self.failed is None and matcher.is_stopped()     # a failed matcher counts as stopped too
 
-    result = ToolCalls(tokenizer, first[0] if trigger else None, None, True)
+    result = ToolCalls(tokenizer, first[at] if trigger else None, None, True)
     result.check()
     result.reset()
     if result.failed:
@@ -513,7 +563,7 @@ class Engine:
         self.generator = None           # of the running requests: golem drains before it switches models
         self.debris = []                # (model, config) of failed loads
 
-    def load(self, model, path, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+    def load(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
              cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others):
         """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
         as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
@@ -525,7 +575,10 @@ class Engine:
         if not 0 < vram_experts_frac <= 1:
             raise ValueError(f"vram_experts_frac {vram_experts_frac} outside (0, 1]")
         config = Config.from_directory(path)
-        options = cache_options(cache_types, getattr(config, "kv_lora_rank", None) is not None)
+        if engram_dir:
+            from exllamav3.loader.safetensors import SafetensorsCollection
+            add_engram(config.stc, SafetensorsCollection(engram_dir))
+        options = cache_options(cache_types, one_type(config))
         if options:
             options["layer_type"] = CacheLayer_quant
         config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
@@ -558,6 +611,9 @@ class Engine:
             free, lockable_ram(), whole_pool(weights) if streamed else 0,
             ram_experts_gib, snapshot_ram, held.state, overcommit)
         notes += short
+        if streamed and pool < least_pool(weights):
+            raise ValueError(f"an expert pool of {pool / GIB:.0f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
+                             "needs: raise ram_experts_gib or free RAM")
         pages, checkpoints = split_snapshots(snapshots, held)
         params = config.infer_params
         params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0

@@ -499,6 +499,18 @@ mod tests {
     }
 
     #[test]
+    fn a_model_names_its_engram_folder() {
+        let base = layers(
+            "engram",
+            "[models.a]\npath = \"{0}/a\"\nengram_dir = \"{0}/engram\"\n[models.b]\npath = \"{0}/b\"\n",
+        );
+        let p = resolve(&parse(&["serve"]), &base).unwrap();
+        let dirs: Vec<_> = p.models.iter().map(|(_, c)| c.engram_dir.clone()).collect();
+        let a = p.models[0].1.model_path.with_file_name("engram");
+        assert_eq!(dirs, [Some(a), None]);
+    }
+
+    #[test]
     fn models_take_their_settings_from_golem_toml() {
         let base = layers(
             "settings",

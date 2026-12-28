@@ -2,10 +2,12 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import os
+import re
 import time
 import weakref
 import numpy as np
 import torch
+import torch.nn.functional as F
 from .block_sparse_mlp_cpu import cpu_budget
 from .linear import Linear
 from .moe_batch_recon import RECON_FOLDED
@@ -69,6 +71,15 @@ def _close_files(fds: dict):
         os.close(fd)
 
 
+def guess(cfg, router_type: str, y: torch.Tensor, k: int) -> torch.Tensor:
+    """The experts a layer will probably select for `y`. A wrong guess only costs reads"""
+    logits = torch.matmul(y.to(cfg.gate_tensor.dtype), cfg.gate_tensor).float()
+    scores = F.softplus(logits).sqrt() if router_type.startswith("sqrtsp") else logits.sigmoid()
+    if cfg.e_score_correction_bias is not None:
+        scores = scores + cfg.e_score_correction_bias
+    return scores.topk(k, dim = -1).indices
+
+
 class ExpertStream:
 
     def __init__(self, module, device, vram_bytes: int, ram_bytes: int):
@@ -86,10 +97,11 @@ class ExpertStream:
         self.close_files = weakref.finalize(self, _close_files, self.fds)
         self.predict = os.environ.get("EXL3_MOE_STREAM_PREDICT", "1") != "0"
 
-        _, _, self.span, self.layout = self._locate(module, 0)
+        self.spans, self.layouts, self.slots = [], [], {}
+        self.span = self._largest_span(self._keys(module, 0))
         self.stride = (self.span + 255) // 256 * 256
         self.num_slots = vram_bytes // self.stride
-        assert self.num_slots >= 2 * self.num_experts, "expert stream: VRAM budget below two layers of experts"
+        assert self.num_slots >= self.num_experts, "expert stream: VRAM budget below one layer of experts"
         self.vram = torch.empty(self.num_slots * self.stride, dtype = torch.uint8, device = self.device)
 
         self.ram_stride = (self.span + 2 * ALIGN - 1) // ALIGN * ALIGN
@@ -106,7 +118,6 @@ class ExpertStream:
         self.copy_stream = torch.cuda.Stream(self.device)
         self.readers = ThreadPoolExecutor(16, thread_name_prefix = "expert-read")
         self._reset()
-        self.gates, self.ups, self.downs = self._slot_linears(module)
         self.reset_stats()
 
 
@@ -132,34 +143,48 @@ class ExpertStream:
                           predicted = 0, predicted_used = 0, ids_s = 0.0, load_s = 0.0, prefetch_s = 0.0)
 
 
-    def _locate(self, module, idx: int):
+    @staticmethod
+    def _keys(module, idx: int):
+        return module.gates[idx].key, module.ups[idx].key, module.downs[idx].key
+
+
+    def _largest_span(self, keys) -> int:
+        """Over the loaded model's layers only: a draft head's experts are never streamed"""
+        spans = []
+        for i in range(self.config.num_hidden_layers):
+            layer = [re.sub(r"\blayers\.\d+\.", f"layers.{i}.", key) for key in keys]
+            if self.stc.has_tensor(f"{layer[0]}.trellis"):
+                spans.append(self._locate(layer)[2])
+        return max(spans)
+
+
+    def _locate(self, keys):
         """File, offset and size of one expert, and where each of its tensors lies inside that span"""
         parts = []
-        for name, linear in (("gate", module.gates[idx]), ("up", module.ups[idx]), ("down", module.downs[idx])):
-            assert self.stc.has_tensor(f"{linear.key}.mul1"), \
-                f"expert stream: {linear.key} does not use the mul1 codebook"
-            assert not self.stc.has_tensor(f"{linear.key}.bias"), f"expert stream: {linear.key} has a bias"
+        for name, key in zip(("gate", "up", "down"), keys):
+            assert self.stc.has_tensor(f"{key}.mul1"), f"expert stream: {key} does not use the mul1 codebook"
+            assert not self.stc.has_tensor(f"{key}.bias"), f"expert stream: {key} has a bias"
             for sub in SUBKEYS:
-                key = f"{linear.key}.{sub}"
-                stc = self.stc.find_stc(key)
-                filename = stc.tensor_file_map[key]
+                full = f"{key}.{sub}"
+                stc = self.stc.find_stc(full)
+                filename = stc.tensor_file_map[full]
                 header = stc.file_headers[filename]
-                beg, end = header[key]["data_offsets"]
-                parts.append((filename, header["_header_offset"] + beg, end - beg, name, sub, tuple(header[key]["shape"])))
+                beg, end = header[full]["data_offsets"]
+                parts.append((filename, header["_header_offset"] + beg, end - beg, name, sub, tuple(header[full]["shape"])))
         filename = parts[0][0]
         start = min(p[1] for p in parts)
         span = max(p[1] + p[2] for p in parts) - start
-        assert all(p[0] == filename for p in parts), f"{module.key}: expert {idx} is split across files"
+        assert all(p[0] == filename for p in parts), f"expert stream: {keys[0]} is split across files"
         return filename, start, span, tuple((p[3], p[4], p[1] - start, p[2], p[5]) for p in parts)
 
 
-    def _slot_linears(self, module):
+    def _slot_linears(self, module, layout):
         mul1 = self.stc.get_codebook_marker(module.ups[0].key + ".mul1", codebook_mul1_mult)
         experts = {"gate": module.gates[0], "up": module.ups[0], "down": module.downs[0]}
         out = {name: [] for name in experts}
         for slot in range(self.num_slots):
             tensors = {}
-            for name, sub, offset, nbytes, shape in self.layout:
+            for name, sub, offset, nbytes, shape in layout:
                 beg = slot * self.stride + offset
                 dtype = torch.int16 if sub == "trellis" else torch.half
                 tensors[name, sub] = self.vram[beg : beg + nbytes].view(dtype).view(shape)
@@ -190,21 +215,27 @@ class ExpertStream:
         if module in self.layers:
             layer = self.layers.index(module)
         else:
-            where = []
+            where, shape = [], None
             for idx in range(self.num_experts):
-                filename, start, span, layout = self._locate(module, idx)
-                assert (span, layout) == (self.span, self.layout), f"{module.key}: expert {idx} differs in layout"
+                filename, start, span, layout = self._locate(self._keys(module, idx))
+                shape = shape or (span, layout)
+                assert (span, layout) == shape, f"{module.key}: expert {idx} differs in layout"
                 if filename not in self.fds:
                     self.fds[filename] = os.open(filename, os.O_RDONLY | os.O_DIRECT)
                 where.append((self.fds[filename], start))
+            assert span <= self.span, f"{module.key}: experts larger than the slots"
+            if layout not in self.slots:
+                self.slots[layout] = self._slot_linears(module, layout)
             layer = len(self.layers)
             self.layers.append(module)
             self.where.append(where)
+            self.spans.append(span)
+            self.layouts.append(layout)
             self.saved.append((module.gates, module.ups, module.downs, module.modules,
                                module.num_local_experts, module.routing_first, module.routing_last))
         experts = {id(m) for m in module.gates + module.ups + module.downs}
         module.modules = [m for m in module.modules if id(m) not in experts]
-        module.gates, module.ups, module.downs = self.gates, self.ups, self.downs
+        module.gates, module.ups, module.downs = self.slots[self.layouts[layer]]
         module.num_local_experts = self.num_slots
         module.routing_first, module.routing_last = 0, self.num_experts     # no offset, no range mask
         self.num_loaded += 1
@@ -228,7 +259,8 @@ class ExpertStream:
         del self.ram
         self.ram_view.release()
         self.arena.close()                                          # waits for queued copies and compute
-        del self.vram, self.gates, self.ups, self.downs
+        self.slots.clear()
+        del self.vram
 
 
     def _locate_id(self, gid: int):
@@ -250,7 +282,7 @@ class ExpertStream:
         fd, start = self._locate_id(gid)
         head = start % ALIGN
         base = ram_slot * self.ram_stride
-        want, got = head + self.span, 0
+        want, got = head + self.spans[gid // self.num_experts], 0
         size = (want + ALIGN - 1) // ALIGN * ALIGN
         while got < want:
             n = os.preadv(fd, [self.ram_view[base + got : base + size]], start - head + got)
@@ -307,7 +339,8 @@ class ExpertStream:
         slot = self.free_slots.pop() if self.free_slots else self.slot_of.popitem(last = False)[1]
         src = ram_slot * self.ram_stride + self._locate_id(gid)[1] % ALIGN
         dst = slot * self.stride
-        self.vram[dst : dst + self.span].copy_(self.ram[src : src + self.span], non_blocking = True)
+        span = self.spans[gid // self.num_experts]
+        self.vram[dst : dst + span].copy_(self.ram[src : src + span], non_blocking = True)
         event = self.copy_stream.record_event()
         self.slot_event[slot] = event
         self.ram_event[ram_slot] = event
@@ -359,10 +392,8 @@ class ExpertStream:
             cfg = self.layers[layer + 1].routing_cfg                # None if that layer is unloaded
         predict = cfg is not None
         if cfg is not None:
-            scores = torch.matmul(y.to(cfg.gate_tensor.dtype), cfg.gate_tensor).float().sigmoid()
-            if cfg.e_score_correction_bias is not None:
-                scores = scores + cfg.e_score_correction_bias
-            flat = torch.cat((flat, scores.topk(num_ids, dim = -1).indices.reshape(-1)))
+            router = self.layers[layer + 1].router_type
+            flat = torch.cat((flat, guess(cfg, router, y, num_ids).reshape(-1)))
         ids = flat.cpu().numpy()
         t1 = time.perf_counter()
         if self.dirty:                                              # an earlier call was interrupted

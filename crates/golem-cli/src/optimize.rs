@@ -45,10 +45,8 @@ const PROMPTS: [&str; 2] = [
 const PREFILL_WORDS: u32 = 3000;
 /// Warm long-prompt prefill runs (median).
 const PREFILL_RUNS: usize = 3;
-/// VRAM a prefill-ubatch candidate must leave unplanned on the whole card:
-/// the smallest headroom that has run reliably on the target (GLM-5.3-Flash
-/// UD-IQ3_XXS, ctx 262144, K = 8: ubatch 512 plans 1.28 GiB and runs,
-/// 1024 plans 0.15 GiB and OOMed with the desktop holding ≈ 1.4 GiB).
+/// VRAM a prefill-ubatch candidate must leave unplanned on the whole card, so
+/// that other GPU clients (the desktop) do not push it into OOM.
 const MIN_UBATCH_HEADROOM: u64 = 1200 << 20;
 
 /// Arguments of the `optimize` subcommand.

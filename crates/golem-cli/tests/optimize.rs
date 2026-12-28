@@ -682,7 +682,7 @@ fn optimize_on_fixture_with_budget_below_one_expert_tensor() {
 
 /// HW leg (#81 Step 4): the real sweep on GLM-5.3-Flash. Opt-in only:
 /// `GOLEM_HW=1 GOLEM_HW_MODEL=<shard 1> cargo nextest run --run-ignored
-/// only -E 'test(optimize_real_model)'`; results → docs/baselines/m4.9-optimize.md.
+/// only -E 'test(optimize_real_model)'`; results → PR description.
 #[test]
 #[ignore = "HW: loads the real model; needs GOLEM_HW=1 and GOLEM_HW_MODEL"]
 fn optimize_real_model() {

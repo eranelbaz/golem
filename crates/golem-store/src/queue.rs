@@ -168,10 +168,8 @@ pub fn recycle<T, U>(mut v: Vec<T>) -> Vec<U> {
     v.into_iter().filter_map(|_| None).collect()
 }
 
-/// Derived reader threads per drive when unset (D-12). Two: GLM-5.3-Flash
-/// UD-IQ3_XXS decode at a 63 GiB pool, 128 tokens, both drives, A/B in both
-/// orders: 6.55–6.65 tok/s at 1 vs 6.74–6.77 at 2, cold and warm; 3
-/// regresses in `read_bench`.
+/// Derived reader threads per drive when unset (D-12). Two: decode is faster
+/// than at 1, and 3 regresses in `read_bench`.
 pub const DEFAULT_IO_DEPTH: usize = 2;
 
 /// The derived reader threads per drive for a configured depth: 0 →
@@ -2692,8 +2690,8 @@ mod tests {
     /// Pop cost of the shared drain list (§5.2) under the worst scan: replica
     /// 0 Degraded, so every job is exclusive to drive 1 and drive-0 workers
     /// scan past all of it. One layer's misses = 288 experts × 3 planes = 864
-    /// chunks; one UD-IQ3_XXS plane ≈ 4–6 MB at ~3 GB/s ≈ 1.5 ms per read, so
-    /// per-drive queues are warranted only above 5 % of that = 75 µs/pop.
+    /// chunks. Per-drive queues are warranted only above the 75 µs/pop budget
+    /// (5 % of one plane read).
     #[test]
     #[ignore = "pop-cost bench; GOLEM_POP_BENCH=1 --ignored --nocapture"]
     fn pop_cost_with_one_replica_degraded() {

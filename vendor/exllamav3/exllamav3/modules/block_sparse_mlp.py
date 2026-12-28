@@ -1378,6 +1378,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         in which case both run as one call (BC_BlockSparseMLP.run_bszN_routed). Decided at first use, when the
         router's weights have arrived; the CPU offload state, which can change later, is checked per call"""
         ok = (
+            self.expert_stream is None and
             self.bc is not None and self.is_quantized and not self.config.infer_params.no_reconstruct and
             self.routing_gate is not None and self.router_type in ("dots", "std", "std_bias") and
             self.router_pre_norm is None and self.routed_pre_norm is None and self.routed_post_norm is None and

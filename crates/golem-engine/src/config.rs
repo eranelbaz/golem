@@ -95,8 +95,7 @@ pub struct EngineConfig {
     pub cpu_expert_math: bool,
     /// Share of a layer's eligible slab misses sent to the CPU, in (0, 1].
     pub cpu_expert_frac: f32,
-    /// CPU expert math worker threads (8: measured sweet spot, ≈ 205 GB/s
-    /// cache-hot, DRAM-bound ≈ 60 GB/s).
+    /// CPU expert math worker threads (default 8).
     pub cpu_expert_threads: u32,
     /// Model manifest (§4.2) for the store-backed expert source: when set,
     /// the P3 slow path reads expert planes from the manifest's replica set
@@ -110,6 +109,8 @@ pub struct EngineConfig {
     /// Jinja chat template overriding the model's own (`None`: model
     /// metadata, else chatml).
     pub chat_template: Option<String>,
+    /// EXL3 mode: folder of the original shards that hold the Engram tables.
+    pub engram_dir: Option<PathBuf>,
     /// Routing-trace destination (§11 timing-CSV pattern): when set, every
     /// routing readback is appended to a preallocated per-step ring and
     /// flushed at turn end as `step\tphase\tlayer\tid,id,...` under a
@@ -121,8 +122,7 @@ pub struct EngineConfig {
     /// the RAM pool in the background; [`crate::session::Session::save_warm_state`]
     /// writes it. `None` (the default) starts cold and saves nothing.
     pub warm_state_dir: Option<PathBuf>,
-    /// P2 evict-first order (§6.2). The policy replay
-    /// (`docs/baselines/m3.7-policy-replay.md`) puts the decayed score
+    /// P2 evict-first order (§6.2). The policy replay puts the decayed score
     /// ahead of recency on real traces.
     pub vram_order: VramOrder,
     /// §6.5 next-layer prediction (P5): `Off` (the default) builds no
@@ -364,6 +364,7 @@ impl Default for EngineConfig {
             snapshot_ram_bytes: Some(0),
             model_facts: None,
             chat_template: None,
+            engram_dir: None,
             io_cpuset: None,
             decode_cpuset: None,
             pin_auto: false,

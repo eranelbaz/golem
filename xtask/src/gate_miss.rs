@@ -1,18 +1,12 @@
 //! Gate-weight vs miss-byte report over `# golem-routing-trace v2` files:
 //! what dropping decode misses whose normalized gate weight is below t would
-//! save in bytes and projected decode time (no quality term; KLD needs the
-//! engine). Projected tok/s assumes miss transfers are fully serialized on
-//! the critical path (an upper bound on the saving).
+//! save in bytes (no quality term; KLD needs the engine).
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::replay::{Geo, lead_of};
 
-/// §2.4 measured pinned PCIe rate.
-const PCIE_BPS: f64 = 27e9;
-/// §2.4 measured shared-queue disk rate at QD1.
-const DISK_BPS: f64 = 4.73e9;
 const THRESHOLDS: [f32; 7] = [0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,7 +107,7 @@ impl Items {
     }
 
     /// The report: weight by rank, then one row per threshold.
-    pub fn report(&self, base_tps: Option<f64>) -> String {
+    pub fn report(&self) -> String {
         let mut o = String::new();
         if self.steps == 0 || self.items.is_empty() {
             return "no decode items with a gate weight and tier (device-wait, --cpu-expert-math and batched decode record none)\n".into();
@@ -159,7 +153,6 @@ impl Items {
                 100.0 * nmiss as f64 / w.len() as f64
             );
         }
-        let secs = |ram: u64, disk: u64| ram as f64 / PCIE_BPS + disk as f64 / DISK_BPS;
         let bytes_of = |t: Tier, below: f32| -> u64 {
             self.items
                 .iter()
@@ -174,14 +167,13 @@ impl Items {
         let steps = self.steps.max(1) as f64;
         let _ = writeln!(
             o,
-            "\nMiss bytes per token: RAM {:.1} MB, disk {:.1} MB; serialized PCIe {PCIE_BPS:e} B/s + disk {DISK_BPS:e} B/s = {:.1} ms.\n",
+            "\nMiss bytes per token: RAM {:.1} MB, disk {:.1} MB.\n",
             ram as f64 / steps / 1e6,
-            disk as f64 / steps / 1e6,
-            secs(ram, disk) / steps * 1e3
+            disk as f64 / steps / 1e6
         );
         let _ = writeln!(
             o,
-            "| t | misses dropped % | miss bytes saved % | ms/token saved | projected tok/s |\n|---|---|---|---|---|"
+            "| t | misses dropped % | miss bytes saved % |\n|---|---|---|"
         );
         let nmiss = self.items.iter().filter(miss).count().max(1);
         for t in THRESHOLDS {
@@ -192,16 +184,9 @@ impl Items {
                 .filter(miss)
                 .filter(|i| i.weight < t)
                 .count();
-            let saved_ms = secs(r, d) / steps * 1e3;
-            let proj = base_tps.map_or("-".into(), |b| {
-                format!(
-                    "{:.2}",
-                    1.0 / (1.0 / b - saved_ms / 1e3).max(f64::MIN_POSITIVE)
-                )
-            });
             let _ = writeln!(
                 o,
-                "| {t} | {:.1} | {:.1} | {saved_ms:.2} | {proj} |",
+                "| {t} | {:.1} | {:.1} |",
                 100.0 * dropped as f64 / nmiss as f64,
                 100.0 * (r + d) as f64 / (ram + disk).max(1) as f64
             );
@@ -210,26 +195,17 @@ impl Items {
     }
 }
 
-/// `xtask gate-miss --model <shard-1.gguf> [--base-tps <tok/s>] <trace.tsv>...`
+/// `xtask gate-miss --model <shard-1.gguf> <trace.tsv>...`
 pub fn run(args: Vec<String>) {
     let die = |m: String| -> ! {
         eprintln!("gate-miss: {m}");
         std::process::exit(2);
     };
-    let (mut model, mut base, mut paths) = (None, None, Vec::new());
+    let (mut model, mut paths) = (None, Vec::new());
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--model" => model = it.next(),
-            "--base-tps" => {
-                let v = it.next().unwrap_or_default();
-                base = Some(
-                    v.parse::<f64>()
-                        .ok()
-                        .filter(|b| *b > 0.0)
-                        .unwrap_or_else(|| die(format!("--base-tps {v:?}: want tok/s > 0"))),
-                );
-            }
             f if f.starts_with("--") => die(format!("unknown flag {f}")),
             _ => paths.push(a),
         }
@@ -247,7 +223,7 @@ pub fn run(args: Vec<String>) {
             .parse(p, &text, lead, &geo.unit)
             .unwrap_or_else(|e| die(e));
     }
-    print!("{}", items.report(base));
+    print!("{}", items.report());
 }
 
 #[cfg(test)]
@@ -264,7 +240,7 @@ mod tests {
         let mut it = Items::default();
         it.parse("t", text, 3, &[1_000_000]).unwrap();
         assert_eq!((it.steps, it.items.len(), it.unread), (3, 4, 2));
-        let r = it.report(Some(10.0));
+        let r = it.report();
         // t = 0.15 drops the 0.1 disk miss: 1 of 3 misses, 1/3 of bytes.
         assert!(r.contains("| 0.15 | 33.3 | 33.3 |"), "{r}");
         assert!(r.contains("| 0.3 | 66.7 | 66.7 |"), "{r}");

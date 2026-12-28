@@ -20,8 +20,7 @@ use crate::app::{ApiError, AppState, Collected, backend_gone_envelope, collect, 
 use crate::worker::{Event, HealthState};
 
 /// Real `ping` events, not SSE comments: a cold agent prefill on the target
-/// runs for minutes (≈ 14k tokens / 5.6 tok/s ≈ 42 min,
-/// `docs/baselines/m3.6-prefill-stream.md`) with no content events.
+/// runs for minutes with no content events.
 const PING_EVERY: Duration = Duration::from_secs(10);
 
 /// An [`ApiError`] rendered as the Anthropic envelope.

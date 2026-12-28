@@ -4,10 +4,10 @@
 //! over-prediction ≤ 1 GiB at every point. Opt-in hardware leg (GOLEM_HW=1,
 //! GOLEM_HW_MODEL = shard 1 of any GLM-5.3-Flash quant; last measured on
 //! UD-IQ3_XXS): each point is a full real-model load. Budget
-//! ≤ 60 loads; `GOLEM_T8_MAX_POINTS` caps the sweep (record the cap in
-//! docs/baselines/m4.6-plan-t8.md). `golem_plan::WS_MEASURED` is fitted from
-//! that baseline's compute-buffer table; this sweep re-checks the fit and
-//! the total-delta bound.
+//! ≤ 60 loads; `GOLEM_T8_MAX_POINTS` caps the sweep (record the cap in the
+//! PR description). `golem_plan::WS_MEASURED` is fitted from the T8
+//! compute-buffer points; this sweep re-checks the fit and the total-delta
+//! bound.
 #![cfg(feature = "hip-tests")]
 use golem_engine::config::EngineConfig;
 use golem_engine::session::{ChatTurn, Session, device_vram};
@@ -16,9 +16,8 @@ use golem_engine::slot::TurnRequest;
 const TOL: i64 = 256 << 20;
 // Total-delta gate, asymmetric. Under-prediction risks OOM: ≤ TOL. Over-
 // prediction only shrinks the derived cache: ≤ 1 GiB, since ws is a max of
-// fitted slopes and llama's per-ubatch-token buffer is not monotone in ctx
-// (909 KB at ctx 32768 vs 1.106 MB at 65536; +767 MiB at ubatch 4096).
-// Target UD-IQ3_XXS: 1 GiB = 2.8 slab experts (381 MB) of K 21–37.
+// fitted slopes and llama's per-ubatch-token buffer is not monotone in ctx.
+// Target UD-IQ3_XXS: 1 GiB = 2.8 slab experts (381 MB).
 const OVER_TOL: i64 = 1 << 30;
 // The plan's candidate ubatches (`golem_plan` never suggests below 512) and
 // the ws fit domain.
@@ -116,9 +115,8 @@ fn t8_plan_matches_hip_used_vram() {
     let stream = m.exl3_k_max == 0;
     let ubatches: &[u32] = if stream { &UBATCHES } else { &EXL3_UBATCHES };
     // Warm-up load: the first session leaves the HIP runtime's one-time init
-    // resident (measured 233–256 MB, constant over 5 reloads), which is
-    // ROCM_OVERHEAD, not a per-session leak; free0 is taken after it. 4096 /
-    // 512 is the smallest sweep-grid load.
+    // resident, which is ROCM_OVERHEAD, not a per-session leak; free0 is taken
+    // after it. 4096 / 512 is the smallest sweep-grid load.
     drop(Session::new(&cfg(&model, 4_096, 512, stream)).expect("warm-up load"));
     #[cfg(golem_backend_hip)]
     golem_llama_sys::pinned::device_synchronize().expect("hipDeviceSynchronize");
@@ -126,8 +124,7 @@ fn t8_plan_matches_hip_used_vram() {
     let reserve = golem_plan::default_vram_reserve(total);
     // Points sit TOL inside the fit edge so normal drift between loads does
     // not fail them; drift past TOL still does. Target: 24 GiB VRAM, TOL
-    // 256 MiB ≈ 1.0%; pre-warm-up drift 25671237632 → 25461522432 B =
-    // 209.7 MB < TOL (#116).
+    // 256 MiB ≈ 1.0% (#116).
     let free_sel = free0.saturating_sub(TOL as u64);
     let points: Vec<(u32, u32)> = CTXS
         .into_iter()
@@ -207,7 +204,7 @@ fn t8_plan_matches_hip_used_vram() {
         golem_llama_sys::pinned::device_synchronize().expect("hipDeviceSynchronize");
         let actual = free_before as i64 - free_after as i64;
         // The per-term attribution, gated: stream slabs released, cache slabs
-        // the K + 1 reservation plus remapped-ids tensors (16 KiB measured).
+        // the K + 1 reservation plus remapped-ids tensors.
         assert_eq!(stream_res, 0, "ctx {ctx} ubatch {ub}: stream slabs kept");
         assert!(copied > 0, "ctx {ctx} ubatch {ub}: no expert bytes copied");
         assert!(

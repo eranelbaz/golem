@@ -224,8 +224,7 @@ pub struct Metrics {
 /// Largest top-1/top-2 logit gap at which two settings may pick different
 /// greedy tokens: the §12.3 "< 0.2" near-tie bucket. Prefill chunk shape
 /// (K / top_k tokens, #113; snapshot delta prefill, #84) reorders GPU
-/// reductions → logits shift by ≤ 0.47 on the target; measured divergences
-/// sat at gaps 0.10–0.15.
+/// reductions → logits shift, so near-tied tokens may swap.
 pub const NEAR_TIE_GAP: f32 = 0.2;
 
 /// Greedy output held: per prompt, the token streams agree up to their
@@ -476,8 +475,7 @@ pub fn wins_prefill(c: &Metrics, incumbent: &Metrics, base: &Metrics) -> bool {
         && greedy_matches(c, base)
 }
 
-/// Smallest prefill-time drop a prefill axis must show (ubatch 512 → 1024
-/// measured −36% on GLM-5.3-Flash UD-IQ3_XXS, #214).
+/// Smallest prefill-time drop a prefill axis must show (#214).
 pub const PREFILL_GAIN: f64 = 0.10;
 
 /// Bounded coordinate descent (max 2 passes) from `base` over `axes`. Each

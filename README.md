@@ -13,7 +13,7 @@ Supported models:
 | Model | GGUF `general.architecture` | GGUF | EXL3 |
 |---|---|---|---|
 | GLM-5.3-Flash | `glm5next` / `glm5-next` | [UD-IQ3_XXS](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | [2.5bpw](https://huggingface.co/Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw) |
-| DeepSeek-V4.1-Flash | `deepseek41` | [1017 UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | not yet ([#256](https://github.com/eranelbaz/golem/issues/256)) |
+| DeepSeek-V4.1-Flash | `deepseek41` | [1017 UD-IQ3_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | [v3 2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) |
 | Qwen4-35B-A3B | `qwen4exp` | [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | [v3 24GB (4.0bpw)](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) |
 | GLM-4.7-Flash | `deepseek2` | [experimental](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) | not tested |
 | Qwen3.6-35B-A3B | `qwen35moe` | [experimental](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | not tested |
@@ -102,7 +102,7 @@ machine and saves a winner that `serve`/`run` apply automatically; `--detach`
 runs in the background (`golem list`, `golem stop <id>`). Golem reads the GGUF
 shards in place; there is no import step.
 
-DeepSeek-V4.1-Flash: pull a quant the same way (UD-IQ2_XXS ≈ 280 GiB) and
+DeepSeek-V4.1-Flash: pull a quant the same way (UD-IQ3_XXS ≈ 368 GiB) and
 serve its first shard. Until the hybrid snapshot restore is fixed, serve with
 `--snapshot-ram-gib 0`; on CPUs with an integrated GPU, set
 `HIP_VISIBLE_DEVICES=0` so only the discrete GPU is used.
@@ -119,7 +119,7 @@ model_name = "glm-5.3-flash"
 idle_unload_min = 30   # unload after 30 idle minutes; 0/unset keeps it loaded
 
 [models."deepseek-v4.1-flash"]
-path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
+path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00007.gguf"
 snapshot_ram_gib = 0   # any engine key here overrides golem.toml for this model
 ```
 
@@ -173,14 +173,21 @@ path = "<path-to>/GLM-5.3-Flash-EXL3-2.5bpw"
 
 [models.qwen4]
 path = "<path-to>/Qwen4-35B-A3B-EXL3"
+
+[models.deepseek]
+path = "<path-to>/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
+engram_dir = "<path-to>/deepseek-v4.1-flash-1214-engram"
 ```
+
+DeepSeek-V4.1-Flash EXL3 folders leave out the Engram tables. Download `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` (203 GB) from `deepseek-ai/DeepSeek-V4.1-Flash-1214` into a folder of their own and name it `engram_dir`. The key is read only with `mode = "exl3"`; GGUF models ignore it.
 
 - One mode runs at a time: `gguf` runs llama.cpp, `exl3` runs ExLlamaV3. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
 - The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start. `parallel` above 1 needs `GOLEM_ALLOW_PARALLEL=1`. While a long prompt loads, a running answer slows down 13 to 18 times.
-- The main differences: `golem run`, `plan` and `optimize` support GGUF only. A model without a name is served under its folder's name. Without `ram_experts_gib`, Golem locks up to 75% of free RAM for experts. Saved conversations are lost when a model unloads. The cache types are `f16` for both, or any two of `q8_0`, `q5_0` and `q4_0`.
+- The main differences: `golem run`, `plan` and `optimize` support GGUF only. A model without a name is served under its folder's name. Without `ram_experts_gib`, Golem locks up to 75% of free RAM for experts. Saved conversations are lost when a model unloads. The cache types are `f16` for both, or any two of `q8_0`, `q5_0` and `q4_0`. Models that store K and V as one, such as DeepSeek-V4.1-Flash, need the same type for both.
 - Golem fits as many experts per layer into VRAM as each model allows. `vram_reserve_gib` sets how much VRAM stays free, `device_cache_experts` asks for a number, which is adjusted with a warning to what fits and to the engine's minimum.
 - A stop can take up to two minutes. If a systemd unit runs Golem, set `TimeoutStopSec=180`: the default of 90 s can cut a stop short. Add `SuccessExitStatus=130 143`, the exit codes of a stop while the start model (`model`) loads. A stop while a request's model loads waits for the load, and exits with 3 if that takes too long.
-- Tested with GLM-5.3-Flash 2.5bpw and Qwen4-35B-A3B. Models whose experts differ in size, such as DeepSeek-V4.1-Flash 2.9bpw, are refused unless they fit in VRAM whole. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
+- Tested with GLM-5.3-Flash 2.5bpw, Qwen4-35B-A3B and DeepSeek-V4.1-Flash 2.9bpw. At least one layer of experts must fit in VRAM. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
+- Known limits with DeepSeek-V4.1-Flash: `tool_choice: "required"` is not enforced, and a disk error while reading an Engram table can crash Golem (SIGBUS).
 
 ## Reasoning control
 

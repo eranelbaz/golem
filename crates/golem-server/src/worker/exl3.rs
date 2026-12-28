@@ -35,11 +35,15 @@ const POLL: Duration = Duration::from_millis(100);
 /// broken. Repeats of one prompt count once: clients retry.
 const MEMORY_FAILURES: usize = 3;
 
-/// The templates the GGUF files of these models carry. GLM's EXL3 folder has
-/// one that needs a filter llama.cpp's jinja lacks, which breaks tool calls;
-/// Qwen4's has a Python encoder instead, which renders the same prompts.
+/// Templates llama.cpp's jinja can run, for folders whose own it cannot. GLM's
+/// needs a filter it lacks, which breaks tool calls; GLM's and Qwen4's here
+/// are those their GGUF files carry. Qwen4's folder has a Python encoder
+/// instead, which renders the same prompts. DeepSeek-V4.1's folder template
+/// uses `**`; the one here is release 1214's, as the EXL3 weights.
 const GLM: &str = include_str!("../../../golem-engine/tests/fixtures/glm-5.3-flash.jinja");
 const QWEN4: &str = include_str!("../../../golem-engine/tests/fixtures/qwen4-35b-a3b.jinja");
+const DEEPSEEK41: &str =
+    include_str!("../../../golem-engine/tests/fixtures/deepseek-v4.1-flash-1214.jinja");
 
 fn template(dir: &Path) -> Result<String, String> {
     let json = |name: &str| {
@@ -51,6 +55,7 @@ fn template(dir: &Path) -> Result<String, String> {
     match json("config.json")["model_type"].as_str() {
         Some("glm5_next") => return Ok(GLM.into()),
         Some("qwen4_moe") => return Ok(QWEN4.into()),
+        Some("deepseek_v41") => return Ok(DEEPSEEK41.into()),
         _ => {}
     }
     let path = dir.join("chat_template.jinja");
@@ -268,6 +273,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             "op": "load",
             "model": name,
             "path": cfg.model_path.to_string_lossy(),
+            "engram_dir": cfg.engram_dir,
             "ctx": cfg.n_ctx,
             "ram_experts_gib": cfg.ram_experts_gib,
             "device_cache_experts": cfg.device_cache_experts,
@@ -937,6 +943,7 @@ pub(super) mod tests {
             prefill_ubatch: 0,
             snapshot_ram_bytes: Some(3 << 30),
             parallel: 2,
+            engram_dir: Some("/e".into()),
             ..config
         };
         let path = config.model_path.clone();
@@ -959,7 +966,8 @@ pub(super) mod tests {
         let seen = t.join().unwrap();
         assert_eq!(
             seen[0],
-            json!({"op": "load", "model": "a", "path": path, "ctx": 4096, "ram_experts_gib": 40,
+            json!({"op": "load", "model": "a", "path": path, "engram_dir": "/e", "ctx": 4096,
+                "ram_experts_gib": 40,
                 "device_cache_experts": 22, "vram_experts_frac": 0.5,
                 "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
                 "snapshot_ram": 3_u64 << 30, "parallel": 2, "coresident": false, "overcommit": false,
@@ -1546,6 +1554,16 @@ pub(super) mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("did not start"), "{e}");
+    }
+
+    #[test]
+    fn deepseek_v41_gets_a_template_that_parses() {
+        let (_, config) = folder(
+            "ds41",
+            json!({"model_type": "deepseek_v41"}),
+            "{{ a ** b }}",
+        );
+        assert_eq!(template(&config.model_path).unwrap(), DEEPSEEK41);
     }
 
     #[test]

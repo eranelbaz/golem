@@ -540,13 +540,13 @@ pub struct Machine {
     pub ram_total: u64,
     /// Currently available RAM.
     pub ram_free: u64,
-    /// Combined ROCm overhead (2.64 GiB measured, m0-notes).
+    /// Combined ROCm overhead ([`ROCM_OVERHEAD`]).
     pub rocm_overhead: u64,
 }
 
-/// Prefill workspace model, fitted from the measured T8 sweep on gfx1100
-/// (docs/baselines/m4.6-plan-t8.md). The compute buffer is a floor or a
-/// per-ubatch-token slope that grows with ctx, hence max.
+/// Prefill workspace model, fitted from the T8 sweep on gfx1100. The compute
+/// buffer is a floor or a per-ubatch-token slope that grows with ctx, hence
+/// max.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WsModel {
     /// Floor (small ubatch).
@@ -583,9 +583,8 @@ impl WsModel {
 
 /// Scratch of the largest EXL3 expert matmul: the rotated input as F32, one
 /// row per routed (token, expert), plus the device pool's 5% margin. Target,
-/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B. The op measured
-/// 289,406,976 B there and 564,133,888 B at 4096 (RX 7900 XTX): up to 7.5 MB
-/// more for its routing table, 2 MiB rounding and first use, hence the 8 MiB.
+/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B. The 8 MiB on
+/// top covers the op's routing table, 2 MiB rounding and first use.
 #[must_use]
 pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
     if m.exl3_k_max == 0 {
@@ -601,12 +600,9 @@ pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
 
 /// Fitted on RX 7900 XTX, GLM-5.3-Flash UD-IQ3_XXS, flash attention on, KV
 /// q8_0 (§12, T8, 26 points, ctx 2048–131072 × ubatch 512–4096): llama's
-/// buffer is ubatch-linear at every ctx, ≈ 704 KB per ubatch token at ctx
-/// 2048 rising ≈ 2.6 B per ctx token to 864 KB at ctx 65536; at 131072 the
-/// ubatch × ctx score buffers take over (1.20 MB = 9.2 × 131072). Fit:
-/// b 699 500 + 3·ctx, c 9 → every point within −40 / +127 MiB. Dense slope
-/// unchanged (indexer skipped below ctx 2052; 701 445 B/token at ctx 2048).
-/// Floor 320 MiB is under every measured point (≥ 344 MiB at ubatch 512).
+/// buffer is ubatch-linear at every ctx with a slope that grows with ctx,
+/// until the ubatch × ctx score buffers take over at large ctx. The dense
+/// slope applies below ctx 2052, where the indexer is skipped.
 pub const WS_MEASURED: WsModel = WsModel {
     base: 320 << 20,
     per_ubatch_token: 699_500,
@@ -658,23 +654,20 @@ fn ws_fitted_model_matches_t8_points() {
     }
 }
 
-/// Combined ROCm overhead on gfx1100, measured in M0 (2.64 GiB, m0-notes).
+/// Combined ROCm overhead on gfx1100.
 pub const ROCM_OVERHEAD: u64 = 2_834_678_415;
 
 /// Part of [`ROCM_OVERHEAD`] each session allocates and frees, outside every
-/// llama-logged buffer: ggml's legacy HIP scratch pool (VMM off; 320–359 MB
-/// peak measured) plus runtime workspaces. Measured on gfx1100 as T8 actual
-/// minus every logged term: 414–564 MiB over 20 points, ubatch 256–4096,
-/// ctx 8192–131072 (UD-IQ3_XXS); 544 MiB is the ubatch-≥-512 max short of
-/// the one 563 MiB outlier, inside T8's 256 MiB under-prediction bound. The
-/// remainder is the one-time HIP context that a before/after
-/// `hipMemGetInfo` does not see.
+/// llama-logged buffer: ggml's legacy HIP scratch pool (VMM off) plus runtime
+/// workspaces. Fitted on gfx1100 as T8 actual minus every logged term, inside
+/// T8's under-prediction bound. The remainder is the one-time HIP context
+/// that a before/after `hipMemGetInfo` does not see.
 pub const ROCM_SESSION_OVERHEAD: u64 = 544 << 20;
 const _: () = assert!(ROCM_SESSION_OVERHEAD < ROCM_OVERHEAD);
 
 /// Default [`PlanInput::vram_reserve`]: `max(1.5 GiB, 6 % of device total)`.
-/// Target, 23.98 GiB card: 6 % = 1.44 GiB, so 1.5 GiB. The 0.92-frac crash
-/// (#168) left 0.55 GiB for every other client.
+/// Target, 23.98 GiB card: 6 % = 1.44 GiB, so 1.5 GiB (#168: too little left
+/// for other GPU clients crashes).
 #[must_use]
 pub fn default_vram_reserve(device_total: u64) -> u64 {
     (3u64 << 29).max(device_total / 100 * 6)

@@ -28,7 +28,7 @@ PROMPT = ("Write a detailed technical explanation of how a modern database engin
           "from parsing through planning, optimization and execution, with examples.")
 WEATHER = [{"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
-SLOWEST = 10.5      # tok/s; the fork alone gave 11.67 and 11.68 with the settings of the first run
+SLOWEST = 10.5      # tok/s floor
 failures = []
 notes = None        # <log>.card
 
