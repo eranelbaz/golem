@@ -9,9 +9,9 @@ use std::path::Path;
 
 use crate::replay::{Geo, lead_of};
 
-/// §2.4 measured pinned PCIe rate.
+/// Measured pinned PCIe rate.
 const PCIE_BPS: f64 = 27e9;
-/// §2.4 measured shared-queue disk rate at QD1.
+/// Measured shared-queue disk rate at QD1 (docs/baselines/m3.3-store-bench.md).
 const DISK_BPS: f64 = 4.73e9;
 const THRESHOLDS: [f32; 7] = [0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3];
 
