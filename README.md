@@ -102,7 +102,7 @@ machine and saves a winner that `serve`/`run` apply automatically; `--detach`
 runs in the background (`golem list`, `golem stop <id>`). Golem reads the GGUF
 shards in place; there is no import step.
 
-DeepSeek-V4.1-Flash: pull a quant the same way (UD-IQ2_XXS ≈ 280 GiB) and
+DeepSeek-V4.1-Flash: pull a quant the same way (UD-IQ3_XXS ≈ 368 GiB) and
 serve its first shard. Until the hybrid snapshot restore is fixed, serve with
 `--snapshot-ram-gib 0`; on CPUs with an integrated GPU, set
 `HIP_VISIBLE_DEVICES=0` so only the discrete GPU is used.
@@ -119,7 +119,7 @@ model_name = "glm-5.3-flash"
 idle_unload_min = 30   # unload after 30 idle minutes; 0/unset keeps it loaded
 
 [models."deepseek-v4.1-flash"]
-path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
+path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00007.gguf"
 snapshot_ram_gib = 0   # any engine key here overrides golem.toml for this model
 ```
 
