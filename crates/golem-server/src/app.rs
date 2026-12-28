@@ -281,6 +281,10 @@ pub(crate) async fn submit(
         events: tx,
         reasoning,
     };
+    // Idle time is no stall.
+    if !st.health.pending() {
+        st.health.mark_progress();
+    }
     // Counted before the send: the worker's dequeue may run first.
     st.health.queued.fetch_add(1, Ordering::SeqCst);
     if st.jobs.send(job).is_err() {

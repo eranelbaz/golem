@@ -4,6 +4,7 @@ import os
 import socket
 import sys
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,37 @@ def test_ram_follows_the_rules_for_gguf():
         ram(snapshots = GIB, state = 2 * GIB)
     with pytest.raises(ValueError, match = "free RAM"):
         ram(available = 9 * GIB, wanted = 40)
+
+
+def test_state_grows_with_parallel():
+    two = GLM.times(2)
+    assert (two.state, two.recurrent, two.other) == (2 * GLM.state, 2 * GLM.recurrent, GLM.other)
+    assert expert_room(CARD, 0, GIB, 0, GLM, 4096, 2048) - expert_room(CARD, 0, GIB, 0, two, 4096, 2048) == GLM.state
+
+
+def test_two_long_conversations_need_a_small_reserve():
+    two = replace(GLM, state = int(2.29 * GIB)).times(2)
+    assert [per_layer(two, reserve, ctx = 131072) for reserve in (1.5, 3)] == [21, 17]
+    with pytest.raises(ValueError, match = "at most 13 experts per layer fit"):
+        per_layer(two, 4, ctx = 131072)
+
+
+def test_saved_state_default_and_minimum_follow_parallel():
+    four = Weights(0, state = GIB, recurrent = 0, experts = 0, layers = 0, count = 0).times(4)
+    assert ram(experts = 0, state = four.state) == (0, 8, 0)
+    assert ram(experts = 0, state = four.state, snapshots = 4 * GIB) == (0, 4, 0)
+    with pytest.raises(ValueError, match = "below one full conversation"):
+        ram(experts = 0, state = four.state, snapshots = 3 * GIB)
+
+
+def test_weigh_gives_the_size_of_one_conversation():
+    layer = lambda size: SimpleNamespace(storage_size = lambda: size)
+    cache = SimpleNamespace(layers = {0: layer(600)}, recurrent_layers = {0: layer(200)})
+
+    class Model(list):
+        modules = ()
+    weights = golem_exl3.weigh(SimpleNamespace(stc = None), Model(), cache, 2)
+    assert (weights.state, weights.recurrent) == (400, 100)
 
 
 def test_the_whole_pool_has_a_slot_for_every_expert():
@@ -197,7 +229,7 @@ def test_load_takes_what_golem_sends():
     """The other end's list is in `every_setting_reaches_the_engine` in worker/exl3.rs"""
     assert set(inspect.signature(golem_exl3.Engine.load).parameters) == {
         "self", "model", "path", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
-        "cache_types", "prefill_ubatch", "snapshot_ram", "coresident", "overcommit"}
+        "cache_types", "prefill_ubatch", "snapshot_ram", "parallel", "coresident", "overcommit", "others"}
 
 
 def test_only_failures_that_would_repeat_are_fatal():
@@ -234,6 +266,7 @@ def test_each_failure_has_its_kind():
 class FakeEngine:
     def __init__(self):
         self.calls, self.dead = [], False
+        self.running = {}
 
     def load(self, model, **settings):
         self.calls.append(("load", model, settings))
@@ -253,16 +286,34 @@ class FakeEngine:
     def close(self):
         self.calls.append(("close",))
 
-    def generate(self, request, emit, cancelled):
-        prompt = request["prompt"]
-        if prompt == "long":
+    def start(self, request):
+        if request["prompt"] == "long":
             raise Overflow(5000, 4096)
-        emit(event = "text", text = "hé")
-        while prompt == "wait" and not cancelled():
-            emit(event = "progress")
-        if prompt == "broken":
-            raise Broken("RuntimeError: HIP error")
-        return dict(event = "done", finish = "stop", prompt_tokens = 1, completion_tokens = 1, stop_index = None)
+        if request["prompt"] == "refused":
+            raise golem_exl3.Refused("no")
+        self.running[request["id"]] = request["prompt"]
+
+    def advance(self, emit):
+        """Like the real one, it never raises for a failed request: it emits the error"""
+        for rid, prompt in list(self.running.items()):
+            if prompt == "waiting":
+                emit(event = "progress", id = rid)
+                continue
+            emit(event = "text", id = rid, text = "hé")
+            if prompt == "wait":
+                self.running[rid] = "waiting"
+                continue
+            del self.running[rid]
+            if prompt == "broken":
+                emit(**golem_exl3.failure(Broken("RuntimeError: HIP error")), id = rid)
+            else:
+                emit(event = "done", id = rid, finish = "stop", prompt_tokens = 1, completion_tokens = 1,
+                     stop_index = None)
+
+    def cancel(self, rid, emit):
+        if self.running.pop(rid, None) is not None:
+            emit(event = "done", id = rid, finish = "cancelled", prompt_tokens = 1, completion_tokens = 1,
+                 stop_index = None)
 
 
 @pytest.fixture
@@ -290,8 +341,8 @@ def test_requests_get_their_replies(link):
     ask, reply, engine = link
     ask(op = "load", model = "m", ctx = 4096)
     assert reply() == {"event": "loaded", "notes": ["a note"], "locked": 4096}
-    ask(op = "generate", model = "m", prompt = "hi")
-    assert reply() == {"event": "text", "text": "hé"}
+    ask(op = "generate", id = 0, model = "m", prompt = "hi")
+    assert reply() == {"event": "text", "id": 0, "text": "hé"}
     assert reply()["event"] == "done"
     ask(op = "unload", model = "m")
     assert reply() == {"event": "unloaded"}
@@ -304,17 +355,17 @@ def test_failures_get_one_reply_after_the_cleanup_and_the_loop_goes_on(link):
     assert reply() == {"event": "error", "kind": "request",
                        "message": "AssertionError: expert stream: gateless experts are not supported"}
     assert engine.calls[-1] == ("recover",)
-    ask(op = "generate", prompt = "long")
-    assert reply() == {"event": "overflow", "prompt_tokens": 5000, "ctx": 4096}
-    ask(op = "generate", prompt = "broken")
+    ask(op = "generate", id = 0, prompt = "long")
+    assert reply() == {"event": "overflow", "id": 0, "prompt_tokens": 5000, "ctx": 4096}
+    ask(op = "generate", id = 0, prompt = "broken")
     assert reply()["event"] == "text"
-    assert reply() == {"event": "error", "kind": "fatal", "message": "RuntimeError: HIP error"}
+    assert reply() == {"event": "error", "id": 0, "kind": "fatal", "message": "RuntimeError: HIP error"}
     assert engine.calls.count(("recover",)) == 1        # a broken card may not answer: no cleanup first
     engine.dead = True
     ask(op = "load", model = "bad", ctx = 4096)
     failed = reply()
     assert failed["kind"] == "fatal" and failed["message"].endswith("then the card failed: RuntimeError: HIP error")
-    ask(op = "generate", prompt = "hi")
+    ask(op = "generate", id = 0, prompt = "hi")
     assert [reply()["event"], reply()["event"]] == ["text", "done"]
 
 
@@ -337,12 +388,493 @@ def test_the_end_is_seen_before_a_cleanup_that_never_returns():
 
 def test_cancel_reaches_a_running_request_and_a_late_one_is_ignored(link):
     ask, reply, _ = link
-    ask(op = "generate", prompt = "wait")
+    ask(op = "generate", id = 0, prompt = "wait")
     assert reply()["event"] == "text"
-    ask(op = "cancel")
+    ask(op = "cancel", id = 0)
     while (r := reply())["event"] == "progress":
         pass
     assert r["event"] == "done"
-    ask(op = "cancel")
+    ask(op = "cancel", id = 0)
     ask(op = "unload", model = "m")
     assert reply() == {"event": "unloaded"}
+
+
+def test_two_requests_run_together_and_one_cancel_ends_one(link):
+    ask, reply, _ = link
+    ask(op = "generate", id = 0, prompt = "wait")
+    ask(op = "generate", id = 1, prompt = "hi")
+    seen = []
+    while not any(r["event"] == "done" for r in seen):
+        seen.append(reply())
+    assert seen[-1]["id"] == 1
+    ask(op = "cancel", id = 0)
+    while (r := reply())["event"] != "done":
+        assert r["id"] == 0
+    assert (r["id"], r["finish"]) == (0, "cancelled")
+
+
+def test_the_cleanup_does_not_wait_for_the_other_request(link):
+    ask, reply, engine = link
+    ask(op = "generate", id = 0, prompt = "wait")
+    ask(op = "generate", id = 1, prompt = "refused")
+    while (r := reply())["event"] != "error":
+        assert r["id"] == 0
+    assert (r["id"], r["kind"]) == (1, "invalid") and engine.calls == [("recover",)]
+    ask(op = "cancel", id = 0)
+    while reply()["event"] != "done":
+        pass
+    ask(op = "unload", model = "m")
+    assert reply() == {"event": "unloaded"}
+    assert engine.calls == [("recover",), ("unload", "m")]
+
+
+def test_shortages_of_one_step_are_one_failure_to_golem(link):
+    ask, reply, engine = link
+
+    def advance(emit):
+        for rid in list(engine.running):
+            del engine.running[rid]
+            emit(**golem_exl3.failure(OutOfMemoryError("no room")), id = rid)
+    engine.advance = advance
+    engine.running.update({1: "a", 2: "b"})
+    ask(op = "generate", id = 3, prompt = "c")
+    assert [reply()["kind"] for _ in range(3)] == ["request", "request", "memory"]
+
+
+class Generator:
+    def __init__(self, *steps, fails = ()):
+        self.steps, self.fails, self.log = list(steps), fails, []
+        self.active_jobs, self.pending_jobs = [], []
+        self.serial = 0
+        self.pagetable = SimpleNamespace(access_serial = 7, last_defrag_serial = 7,
+                                         reset_page_table = lambda: self.log.append("reset"))
+
+    def iterate(self):
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    def enqueue(self, job):
+        if "enqueue" in self.fails:
+            raise AssertionError("Job requires 9 pages")
+        self.serial += 1
+        return self.serial - 1
+
+    def cancel(self, job):
+        self.log.append(("cancel", job.name))
+        if "cancel" in self.fails and job.name == "a":
+            raise OutOfMemoryError("no room")
+
+    def reap_failed_job(self, job, error, results):
+        self.log.append(("reap", job.name))
+
+    def clear_queue(self):
+        self.log.append("clear")
+
+
+def job(name):
+    return SimpleNamespace(name = name, new_tokens = 2)
+
+
+def running_engine(generator, grammar = None):
+    """Requests 0 (`a`) and 1 (`b`) are running; `grammar` is that of 0"""
+    engine = golem_exl3.Engine()
+    engine.generator = generator
+    engine.running = {0: golem_exl3.Running(job("a"), [], 5, [], grammar),
+                      1: golem_exl3.Running(job("b"), [], 5, [], None)}
+    generator.active_jobs = [running.job for running in engine.running.values()]
+    return engine
+
+
+def advance(engine):
+    out = []
+    engine.advance(lambda **event: out.append(event))
+    return [(r["event"], r["id"], r.get("kind")) for r in out]
+
+
+def text(rid):
+    return dict(job = SimpleNamespace(identifier = rid), stage = "streaming", text = "x", eos = False)
+
+
+def error(rid, e):
+    return dict(job = SimpleNamespace(identifier = rid), serial = rid, stage = "error", eos = True, error = e)
+
+
+def test_several_requests_can_be_enqueued():
+    generator, engine = Generator(), golem_exl3.Engine()
+    for rid in range(3):
+        engine.enqueue(generator, rid, golem_exl3.Running(job("x"), [], 5, [], None))
+    assert list(engine.running) == [0, 1, 2]
+
+
+def test_one_jobs_error_leaves_the_other_running():
+    engine = running_engine(Generator([error(0, OutOfMemoryError("x")), text(1)], [text(1)]))
+    assert advance(engine) == [("error", 0, "memory"), ("text", 1, None)]
+    assert advance(engine) == [("text", 1, None)]
+    assert list(engine.running) == [1]
+
+
+def test_a_failed_grammar_cancels_only_its_request():
+    generator = Generator([text(0), text(1)])
+    engine = running_engine(generator, grammar = SimpleNamespace(failed = "tool-call grammar: no"))
+    assert advance(engine)[-1] == ("error", 0, "invalid")
+    assert list(engine.running) == [1] and generator.log == [("cancel", "a")]
+
+
+def test_a_failed_grammar_whose_cancel_fails_too_ends_only_its_request():
+    generator = Generator([text(0), text(1)], fails = ("cancel",))
+    engine = running_engine(generator, grammar = SimpleNamespace(failed = "tool-call grammar: no"))
+    assert advance(engine)[-1] == ("error", 0, "invalid")
+    assert list(engine.running) == [1] and generator.log == [("cancel", "a"), ("reap", "a")]
+
+
+def test_a_failed_grammar_is_no_answer_even_when_the_job_ended():
+    ended = dict(text(0), eos = True, eos_reason = "end_filter", new_tokens = 3)
+    engine = running_engine(Generator([ended, text(1)]), grammar = SimpleNamespace(failed = "tool-call grammar: no"))
+    assert advance(engine) == [("text", 1, None), ("error", 0, "invalid")]
+
+
+@pytest.mark.parametrize("error, kinds, cleaned", [
+    (OutOfMemoryError("x"), ["memory", "memory"], True),
+    (OSError("disk full"), ["request", "request"], True),
+    (ExpertReadError("expert 7"), ["storage", "storage"], True),
+    (RuntimeError("HIP error"), ["fatal", "fatal"], False)])
+def test_an_iterate_that_raises_ends_every_request(error, kinds, cleaned):
+    generator = Generator(error)
+    engine = running_engine(generator)
+    assert advance(engine) == [("error", 0, kinds[0]), ("error", 1, kinds[1])]
+    assert engine.running == {} and generator.log == (["clear", "reset"] if cleaned else [])
+
+
+def test_the_stack_of_a_failure_is_logged(capfd):
+    advance(running_engine(Generator(RuntimeError("HIP error"))))
+    logged = capfd.readouterr().err
+    assert "request 0, 1 failed" in logged and "Traceback" in logged and "in iterate" in logged
+    advance(running_engine(Generator([error(1, OutOfMemoryError("no room"))])))
+    logged = capfd.readouterr().err
+    assert "request 1 failed" in logged and "OutOfMemoryError: no room" in logged
+
+
+def test_a_fatal_job_error_ends_every_request():
+    generator = Generator([error(0, RuntimeError("HIP error"))])
+    assert [kind for _, _, kind in advance(running_engine(generator))] == ["fatal", "fatal"]
+
+
+def test_a_failed_start_leaves_the_running_requests():
+    generator = Generator(fails = ("enqueue",))
+    engine = running_engine(generator)
+    with pytest.raises(AssertionError):             # not `Broken`: only this request fails
+        engine.enqueue(generator, 2, golem_exl3.Running(job("c"), [], 5, [], None))
+    assert list(engine.running) == [0, 1] and generator.log == [("cancel", "c")]
+
+
+def test_a_failed_cancel_leaves_the_other_request():
+    generator, out = Generator(fails = ("cancel",)), []
+    engine = running_engine(generator)
+    engine.cancel(0, lambda **event: out.append(event))
+    assert [(r["id"], r["kind"]) for r in out] == [(0, "memory")]
+    assert list(engine.running) == [1] and generator.log == [("cancel", "a"), ("reap", "a")]
+
+
+def test_a_failed_cancel_of_the_last_request_resets_the_pages():
+    generator, out = Generator(fails = ("cancel",)), []
+    engine = running_engine(generator)
+    del engine.running[1]
+    generator.active_jobs.pop()
+    engine.cancel(0, lambda **event: out.append(event))
+    assert [(r["id"], r["kind"]) for r in out] == [(0, "memory")]
+    assert engine.running == {} and generator.log == [("cancel", "a"), "clear", "reset"]
+
+
+def test_a_failed_cancel_after_the_other_job_ended_resets_the_pages():
+    ended = dict(text(1), eos = True, eos_reason = "end_filter", new_tokens = 3)
+    generator = Generator([text(0), ended], fails = ("cancel",))
+    engine = running_engine(generator, grammar = SimpleNamespace(failed = "no"))
+    engine.running[1].grammar = SimpleNamespace(failed = "no")
+    generator.active_jobs.pop()                     # the fork drops a job that ended
+    assert [rid for _, rid, _ in advance(engine)] == [0, 1]
+    assert engine.running == {} and generator.log == [("cancel", "a"), "clear", "reset"]
+
+
+def test_replies_carry_the_requests_own_figures():
+    ended = dict(text(1), text = "b", eos = True, eos_reason = "stop_string", eos_triggering_string = "B", new_tokens = 9)
+    engine, out = running_engine(Generator([dict(text(0), text = "a"), ended], [])), []
+    window = SimpleNamespace(sustain_range = None)
+    engine.running[0].penalties = [window]
+    engine.running[1].stop, engine.running[1].prompt_tokens = ["A", "B"], 7
+    engine.advance(lambda **event: out.append(event))
+    assert out == [dict(event = "text", id = 0, text = "a"), dict(event = "text", id = 1, text = "b"),
+                   dict(event = "done", id = 1, finish = "stop", prompt_tokens = 7, completion_tokens = 9, stop_index = 1)]
+    assert window.sustain_range == 2
+    out.clear()
+    engine.advance(lambda **event: out.append(event))       # golem admits and cancels only between replies
+    assert out == [dict(event = "progress", id = 0)]
+    out.clear()
+    engine.cancel(0, lambda **event: out.append(event))
+    assert out == [dict(event = "done", id = 0, finish = "cancelled", prompt_tokens = 5, completion_tokens = 2,
+                        stop_index = None)]
+
+
+def test_a_failing_grammar_is_recorded_not_raised(monkeypatch):
+    class Matcher:
+        broken = False
+
+        def __init__(self, *_, **__):
+            pass
+
+        def is_error(self):
+            return self.broken
+
+        def get_error(self):
+            return "too complex\nmore"
+
+        def is_stopped(self):
+            return self.broken
+
+        def reset(self):
+            pass
+
+        def consume_tokens(self, _):
+            pass
+
+        def consume_token(self, _):
+            self.broken = True
+
+    filled = []
+    mask = SimpleNamespace(ctypes = SimpleNamespace(data = 0), nbytes = 4, fill = filled.append)
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(empty = lambda *_, **__: mask, int32 = None))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        from_numpy = lambda _: SimpleNamespace(unsqueeze = lambda _: "mask")))
+    monkeypatch.setitem(sys.modules, "exllamav3.generator.filter", SimpleNamespace(
+        Filter = type("Filter", (), {"__init__": lambda self, *_: None})))
+    monkeypatch.setitem(sys.modules, "llguidance", SimpleNamespace(LLMatcher = Matcher, LLParserLimits = lambda **_: None))
+    tokenizer = SimpleNamespace(encode = lambda *_, **__: [SimpleNamespace(tolist = lambda: [5])])
+    tools = golem_exl3.tool_filter(tokenizer, SimpleNamespace(vocab_size = 32), 'root ::= "a"', "<tool_call>", "")
+    assert tools.failed is None
+    tools.accept_token(1)                                                   # inside `iterate`, so it must not raise
+    assert tools.failed == "tool-call grammar: too complex"
+    assert not tools.is_completed() and tools.get_next_logit_mask() == "mask" and filled == [-1]
+
+
+def test_the_stack_of_a_failed_cleanup_is_logged(capfd):
+    def clear_queue():
+        raise OutOfMemoryError("no room to clean up")
+
+    generator = Generator(OSError("disk full"))
+    generator.clear_queue = clear_queue
+    advance(running_engine(generator))
+    assert "in clear_queue" in capfd.readouterr().err
+
+
+def test_a_card_error_in_a_load_is_answered_before_anything_is_freed():
+    engine, freed = golem_exl3.Engine(), []
+    net = SimpleNamespace(unload = lambda: freed.append(1))
+    config = SimpleNamespace(stc = SimpleNamespace(close = lambda: None))
+    with pytest.raises(Broken):
+        engine.load_failed(net, config, RuntimeError("HIP error"))
+    assert freed == []
+    with pytest.raises(AssertionError):
+        engine.load_failed(net, config, AssertionError("gateless"))
+
+
+def test_a_fatal_load_is_answered_with_nothing_freed():
+    a, b = socket.socketpair()
+    a.settimeout(10)
+    engine, freed, closing = golem_exl3.Engine(), [], threading.Event()
+    net = SimpleNamespace(unload = lambda: freed.append(1))
+    engine.load = lambda **_: engine.load_failed(net, None, RuntimeError("HIP error"))
+    engine.close = closing.wait
+    thread = threading.Thread(target = serve, args = (b, engine), daemon = True)
+    thread.start()
+    a.sendall(b'{"op": "load", "model": "m"}\n')
+    a.shutdown(socket.SHUT_WR)
+    with a.makefile("r") as replies:
+        assert [json.loads(line).get("kind") for line in replies] == [None, "fatal"]
+    assert freed == []
+    closing.set()
+    thread.join(10)
+    a.close()
+    b.close()
+
+
+@pytest.fixture
+def fake_fork(monkeypatch):
+    """Enough of PyTorch and the fork for `Engine.load`; `made` holds what it built"""
+    made = {}
+
+    class Net:
+        def load(self, **_):
+            if "error" in made:
+                raise made["error"]
+
+        def unload(self):
+            made["unloaded"] = True
+
+    config = SimpleNamespace(infer_params = SimpleNamespace(), eos_token_id_list = [], stc = SimpleNamespace(
+        directory = "", close = lambda: made.update(closed = True)))
+
+    def cache(net, **options):
+        made["cache"] = options
+
+    def generator(**options):
+        made["generator"] = options
+        return SimpleNamespace(cpu_page_cache = SimpleNamespace(arena = SimpleNamespace(pinned = False)))
+
+    place = SimpleNamespace(pci_domain_id = 0, pci_bus_id = 0, pci_device_id = 0)
+    cuda = SimpleNamespace(get_device_properties = lambda _: place, memory_allocated = lambda: 0, empty_cache = lambda: None,
+                           is_initialized = lambda: False, set_per_process_memory_fraction = lambda _: None)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda = cuda))
+    monkeypatch.setitem(sys.modules, "exllamav3.cache", SimpleNamespace(CacheLayer_quant = None))
+    monkeypatch.setitem(sys.modules, "exllamav3", SimpleNamespace(
+        Cache = cache, Generator = generator, Config = SimpleNamespace(from_directory = lambda _: config),
+        Model = SimpleNamespace(from_config = lambda _: Net()), Tokenizer = SimpleNamespace(from_config = lambda _: None)))
+    monkeypatch.setattr(golem_exl3, "weigh", lambda *_: replace(GLM, state = GIB))
+    monkeypatch.setattr(golem_exl3, "card_memory", lambda *_: (CARD, 0))
+    monkeypatch.setattr(golem_exl3, "kilobytes", lambda *_: FREE)
+    monkeypatch.setattr(golem_exl3, "lockable_ram", lambda: sys.maxsize)
+    monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
+
+    def load(engine, parallel = 2, others = (0, 0)):
+        return engine.load("m", "", ctx = 4096, ram_experts_gib = 40, device_cache_experts = 0, vram_experts_frac = 1.0,
+                           vram_reserve = 2 * GIB, cache_types = "f16/f16", prefill_ubatch = 2048, snapshot_ram = None,
+                           coresident = False, overcommit = False, parallel = parallel, others = others)
+    return made, config, load
+
+
+def test_a_failed_load_is_freed_by_the_cleanup(fake_fork):
+    made, _, load = fake_fork
+    made["error"], engine = RuntimeError("HIP error"), golem_exl3.Engine()
+    with pytest.raises(Broken):
+        load(engine)
+    assert "unloaded" not in made
+    engine.recover()
+    assert made["unloaded"] and made["closed"] and engine.debris == []
+
+
+def test_what_other_instances_have_planned_is_left_alone():
+    assert golem_exl3.left_by_others(used = 1, free = 80, total = 93, planned = (8, 20)) == (8, 73)
+    assert golem_exl3.left_by_others(used = 9, free = 60, total = 93, planned = (8, 20)) == (9, 60)
+    assert golem_exl3.left_by_others(used = 1, free = 80, total = 93, planned = (0, 0)) == (1, 80)
+
+
+def test_a_load_makes_room_for_every_conversation_and_for_other_instances(fake_fork):
+    made, config, load = fake_fork
+    experts = lambda *args, **more: load(*args, **more) and config.infer_params.moe_stream_vram_gib
+    one = experts(golem_exl3.Engine(), 1)
+    assert 0.9 < one - experts(golem_exl3.Engine(), 2) < 1.4                # 1 GiB, in whole experts per layer
+    assert made["cache"] == dict(max_num_tokens = (4096 + 256) * 2, max_batch_size = 2)
+    assert made["generator"]["max_batch_size"] == 2
+    assert made["generator"]["cpu_cache_size"] + made["generator"]["recurrent_cache_size"] == 4 * GIB
+    assert 3.6 < one - experts(golem_exl3.Engine(), 1, others = (4 * GIB, 0)) < 4.4
+    assert load(golem_exl3.Engine())["locked"] == 40 * GIB                  # the pages could not be pinned
+
+
+def test_a_load_reports_what_it_needs(fake_fork, monkeypatch):
+    _, _, load = fake_fork
+    limits, weighed, split = [], [], []
+    sys.modules["torch"].cuda.set_per_process_memory_fraction = limits.append
+    monkeypatch.setattr(golem_exl3, "weigh", lambda *a: weighed.append(a[3]) or replace(GLM, state = GIB))
+    monkeypatch.setattr(golem_exl3, "split_snapshots", lambda s, w: split.append(w.state) or (s, 0))
+    reply = load(golem_exl3.Engine(), 2, (4 * GIB, 0))
+    assert weighed == [2] and split == [2 * GIB]
+    assert limits == [(CARD - 4 * GIB - 2 * GIB - golem_exl3.DRIVER) / CARD]
+    assert reply["vram"] == golem_exl3.DRIVER + golem_exl3.work_bytes(4096, 2048) + 2 * GIB
+    assert reply["ram"] == golem_exl3.HOST + 44 * GIB
+
+
+def test_a_request_becomes_a_job_with_its_own_id(monkeypatch):
+    class Penalty:
+        pass
+
+    made, grammar = [], SimpleNamespace(failed = None)
+    monkeypatch.setitem(sys.modules, "exllamav3", SimpleNamespace(Job = lambda **k: made.append(k) or SimpleNamespace(**k)))
+    monkeypatch.setitem(sys.modules, "exllamav3.generator.sampler", SimpleNamespace(
+        ComboSampler = lambda **_: SimpleNamespace(steps = [Penalty(), object()])))
+    monkeypatch.setitem(sys.modules, "exllamav3.generator.sampler.custom", SimpleNamespace(SS_PresFreqP = Penalty))
+    monkeypatch.setattr(golem_exl3, "tool_filter", lambda *_, **__: grammar)
+    monkeypatch.setattr(golem_exl3, "grammar_vocabulary", lambda _: "words")
+    engine = golem_exl3.Engine()
+    tokenizer = SimpleNamespace(encode = lambda *_, **__: SimpleNamespace(shape = (1, 90)))
+    engine.models["m"] = golem_exl3.Loaded(None, tokenizer, Generator(), 100, [7], 0)
+    request = dict(id = 3, model = "m", prompt = "p", max_tokens = 50, stop = ["x", ""], seed = 11, temperature = 0.5,
+                   top_p = 0.9, top_k = 4, frequency_penalty = 0.1, presence_penalty = 0.2,
+                   tool_grammar = dict(grammar = "g", trigger = "t", prefix = ""))
+    engine.start(request)
+    job, running = made[0], engine.running[3]
+    assert (job["identifier"], job["max_new_tokens"], job["seed"]) == (3, 10, 11)       # what is left of ctx
+    assert job["stop_conditions"] == [7, "x"] and job["filters"] == [grammar]
+    assert (running.grammar, running.model, running.prompt_tokens, len(running.penalties)) == (grammar, "m", 90, 1)
+    engine.models["m"].ctx = 90
+    with pytest.raises(Overflow):
+        engine.start({**request, "id": 4})
+    assert list(engine.running) == [3]
+
+
+def test_an_unload_frees_the_model(monkeypatch):
+    calls = []
+    note = lambda name: lambda *_: calls.append(name)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda = SimpleNamespace(
+        empty_cache = note("empty"), is_initialized = lambda: False)))
+    engine = golem_exl3.Engine()
+    net = SimpleNamespace(unload = note("unload"), config = SimpleNamespace(stc = SimpleNamespace(close = note("files"))))
+    engine.generator = SimpleNamespace(close = note("generator"))
+    engine.models["m"] = golem_exl3.Loaded(net, None, engine.generator, 0, [], 0)
+    engine.unload("m")
+    assert calls == ["generator", "unload", "files", "empty"] and engine.models == {} and engine.generator is None
+
+
+def test_the_cleanup_notices_a_dead_card(monkeypatch):
+    def recover(message):
+        def zeros(*_, **__):
+            raise RuntimeError(message)
+        monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(zeros = zeros, cuda = SimpleNamespace(
+            empty_cache = lambda: None, is_initialized = lambda: True)))
+        golem_exl3.Engine().recover()
+
+    recover("HIP out of memory")
+    with pytest.raises(RuntimeError, match = "HIP error"):
+        recover("HIP error")
+
+
+def test_a_shortage_in_a_load_is_not_fatal():
+    e = RuntimeError("HIP out of memory")
+    with pytest.raises(RuntimeError) as raised:
+        golem_exl3.Engine().load_failed(None, None, e)
+    assert raised.value is e
+
+
+def test_abandoned_jobs_leave_the_generator():
+    generator = Generator(OutOfMemoryError("x"))
+    engine = running_engine(generator)
+    generator.pending_jobs = [engine.running[1].job]
+    generator.pagetable.reset_page_table = lambda: setattr(generator.pagetable, "access_serial", 0)
+    advance(engine)
+    assert generator.active_jobs == generator.pending_jobs == []
+    assert (generator.pagetable.access_serial, generator.pagetable.last_defrag_serial) == (7, 7)
+
+
+def test_a_finished_request_carries_its_models_tiers(monkeypatch):
+    ended = dict(text(0), eos = True, eos_reason = "end_filter", new_tokens = 3)
+    engine, out = running_engine(Generator([ended])), []
+    engine.running[0].model = "m"
+    monkeypatch.setattr(engine, "tiers", lambda model: f"tiers of {model}")
+    engine.advance(lambda **event: out.append(event))
+    assert out[1]["tiers"] == "tiers of m"
+
+
+def test_only_pinned_pages_count_as_locked():
+    tier = lambda pinned: SimpleNamespace(arena = SimpleNamespace(pinned = pinned))
+    assert golem_exl3.locked_bytes(10, 5, tier(True)) == 15
+    assert golem_exl3.locked_bytes(10, 5, tier(False)) == 10
+    assert golem_exl3.locked_bytes(10, 0, None) == 10
+
+
+def test_the_tiers_are_the_forks_counts():
+    stats = dict(needed = 10, vram_hits = 7, ram_hits = 2, disk_reads = 3, copies = 4)
+    stream = SimpleNamespace(ram_of = {1: 1, 2: 2}, num_ram = 36, stats = stats)
+    torch = SimpleNamespace(cuda = SimpleNamespace(mem_get_info = lambda _: (1, 4)))
+    assert golem_exl3.Engine.read_tiers(torch, 32, stream) == dict(
+        vram_free = 1, vram_total = 4, ram_fill = 0.5, experts = dict(needed = 10, vram_hits = 7, ram_hits = 2, disk_reads = 3))
+    whole = golem_exl3.Engine.read_tiers(torch, 32, None)
+    assert whole["experts"] is None and whole["ram_fill"] is None

@@ -21,6 +21,7 @@ pub struct Spawn {
     pub coresident: bool,
     pub overcommit: bool,
     pub sinks: TurnSinks,
+    pub reserve: golem_server::Reserve,
 }
 
 /// One kind of model on disk. No method has a default body: a kind that

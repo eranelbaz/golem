@@ -13,7 +13,7 @@ import select
 import socket
 import sys
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
@@ -68,6 +68,10 @@ class Weights:
     experts: int
     layers: int                 # with experts
     count: int                  # experts per layer
+
+    def times(self, parallel):
+        """The same model holding `parallel` conversations"""
+        return replace(self, state = self.state * parallel, recurrent = self.recurrent * parallel)
 
 
 class Lines:
@@ -144,11 +148,20 @@ def default_reserve(total):
     return max(3 * GIB // 2, total // 100 * 6)
 
 
+def left_by_others(used, free, total, planned):
+    """(VRAM to count as used by others, RAM to count as free): golem instances may not use yet what they planned"""
+    vram, ram = planned
+    return max(used, vram), min(free, total - ram)
+
+
+def work_bytes(ctx, chunk):
+    # 4 bytes per ctx and chunk token, as GGUF's measured buffers grow (T8_MEASURED): 1 GiB more at ctx 131072
+    return (WORK + 4 * ctx * 2048) * max(chunk, 2048) // 2048
+
+
 def expert_room(total, others, reserve, loaded, weights, ctx, chunk):
     """Bytes left on the card for a model's experts; `loaded` is what other models hold"""
-    # 4 bytes per ctx and chunk token, as GGUF's measured buffers grow (T8_MEASURED): 1 GiB more at ctx 131072
-    work = (WORK + 4 * ctx * 2048) * max(chunk, 2048) // 2048
-    return total - others - reserve - DRIVER - work - loaded - weights.other - weights.state
+    return total - others - reserve - DRIVER - work_bytes(ctx, chunk) - loaded - weights.other - weights.state
 
 
 def slot_size(weights):
@@ -183,7 +196,8 @@ def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, ove
     `preflight_mlock` in golem-cli's run.rs. `experts` is 0 for a model that is on the card whole"""
     snapshots = max(2 * GIB, 2 * state) if snapshot_ram is None else snapshot_ram
     if 0 < snapshots < state:
-        raise ValueError(f"snapshot_ram_gib is below one full conversation ({state / GIB:.2f} GiB); raise it, or 0 for none")
+        raise ValueError(f"snapshot_ram_gib is below one full conversation per parallel request ({state / GIB:.2f} GiB); "
+                         "raise it, or 0 for none")
     pool = 0
     if experts and wanted_gib:
         pool = min(wanted_gib * GIB, experts)
@@ -220,6 +234,12 @@ def split_snapshots(snapshots, weights):
     return snapshots - recurrent, recurrent
 
 
+def locked_bytes(pool, pages, tier):
+    """The expert pool, and the saved K/V pages if the fork could pin them"""
+    pinned = tier is not None and tier.arena is not None and tier.arena.pinned
+    return pool + (pages if pinned else 0)
+
+
 def cache_options(types, one_type):
     """Arguments for a cache of golem's `k/v` types; `one_type`: the model stores K and V as one"""
     k, v = types.split("/")
@@ -244,16 +264,16 @@ def finish(result, stop):
     return "stop", tokens - (reason == "stop_token"), None
 
 
-def weigh(config, model, cache):
+def weigh(config, model, cache, parallel):
     host = tuple(module.key + "." for module in model if module.caps.get("prefer_cpu"))
     sizes = {key: config.stc.get_tensor_size(key)
              for module in model.modules for key in config.stc.list_tensors(module.key) if not key.startswith(host)}
     experts = {key: size for key, size in sizes.items() if ".experts." in key}
     names = {tuple(key.split(".experts.")) for key in experts}
-    recurrent = int(sum(layer.storage_size() for layer in cache.recurrent_layers.values()))
+    recurrent = int(sum(layer.storage_size() for layer in cache.recurrent_layers.values())) // parallel
     return Weights(
         other = sum(sizes.values()) - sum(experts.values()),
-        state = int(sum(layer.storage_size() for layer in cache.layers.values())) + recurrent,
+        state = int(sum(layer.storage_size() for layer in cache.layers.values())) // parallel + recurrent,
         recurrent = recurrent,
         experts = sum(experts.values()),
         layers = len({layer for layer, _ in names}),
@@ -431,9 +451,11 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
     mask = np.empty(((vocabulary.vocab_size + 31) // 32,), dtype = np.int32)
 
     class ToolCalls(Filter):
+        failed = None                               # `iterate` could not say whose exception it is
+
         def check(self):
-            if matcher.is_error():
-                raise Refused(f"tool-call grammar: {matcher.get_error().splitlines()[0]}")
+            if self.failed is None and matcher.is_error():
+                self.failed = f"tool-call grammar: {matcher.get_error().splitlines()[0]}"
 
         def reset(self):
             matcher.reset()
@@ -441,20 +463,26 @@ def tool_filter(tokenizer, vocabulary, grammar, trigger, prefix):
             self.check()
 
         def accept_token(self, token):
-            matcher.consume_token(token)
-            self.check()
+            if self.failed is None:
+                matcher.consume_token(token)
+                self.check()
 
         def get_next_logit_mask(self):
-            matcher.unsafe_compute_mask_ptr(mask.ctypes.data, mask.nbytes)
-            self.check()
+            if self.failed is None:
+                matcher.unsafe_compute_mask_ptr(mask.ctypes.data, mask.nbytes)
+                self.check()
+            if self.failed is not None:
+                mask.fill(-1)                       # anything: the request is cancelled after this step
             return torch.from_numpy(mask).unsqueeze(0)
 
         def is_completed(self):
-            return matcher.is_stopped()
+            return self.failed is None and matcher.is_stopped()     # a failed matcher counts as stopped too
 
     result = ToolCalls(tokenizer, first[0] if trigger else None, None, True)
     result.check()
     result.reset()
+    if result.failed:
+        raise Refused(result.failed)
     return result
 
 
@@ -465,16 +493,30 @@ class Loaded:
     generator: object
     ctx: int
     eos: list
+    ram: int                        # the pool and the saved state
     vocabulary: object = None       # built for the first request with tools
+
+
+@dataclass
+class Running:
+    job: object
+    stop: list
+    prompt_tokens: int
+    penalties: list
+    grammar: object
+    model: str = None
 
 
 class Engine:
     def __init__(self):
-        self.models = {}
+        self.models, self.running = {}, {}
+        self.generator = None           # of the running requests: golem drains before it switches models
+        self.debris = []                # (model, config) of failed loads
 
     def load(self, model, path, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, coresident, overcommit):
-        """Returns `notes` on settings that could not be met as given and the bytes of RAM `locked`"""
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others):
+        """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
+        as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
         import torch
         from exllamav3 import Cache, Config, Generator, Model, Tokenizer
         from exllamav3.cache import CacheLayer_quant
@@ -490,13 +532,17 @@ class Engine:
         net = Model.from_config(config)
         ctx = -(-ctx // PAGE) * PAGE
         chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)
-        cache = Cache(net, max_num_tokens = ctx + PAGE, max_batch_size = 1, **options)     # exllamav3 keeps one token back
-        weights = weigh(config, net, cache)
+        # exllamav3 keeps one token back
+        cache = Cache(net, max_num_tokens = (ctx + PAGE) * parallel, max_batch_size = parallel, **options)
+        weights = weigh(config, net, cache, parallel)
+        held = weights.times(parallel)
 
         place = torch.cuda.get_device_properties(0)
-        total, others = card_memory(place.pci_domain_id, place.pci_bus_id, place.pci_device_id)
+        total, used = card_memory(place.pci_domain_id, place.pci_bus_id, place.pci_device_id)
+        others, free = left_by_others(used, kilobytes("/proc/meminfo", "MemAvailable"),
+                                      kilobytes("/proc/meminfo", "MemTotal"), others)
         reserve = default_reserve(total) if vram_reserve is None else vram_reserve
-        room = expert_room(total, others, reserve, torch.cuda.memory_allocated(), weights, ctx, chunk)
+        room = expert_room(total, others, reserve, torch.cuda.memory_allocated(), held, ctx, chunk)
         notes = []
         per_layer = weights.count
         if weights.count:
@@ -509,10 +555,10 @@ class Engine:
         if streamed and coresident:
             raise ValueError("coresident models must fit on the card whole")
         pool, snapshots, short = split_ram(
-            kilobytes("/proc/meminfo", "MemAvailable"), lockable_ram(), whole_pool(weights) if streamed else 0,
-            ram_experts_gib, snapshot_ram, weights.state, overcommit)
+            free, lockable_ram(), whole_pool(weights) if streamed else 0,
+            ram_experts_gib, snapshot_ram, held.state, overcommit)
         notes += short
-        pages, checkpoints = split_snapshots(snapshots, weights)
+        pages, checkpoints = split_snapshots(snapshots, held)
         params = config.infer_params
         params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0
         params.moe_stream_ram_gib = pool / GIB
@@ -522,21 +568,30 @@ class Engine:
             net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
             tokenizer = Tokenizer.from_config(config)
             hide_control_tokens(tokenizer)
-            generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = 1,
+            generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = parallel,
                                   max_chunk_size = chunk, cpu_cache_size = pages, recurrent_cache_size = checkpoints)
-        except BaseException:
-            net.unload()
-            config.stc.close()
-            raise
+        except BaseException as e:
+            self.load_failed(net, config, e)
         finally:
             if weights.count and not streamed:
                 with contextlib.suppress(OSError):
                     drop_page_cache(path)
-        self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list))
+        self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list), pool + snapshots)
         log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
             f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
             f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stdout)
-        return dict(notes = notes, locked = pool + pages)       # recurrent checkpoints are ordinary memory
+        # Recurrent checkpoints are ordinary memory
+        return dict(notes = notes, locked = locked_bytes(pool, pages, generator.cpu_page_cache),
+                    vram = torch.cuda.memory_allocated() + DRIVER + work_bytes(ctx, chunk) + reserve,
+                    ram = HOST + sum(loaded.ram for loaded in self.models.values()))
+
+    def load_failed(self, net, config, e):
+        """Keeps the half loaded model for `recover`. A fatal answer goes out without it, so nothing is freed before
+        golem has its answer; any other error is answered after it (`serve`)"""
+        self.debris.append((net, config))
+        if isinstance(e, RuntimeError) and "HIP" in str(e) and not out_of_memory(e):
+            raise Broken(f"{type(e).__name__}: {e}") from e
+        raise e
 
     def unload(self, model):
         loaded = self.models.pop(model)
@@ -545,11 +600,19 @@ class Engine:
         loaded.model.unload()
         loaded.model.config.stc.close()
         del loaded
+        self.generator = None
         self.recover()
 
     def recover(self):
         """Frees what a failed request or a dropped model left in reference cycles; fails if the card is dead"""
         import torch
+        while self.debris:
+            net, config = self.debris.pop()
+            net.unload()
+            with contextlib.suppress(OSError):
+                drop_page_cache(config.stc.directory)      # `load` did it while the files were still mapped
+            config.stc.close()
+            del net, config                         # or the collection below would miss them
         gc.collect()
         torch.cuda.empty_cache()
         if torch.cuda.is_initialized():
@@ -563,8 +626,7 @@ class Engine:
         for model in list(self.models):
             self.unload(model)
 
-    def generate(self, request, emit, cancelled):
-        """Emits text and progress; returns the final reply once the job is gone from the generator"""
+    def start(self, request):
         from exllamav3 import Job
         from exllamav3.generator.sampler import ComboSampler
         from exllamav3.generator.sampler.custom import SS_PresFreqP
@@ -575,11 +637,11 @@ class Engine:
         prompt_tokens, stop = ids.shape[-1], request["stop"]
         if prompt_tokens >= loaded.ctx:
             raise Overflow(prompt_tokens, loaded.ctx)
-        filters = []
+        grammar = None
         if tools := request["tool_grammar"]:
             if loaded.vocabulary is None:
                 loaded.vocabulary = grammar_vocabulary(tokenizer)
-            filters.append(tool_filter(tokenizer, loaded.vocabulary, **tools))
+            grammar = tool_filter(tokenizer, loaded.vocabulary, **tools)
         sampler = ComboSampler(
             temperature = request["temperature"], top_p = request["top_p"], top_k = request["top_k"],
             freq_p = request["frequency_penalty"], pres_p = request["presence_penalty"],
@@ -592,45 +654,34 @@ class Engine:
             seed = request["seed"],
             stop_conditions = [*loaded.eos, *filter(None, stop)],
             decode_special_tokens = True,
-            filters = filters,
-            sampler = sampler)
-        done = dict(event = "done", prompt_tokens = prompt_tokens)
-        generator.enqueue(job)
+            filters = [] if grammar is None else [grammar],
+            sampler = sampler,
+            identifier = request["id"])
+        self.enqueue(generator, request["id"], Running(job, stop, prompt_tokens, penalties, grammar, request["model"]))
+
+    def enqueue(self, generator, rid, running):
+        self.generator = generator
         try:
-            while not cancelled():
-                for step in penalties:                  # generated tokens only, never the prompt
-                    step.sustain_range = min(PENALTY_TOKENS, max(0, job.new_tokens))
-                last, sent = None, False
-                for result in self.step(generator.iterate):
-                    if result.get("text"):
-                        emit(event = "text", text = result["text"])
-                        sent = True
-                    if result["eos"]:
-                        last = result
-                if last is not None:
-                    reason, tokens, index = finish(last, stop)
-                    return dict(done, finish = reason, completion_tokens = tokens, stop_index = index)
-                if not sent:
-                    emit(event = "progress")
-            tokens = max(0, job.new_tokens)
-            self.step(lambda: generator.cancel(job))    # keeps a checkpoint, so a retry does not start over
-            return dict(done, finish = "cancelled", completion_tokens = tokens, stop_index = None)
-        except Broken:
-            raise                                       # the card may not answer any more
+            generator.enqueue(running.job)          # not through `step`: a bad request is no broken engine
         except BaseException:
-            pages = generator.pagetable
-            try:
-                generator.clear_queue()
-            except Exception as e:
-                if not out_of_memory(e):
-                    raise Broken(f"{type(e).__name__}: {e}") from e
-            finally:                                    # a page the failed prompt half overwrote would look valid
-                generator.active_jobs.clear()
-                generator.pending_jobs.clear()
-                age = pages.access_serial
-                pages.reset_page_table()
-                pages.access_serial = pages.last_defrag_serial = age    # saved pages in RAM keep their order
+            generator.cancel(running.job)           # it has no pages yet: removes it from the queue, if it got there
             raise
+        self.running[rid] = running
+
+    def report(self, e, rids):
+        """The stack goes to golem's log: a reply carries only the message"""
+        log(f"exl3: request {', '.join(map(str, rids))} failed\n{''.join(traceback.format_exception(e))}", sys.stderr)
+
+    @staticmethod
+    def classify(e):
+        """`e`, or as `Broken` or `Lost` if later requests would meet it too"""
+        if isinstance(e, (Broken, Lost, Refused)):
+            return e
+        if type(e).__name__ == "ExpertReadError" or "short read" in str(e):     # the latter from the n-gram table
+            return Lost(f"{type(e).__name__}: {e}")
+        if out_of_memory(e) or isinstance(e, OSError):                          # e.g. no room for Triton's kernel cache
+            return e
+        return Broken(f"{type(e).__name__}: {e}")
 
     @staticmethod
     def step(work):
@@ -641,53 +692,191 @@ class Engine:
                 if result["stage"] == "error":
                     raise result["error"]
             return results
-        except Refused:
-            raise
         except Exception as e:
-            if type(e).__name__ == "ExpertReadError" or "short read" in str(e):     # the latter from the n-gram table
-                raise Lost(f"{type(e).__name__}: {e}") from e
-            if out_of_memory(e) or isinstance(e, OSError):      # e.g. no room for Triton's kernel cache
+            known = Engine.classify(e)
+            if known is e:
                 raise
-            raise Broken(f"{type(e).__name__}: {e}") from e
+            raise known from e
+
+    def abandon(self, e, emit):
+        """Ends every request: after a failure that names no job, or one that every request would meet"""
+        self.report(e, self.running)
+        e = self.classify(e)
+        if not isinstance(e, Broken):               # a dead card may not answer
+            pages = self.generator.pagetable
+            try:
+                self.generator.clear_queue()
+            except Exception as cleanup:
+                self.report(cleanup, self.running)
+                if not out_of_memory(cleanup):
+                    e = Broken(f"{type(cleanup).__name__}: {cleanup}")
+            finally:                                # a page the failed prompt half overwrote would look valid
+                self.generator.active_jobs.clear()
+                self.generator.pending_jobs.clear()
+                age = pages.access_serial
+                pages.reset_page_table()
+                pages.access_serial = pages.last_defrag_serial = age    # saved pages in RAM keep their order
+        rids, self.running = list(self.running), {}
+        error = failure(e)
+        for rid in rids:
+            emit(**error, id = rid)
+
+    def tiers(self, model):
+        """For `done`. `None` if they cannot be read: that must not cost the request its answer"""
+        import torch
+        from exllamav3.modules.expert_stream import STAGING_SLOTS, current_stream
+        try:
+            return self.read_tiers(torch, STAGING_SLOTS, current_stream(self.models[model].model.config))
+        except Exception as e:
+            log(f"exl3: no metrics: {type(e).__name__}: {e}", sys.stderr)
+
+    @staticmethod
+    def read_tiers(torch, staging, stream):
+        free, total = torch.cuda.mem_get_info(0)
+        return dict(
+            vram_free = free, vram_total = total,
+            ram_fill = None if stream is None else len(stream.ram_of) / (stream.num_ram - staging),
+            experts = None if stream is None else
+                {k: stream.stats[k] for k in ("needed", "vram_hits", "ram_hits", "disk_reads")})
+
+    def done(self, rid, how, tokens, index):
+        running = self.running.pop(rid)
+        tiers = dict(tiers = self.tiers(running.model)) if running.model else {}
+        return dict(tiers, event = "done", id = rid, finish = how, prompt_tokens = running.prompt_tokens,
+                    completion_tokens = tokens, stop_index = index)
+
+    def withdraw(self, rid, emit):
+        """Takes one job out of the generator. Returns the error reply if that failed for this job alone; if every
+        request had to end, `running` is empty afterwards"""
+        job = self.running[rid].job
+        try:
+            self.step(lambda: self.generator.cancel(job))   # keeps a checkpoint, so a retry does not start over
+        except (Broken, Lost) as e:
+            self.abandon(e, emit)
+        except Exception as e:
+            left = self.generator.active_jobs + self.generator.pending_jobs
+            if all(other is job for other in left):     # it may have failed in `defrag`, with K/V pages half moved
+                return self.abandon(e, emit)
+            self.report(e, [rid])
+            self.generator.reap_failed_job(job, e, [])
+            return failure(e)
+
+    def cancel(self, rid, emit):
+        if running := self.running.get(rid):
+            tokens = max(0, running.job.new_tokens)
+            error = self.withdraw(rid, emit)
+            if error is not None:
+                del self.running[rid]
+                emit(**error, id = rid)
+            elif rid in self.running:
+                emit(**self.done(rid, "cancelled", tokens, None))
+
+    def advance(self, emit):
+        """One `iterate()` call. A failure that names no job ends every request"""
+        for running in self.running.values():
+            for step in running.penalties:          # generated tokens only, never the prompt
+                step.sustain_range = min(PENALTY_TOKENS, max(0, running.job.new_tokens))
+        try:
+            results = self.generator.iterate()
+        except Exception as e:
+            return self.abandon(e, emit)
+        sent = set()
+        for result in results:
+            rid = result["job"].identifier          # an error result has no `identifier` of its own
+            if rid not in self.running:
+                continue
+            if result["stage"] == "error":
+                e = self.classify(result["error"])
+                if isinstance(e, (Broken, Lost)):
+                    return self.abandon(result["error"], emit)
+                self.report(e, [rid])
+                del self.running[rid]
+                emit(**failure(e), id = rid)
+                continue
+            grammar = self.running[rid].grammar
+            if grammar is not None and grammar.failed:
+                continue                            # refused below, also when the job has just ended
+            if result.get("text"):
+                emit(event = "text", id = rid, text = result["text"])
+                sent.add(rid)
+            if result["eos"]:
+                emit(**self.done(rid, *finish(result, self.running[rid].stop)))
+        for rid, running in list(self.running.items()):
+            if running.grammar is not None and running.grammar.failed:
+                self.withdraw(rid, emit)
+                if self.running.pop(rid, None) is None:
+                    return                          # every request has ended
+                emit(**failure(Refused(running.grammar.failed)), id = rid)
+            elif rid not in sent:
+                emit(event = "progress", id = rid)
 
 
 def serve(sock, engine):
-    """Answers every message but `cancel` with exactly one final reply, after its cleanup; a fatal one at once"""
-    lines = Lines(sock)
+    """Every `generate` gets exactly one final reply with its `id`, `load` and `unload` one each. Error replies go out
+    after the cleanup; a fatal one goes out at once, and ends every request at golem's end"""
+    lines, failed = Lines(sock), []
+
+    def send(event):
+        sock.sendall((json.dumps(event) + "\n").encode())
 
     def emit(**event):
-        sock.sendall((json.dumps(event) + "\n").encode())
+        if event["event"] == "error" and event["kind"] != "fatal":
+            failed.append(event)                    # sent by `settle`, outside `except`, which holds the traceback
+        else:
+            send(event)
+
+    def settle():
+        if not failed:
+            return
+        try:
+            engine.recover()
+        except Exception as e:
+            log(traceback.format_exc(), sys.stderr)
+            why = f"then the card failed: {type(e).__name__}: {e}"
+            failed[:] = [{**event, **failure(Broken(f"{event['message']}; {why}"))} for event in failed]
+        for event in [event for event in failed if event["kind"] == "memory"][:-1]:
+            event["kind"] = "request"               # one step's shortages are one failure to golem
+        for event in failed:
+            send(event)
+        failed.clear()
+
+    def handle(message):
+        op, reply = message.pop("op"), None
+        rid = {"id": message["id"]} if "id" in message else {}
+        try:
+            if op == "load":
+                reply = dict(event = "loaded", **engine.load(**message))
+            elif op == "unload":
+                engine.unload(**message)
+                reply = dict(event = "unloaded")
+            elif op == "generate":
+                engine.start(message)
+            elif op == "cancel":
+                engine.cancel(message["id"], emit)
+        except ConnectionError:
+            raise
+        except Overflow as e:
+            reply = dict(event = "overflow", prompt_tokens = e.prompt_tokens, ctx = e.ctx, **rid)
+        except Exception as e:
+            log(traceback.format_exc(), sys.stderr)
+            reply = dict(failure(e), **rid)
+        if reply is not None:
+            emit(**reply)
 
     try:
         emit(event = "ready")
-        while (message := lines.next()) is not None:
-            op, reply = message.pop("op"), None
-            try:
-                if op == "load":
-                    reply = dict(event = "loaded", **engine.load(**message))
-                elif op == "unload":
-                    engine.unload(**message)
-                    reply = dict(event = "unloaded")
-                elif op == "generate":
-                    reply = engine.generate(message, emit, lines.poll)
-            except ConnectionError:
-                raise
-            except Overflow as e:
-                reply = dict(event = "overflow", prompt_tokens = e.prompt_tokens, ctx = e.ctx)
-            except Exception as e:
-                log(traceback.format_exc(), sys.stderr)
-                reply = failure(e)
-            if reply is not None:
-                if reply["event"] == "error" and reply["kind"] != "fatal":  # outside `except`, which holds the traceback
-                    try:
-                        engine.recover()
-                    except Exception as e:
-                        reply = failure(Broken(f"{reply['message']}; then the card failed: {type(e).__name__}: {e}"))
-                emit(**reply)
+        while True:
+            if not engine.running or lines.poll():
+                if (message := lines.next()) is None:
+                    break
+                handle(message)
+            else:
+                engine.advance(emit)
+            settle()
     except ConnectionError:
         pass
     finally:
-        with contextlib.suppress(OSError):              # golem sees the end even if the card never answers again
+        with contextlib.suppress(OSError):          # golem sees the end even if the card never answers again
             sock.shutdown(socket.SHUT_RDWR)
         engine.close()
 

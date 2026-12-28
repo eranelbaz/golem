@@ -1,7 +1,7 @@
 //! EXL3 models on `engine/golem_exl3.py`, which sits in this process at the
 //! other end of a socket pair and speaks one JSON object per line.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -23,6 +23,10 @@ use serde_json::{Value, json};
 use super::engine::{Engine, LoadedModel, Turn};
 use super::{HealthState, ServeState, TurnSinks, WorkerHandle};
 use crate::metrics::MetricsSnapshot;
+
+/// Called with the (VRAM, RAM) in use, or `None` before a load; returns what
+/// other instances have planned.
+pub type Reserve = Box<dyn Fn(Option<(u64, u64)>) -> (u64, u64) + Send>;
 
 /// How often a running request's cancel flag is checked.
 const POLL: Duration = Duration::from_millis(100);
@@ -80,26 +84,57 @@ enum Reply {
     Loaded {
         notes: Vec<String>,
         locked: u64,
+        #[serde(default)]
+        vram: u64,
+        #[serde(default)]
+        ram: u64,
     },
     Unloaded,
-    Progress,
+    Progress {
+        id: usize,
+    },
     Text {
+        id: usize,
         text: String,
     },
     Done {
+        id: usize,
         finish: Finish,
         prompt_tokens: u32,
         completion_tokens: u32,
         stop_index: Option<u32>,
+        tiers: Option<Tiers>,
     },
     Overflow {
+        id: usize,
         prompt_tokens: u32,
         ctx: u32,
     },
     Error {
+        /// Of a request; `load` and `unload` have none.
+        id: Option<usize>,
         message: String,
         kind: Kind,
     },
+}
+
+/// `Engine.tiers` in `engine/golem_exl3.py`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct Tiers {
+    vram_free: u64,
+    vram_total: u64,
+    /// `None`, like `experts`, when the model is on the card whole.
+    ram_fill: Option<f64>,
+    experts: Option<Experts>,
+}
+
+/// Counts since the model's load.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct Experts {
+    needed: u64,
+    vram_hits: u64,
+    ram_hits: u64,
+    disk_reads: u64,
 }
 
 /// `failure` in `engine/golem_exl3.py`.
@@ -202,6 +237,13 @@ struct Exl3Engine<F: FnOnce()> {
     names: Vec<String>,
     coresident: bool,
     overcommit: bool,
+    reserve: Reserve,
+    /// What the last load reported.
+    used: Option<(u64, u64)>,
+    /// `Exl3Model::locked` of all loaded models.
+    locked: Rc<Cell<u64>>,
+    /// `MetricsSnapshot::exl3_experts`.
+    experts: Rc<Cell<[u64; 4]>>,
     /// Dropped after `link`, whose end ends the Python loop.
     _exit: OnExit<F>,
 }
@@ -220,6 +262,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             (true, 0) => 2048,
             (true, n) => n,
         };
+        let others = (self.reserve)(None);
         let mut link = self.link.borrow_mut();
         link.send(&json!({
             "op": "load",
@@ -233,11 +276,20 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             "cache_types": format!("{}/{}", cfg.cache_type_k, cfg.cache_type_v),
             "prefill_ubatch": chunk,
             "snapshot_ram": cfg.snapshot_ram_bytes,
+            "parallel": cfg.parallel,
             "coresident": self.coresident,
             "overcommit": self.overcommit,
+            "others": [others.0, others.1],
         }))?;
         let locked = match link.wait()? {
-            Reply::Loaded { notes, locked } => {
+            Reply::Loaded {
+                notes,
+                locked,
+                vram,
+                ram,
+            } => {
+                self.used = Some((vram, ram));
+                (self.reserve)(self.used);
                 for note in notes {
                     tracing::warn!("model `{name}`: {note}");
                 }
@@ -246,25 +298,37 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             Reply::Error {
                 message,
                 kind: Kind::Fatal,
+                ..
             } => return Err(link.lost(message)),
-            Reply::Error { message, .. } => return Err(EngineError::Exl3(message)),
+            Reply::Error { message, .. } => {
+                if self.used.is_some() {
+                    (self.reserve)(self.used);
+                }
+                return Err(EngineError::Exl3(message));
+            }
             r => return Err(link.unexpected(&r)),
         };
         drop(link);
+        self.locked.set(self.locked.get() + locked);
         Ok(Exl3Model {
             link: self.link.clone(),
             name: name.clone(),
             chat,
             n_predict: cfg.n_predict,
             locked,
-            turn: None,
-            parser: None,
+            all_locked: self.locked.clone(),
+            experts: self.experts.clone(),
+            last: [0; 4],
+            tiers: None,
+            slots: (0..cfg.parallel).map(|_| None).collect(),
+            parsers: (0..cfg.parallel).map(|_| None).collect(),
             short: Vec::new(),
             storage_lost: false,
         })
     }
 
     fn unload(&mut self, model: Exl3Model) {
+        self.locked.set(self.locked.get() - model.locked);
         let mut link = self.link.borrow_mut();
         // An error has made the worker fatal: what stays allocated is unknown,
         // and no other model may load.
@@ -297,9 +361,11 @@ struct Running {
     cancel: Arc<AtomicBool>,
     cancel_sent: bool,
     prompt: String,
+    /// It has sent text.
+    spoke: bool,
 }
 
-/// A model of the Python engine, with one slot.
+/// A model of the Python engine. A slot's index is its request's `id`.
 struct Exl3Model {
     link: Rc<RefCell<Link>>,
     name: String,
@@ -307,9 +373,15 @@ struct Exl3Model {
     n_predict: u32,
     /// Bytes of the expert pool and the saved K/V pages.
     locked: u64,
-    turn: Option<Running>,
-    /// Of the running or just finished turn.
-    parser: Option<OutputParser>,
+    all_locked: Rc<Cell<u64>>,
+    experts: Rc<Cell<[u64; 4]>>,
+    /// This model's share of `experts`.
+    last: [u64; 4],
+    /// Of the last finished turn.
+    tiers: Option<Tiers>,
+    slots: Vec<Option<Running>>,
+    /// Of the running or just finished turns.
+    parsers: Vec<Option<OutputParser>>,
     /// Prompts that ran out of memory since the last answer.
     short: Vec<String>,
     storage_lost: bool,
@@ -321,14 +393,20 @@ impl LoadedModel for Exl3Model {
     }
 
     fn free_slots(&mut self) -> usize {
-        usize::from(self.turn.is_none())
+        self.slots.iter().filter(|s| s.is_none()).count()
     }
 
     fn admit(&mut self, turn: Turn) -> Result<usize, EngineError> {
+        let id = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| EngineError::Exl3("no free slot".into()))?;
         let tools = turn.rendered.tool_grammar()?;
         let s = &turn.sampling;
         let request = json!({
             "op": "generate",
+            "id": id,
             "model": self.name,
             "prompt": turn.rendered.prompt,
             "max_tokens": turn.max_tokens.unwrap_or(self.n_predict),
@@ -348,34 +426,58 @@ impl LoadedModel for Exl3Model {
         });
         // A lost engine is not the request's fault: `step` reports it.
         let _ = self.link.borrow_mut().send(&request);
-        self.parser = turn.parsed.then_some(turn.rendered.parser);
-        self.turn = Some(Running {
+        self.parsers[id] = turn.parsed.then_some(turn.rendered.parser);
+        self.slots[id] = Some(Running {
             cancel: turn.cancel,
             cancel_sent: false,
             prompt: turn.rendered.prompt,
+            spoke: false,
         });
-        Ok(0)
+        Ok(id)
     }
 
     /// Waits for one reply, so a silent engine shows as stalled.
     fn step(&mut self, out: &mut dyn FnMut(usize, SlotEvent)) -> Result<(), EngineError> {
-        let Some(turn) = self.turn.as_mut() else {
+        if self.slots.iter().all(Option::is_none) {
             return Ok(());
-        };
+        }
         let mut link = self.link.borrow_mut();
         let reply = loop {
-            if !turn.cancel_sent && turn.cancel.load(Ordering::SeqCst) {
-                link.send(&json!({"op": "cancel"}))?;
-                turn.cancel_sent = true;
+            for (id, turn) in self.slots.iter_mut().enumerate() {
+                if let Some(t) = turn
+                    && !t.cancel_sent
+                    && t.cancel.load(Ordering::SeqCst)
+                {
+                    link.send(&json!({"op": "cancel", "id": id}))?;
+                    t.cancel_sent = true;
+                }
             }
             if let Some(r) = link.recv()? {
                 break r;
             }
         };
+        let id = match &reply {
+            Reply::Progress { id }
+            | Reply::Text { id, .. }
+            | Reply::Done { id, .. }
+            | Reply::Overflow { id, .. } => Some(*id),
+            Reply::Error { id, .. } => *id,
+            _ => None,
+        };
+        let answering = self
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(i, s)| Some(i) != id && s.as_ref().is_some_and(|t| t.spoke));
+        let Some((id, turn)) = id.and_then(|id| Some((id, self.slots.get_mut(id)?.as_mut()?)))
+        else {
+            return Err(link.unexpected(&reply));
+        };
         let end = match reply {
-            Reply::Progress => return Ok(()),
-            Reply::Text { text } => {
-                out(0, SlotEvent::Text(text));
+            Reply::Progress { .. } => return Ok(()),
+            Reply::Text { text, .. } => {
+                turn.spoke = true;
+                out(id, SlotEvent::Text(text));
                 return Ok(());
             }
             Reply::Done {
@@ -383,7 +485,20 @@ impl LoadedModel for Exl3Model {
                 prompt_tokens,
                 completion_tokens,
                 stop_index,
+                tiers,
+                ..
             } => {
+                self.tiers = tiers;
+                if let Some(e) = tiers.and_then(|t| t.experts) {
+                    let waited = e.needed.saturating_sub(e.vram_hits + e.ram_hits);
+                    let now = [e.vram_hits, e.ram_hits, waited, e.disk_reads];
+                    let mut total = self.experts.get();
+                    for ((sum, now), last) in total.iter_mut().zip(now).zip(self.last) {
+                        *sum += now.saturating_sub(last);
+                    }
+                    self.experts.set(total);
+                    self.last = now;
+                }
                 let finish = match finish {
                     Finish::Stop => FinishReason::Stop,
                     Finish::Length => FinishReason::Length,
@@ -399,13 +514,13 @@ impl LoadedModel for Exl3Model {
                     stop_sequence: stop_index,
                 })
             }
-            Reply::Overflow { prompt_tokens, ctx } => {
-                SlotEvent::Failed(EngineError::ContextOverflow {
-                    prompt: prompt_tokens,
-                    n_ctx: ctx,
-                })
-            }
-            Reply::Error { message, kind } => match kind {
+            Reply::Overflow {
+                prompt_tokens, ctx, ..
+            } => SlotEvent::Failed(EngineError::ContextOverflow {
+                prompt: prompt_tokens,
+                n_ctx: ctx,
+            }),
+            Reply::Error { message, kind, .. } => match kind {
                 Kind::Fatal => return Err(link.lost(message)),
                 Kind::Storage => {
                     tracing::error!("model `{}`: {message}", self.name);
@@ -413,6 +528,10 @@ impl LoadedModel for Exl3Model {
                     return Err(EngineError::StorageUnavailable);
                 }
                 Kind::Memory => {
+                    // The engine works: another request is answering.
+                    if answering {
+                        self.short.clear();
+                    }
                     if !self.short.contains(&turn.prompt) {
                         self.short.push(std::mem::take(&mut turn.prompt));
                     }
@@ -429,13 +548,13 @@ impl LoadedModel for Exl3Model {
             r => return Err(link.unexpected(&r)),
         };
         drop(link);
-        self.turn = None;
-        out(0, end);
+        self.slots[id] = None;
+        out(id, end);
         Ok(())
     }
 
-    fn parser(&self, _: usize) -> Option<&OutputParser> {
-        self.parser.as_ref()
+    fn parser(&self, slot: usize) -> Option<&OutputParser> {
+        self.parsers[slot].as_ref()
     }
 
     fn storage_lost(&mut self) -> bool {
@@ -453,13 +572,17 @@ impl LoadedModel for Exl3Model {
         None
     }
 
-    /// Not reported by the engine, like all other counters.
     fn skip_ratio(&mut self) -> Option<f64> {
-        None
+        let e = self.tiers?.experts?;
+        (e.needed > 0).then(|| e.vram_hits as f64 / e.needed as f64)
     }
 
     fn metrics(&mut self, m: &mut MetricsSnapshot) {
-        m.locked_ram_bytes = self.locked;
+        m.locked_ram_bytes = self.all_locked.get();
+        m.exl3_experts = Some(self.experts.get());
+        m.vram_free = self.tiers.map(|t| t.vram_free);
+        m.vram_total = self.tiers.map(|t| t.vram_total);
+        m.ram_fill = self.tiers.and_then(|t| t.ram_fill);
     }
 
     fn expert_tiers(&mut self) -> Option<ExpertTierView> {
@@ -487,6 +610,7 @@ impl LoadedModel for Exl3Model {
 /// `overcommit` skips the engine's RAM fit. The engine ends when the worker
 /// drops `link`; `on_exit` then runs on the worker thread and returns once the
 /// card is free, so that [`WorkerHandle::shutdown`] covers it.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_exl3_worker(
     models: Vec<(String, EngineConfig)>,
     idle_unload: Option<Duration>,
@@ -495,6 +619,7 @@ pub fn spawn_exl3_worker(
     overcommit: bool,
     link: UnixStream,
     on_exit: impl FnOnce() + Send + 'static,
+    reserve: Reserve,
 ) -> Result<WorkerHandle, EngineError> {
     let health = HealthState::new();
     start(
@@ -506,6 +631,7 @@ pub fn spawn_exl3_worker(
         link,
         on_exit,
         health,
+        reserve,
     )
 }
 
@@ -519,6 +645,7 @@ pub(super) fn start(
     link: UnixStream,
     on_exit: impl FnOnce() + Send + 'static,
     health: HealthState,
+    reserve: Reserve,
 ) -> Result<WorkerHandle, EngineError> {
     if coresident && models.iter().any(|(_, c)| c.ram_experts_gib > 0) {
         return Err(EngineError::InvalidConfig(
@@ -533,6 +660,10 @@ pub(super) fn start(
                 names,
                 coresident,
                 overcommit,
+                reserve,
+                used: None,
+                locked: Rc::default(),
+                experts: Rc::default(),
                 _exit: OnExit(Some(on_exit)),
             };
             let ready = engine.link.borrow_mut().wait();
@@ -600,7 +731,16 @@ pub(super) mod tests {
         coresident: bool,
         link: UnixStream,
     ) -> Result<WorkerHandle, EngineError> {
-        spawn_exl3_worker(models, idle, preload, coresident, false, link, || {})
+        spawn_exl3_worker(
+            models,
+            idle,
+            preload,
+            coresident,
+            false,
+            link,
+            || {},
+            Box::new(|_| (0, 0)),
+        )
     }
 
     /// Only `[models.*]` entries: nothing loads at start.
@@ -618,7 +758,10 @@ pub(super) mod tests {
             writeln!(&theirs, "{}", json!({"event": "ready"})).unwrap();
             for line in BufReader::new(theirs.try_clone().unwrap()).lines() {
                 let m: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                for r in replies(&m) {
+                for mut r in replies(&m) {
+                    if let (Some(id), Some(o)) = (m.get("id"), r.as_object_mut()) {
+                        o.insert("id".into(), id.clone());
+                    }
                     // The worker may be gone already.
                     let _ = writeln!(&theirs, "{r}");
                 }
@@ -631,7 +774,8 @@ pub(super) mod tests {
 
     pub fn done(finish: &str) -> Value {
         json!({"event": "done", "finish": finish, "prompt_tokens": 5, "completion_tokens": 2,
-            "stop_index": null})
+            "stop_index": null, "tiers": {"vram_free": 1, "vram_total": 4, "ram_fill": 0.5,
+            "experts": {"needed": 10, "vram_hits": 7, "ram_hits": 2, "disk_reads": 3}}})
     }
 
     fn error(message: &str, kind: &str) -> Vec<Value> {
@@ -640,7 +784,9 @@ pub(super) mod tests {
 
     pub fn usual(m: &Value) -> Vec<Value> {
         match m["op"].as_str().unwrap() {
-            "load" => vec![json!({"event": "loaded", "notes": ["a note"], "locked": 4096})],
+            "load" => vec![
+                json!({"event": "loaded", "notes": ["a note"], "locked": 4096, "vram": 1234, "ram": 99}),
+            ],
             "unload" => vec![json!({"event": "unloaded"})],
             "generate" if !m["tool_grammar"].is_null() => {
                 vec![json!({"event": "text", "text": CALL}), done("stop")]
@@ -790,6 +936,7 @@ pub(super) mod tests {
             prefill_stream: true,
             prefill_ubatch: 0,
             snapshot_ram_bytes: Some(3 << 30),
+            parallel: 2,
             ..config
         };
         let path = config.model_path.clone();
@@ -815,14 +962,364 @@ pub(super) mod tests {
             json!({"op": "load", "model": "a", "path": path, "ctx": 4096, "ram_experts_gib": 40,
                 "device_cache_experts": 22, "vram_experts_frac": 0.5,
                 "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
-                "snapshot_ram": 3_u64 << 30, "coresident": false, "overcommit": false})
+                "snapshot_ram": 3_u64 << 30, "parallel": 2, "coresident": false, "overcommit": false,
+                "others": [0, 0]})
         );
         assert_eq!(
             seen[1],
-            json!({"op": "generate", "model": "a", "prompt": seen[1]["prompt"], "max_tokens": 9,
+            json!({"op": "generate", "id": 0, "model": "a", "prompt": seen[1]["prompt"], "max_tokens": 9,
                 "stop": ["x"], "seed": 3, "temperature": 0.5, "top_p": 0.25, "top_k": 7,
                 "frequency_penalty": 0.5, "presence_penalty": 0.25, "tool_grammar": null})
         );
+    }
+
+    /// A prompt with `forever` runs until cancelled, sending `progress` as the
+    /// real engine does; other words make that request fail.
+    fn busy_engine() -> (UnixStream, std::thread::JoinHandle<Vec<Value>>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        theirs
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut seen, mut held) = (Vec::new(), Vec::<Value>::new());
+            let mut lines = BufReader::new(theirs.try_clone().unwrap());
+            let mut line = Vec::new();
+            let say = |mut r: Value, id: &Value| {
+                if !id.is_null() {
+                    r["id"] = id.clone();
+                }
+                let _ = writeln!(&theirs, "{r}");
+            };
+            say(json!({"event": "ready"}), &Value::Null);
+            loop {
+                match lines.read_until(b'\n', &mut line) {
+                    Ok(0) => return seen,
+                    Ok(_) => {}
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        for id in &held {
+                            say(json!({"event": "progress"}), id);
+                        }
+                        continue;
+                    }
+                    Err(_) => return seen,
+                }
+                let m: Value = serde_json::from_slice(&line).unwrap();
+                line.clear();
+                let id = m["id"].clone();
+                let prompt = m["prompt"].as_str().unwrap_or_default();
+                let replies = if m["op"] == "cancel" {
+                    held.retain(|h| *h != id);
+                    vec![done("cancelled")]
+                } else if prompt.contains("forever") {
+                    held.push(id.clone());
+                    vec![json!({"event": "text", "text": "hmm"})]
+                } else if prompt.contains("overflow") {
+                    vec![json!({"event": "overflow", "prompt_tokens": 5000, "ctx": 4096})]
+                } else if prompt.contains("crowded") {
+                    error("no room", "memory")
+                } else if prompt.contains("bad") {
+                    error("no", "request")
+                } else if prompt.contains("die") {
+                    error("HIP error", "fatal")
+                } else if prompt.contains("disk") {
+                    error("short read", "storage")
+                } else {
+                    usual(&m)
+                };
+                for r in replies {
+                    say(r, &id);
+                }
+                seen.push(m);
+            }
+        });
+        (ours, t)
+    }
+
+    fn two(name: &str) -> (String, EngineConfig) {
+        let mut m = model(name);
+        m.1.parallel = 2;
+        m
+    }
+
+    fn said(model: &str, text: &str) -> Value {
+        let mut body = ask(model);
+        body["messages"][0]["content"] = json!(text);
+        body
+    }
+
+    fn held(w: &WorkerHandle) -> (Arc<AtomicBool>, tokio::sync::mpsc::Receiver<Event>) {
+        let (cancel, mut rx) = send(w, said("a", "forever"));
+        assert!(matches!(rx.blocking_recv(), Some(Event::Reasoning(_))));
+        (cancel, rx)
+    }
+
+    fn cancelled(rx: tokio::sync::mpsc::Receiver<Event>) {
+        let end = collect(rx).3;
+        assert!(matches!(end, Some(Event::Done(o)) if o.finish == FinishReason::Cancelled));
+    }
+
+    #[test]
+    fn two_requests_run_and_a_third_waits_for_a_slot() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a")], link);
+        let ((c0, rx0), (c1, rx1)) = (held(&w), held(&w));
+        let (_, mut third) = send(&w, ask("a"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(third.try_recv().is_err(), "admitted without a free slot");
+        c0.store(true, Ordering::SeqCst);
+        cancelled(rx0);
+        assert!(matches!(collect(third).3, Some(Event::Done(_))));
+        c1.store(true, Ordering::SeqCst);
+        cancelled(rx1);
+        stop(w);
+        let ids: Vec<_> = t
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|m| m["op"] == "generate")
+            .map(|m| m["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(0), json!(1), json!(0)]);
+    }
+
+    #[test]
+    fn a_model_switch_waits_for_every_slot() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a"), two("b")], link);
+        let ((c0, rx0), (c1, rx1)) = (held(&w), held(&w));
+        let (_, mut other) = send(&w, ask("b"));
+        c0.store(true, Ordering::SeqCst);
+        cancelled(rx0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(other.try_recv().is_err(), "switched with a request running");
+        c1.store(true, Ordering::SeqCst);
+        cancelled(rx1);
+        assert!(matches!(collect(other).3, Some(Event::Done(_))));
+        stop(w);
+        let seen = ops(&t.join().unwrap());
+        let unload = seen.iter().position(|o| o == "unload a").unwrap();
+        assert_eq!(
+            seen[..unload]
+                .iter()
+                .filter(|o| o.starts_with("cancel"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_drain_cancels_both_requests() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a")], link);
+        let ((_, rx0), (_, rx1)) = (held(&w), held(&w));
+        w.health.begin_drain();
+        for rx in [rx0, rx1] {
+            let end = collect(rx).3;
+            assert!(
+                matches!(&end, Some(Event::Failed(e)) if e.error.code == ErrorCode::Busy),
+                "{end:?}"
+            );
+        }
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_drain_refuses_a_request_for_another_model() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a"), two("b")], link);
+        let (cancel, rx) = held(&w);
+        let (_, other) = send(&w, ask("b"));
+        w.health.set(ServeState::Draining);
+        let end = collect(other).3;
+        assert!(
+            matches!(&end, Some(Event::Failed(e)) if e.error.code == ErrorCode::Busy),
+            "{end:?}"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        cancelled(rx);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn one_requests_failure_leaves_the_other_running() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a")], link);
+        let (cancel, rx) = held(&w);
+        assert_eq!(
+            failure(&w, said("a", "overflow")).0,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            failure(&w, said("a", "bad")).0,
+            ErrorCode::BackendUnavailable
+        );
+        cancel.store(true, Ordering::SeqCst);
+        cancelled(rx);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_fatal_or_storage_error_ends_both_requests() {
+        for (word, state) in [("die", ServeState::Fatal), ("disk", ServeState::FatalIo)] {
+            let (link, t) = busy_engine();
+            let w = start(vec![two("a")], link);
+            let (_, rx0) = held(&w);
+            let (_, rx1) = send(&w, said("a", word));
+            for rx in [rx0, rx1] {
+                let end = collect(rx).3;
+                match state {
+                    // The stream closes without a terminal event.
+                    ServeState::Fatal => assert!(end.is_none(), "{end:?}"),
+                    _ => assert!(
+                        matches!(&end, Some(Event::Failed(e)) if e.error.code == ErrorCode::StorageUnavailable)
+                    ),
+                }
+            }
+            assert_eq!(w.health.get(), state);
+            stop(w);
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn shortages_beside_a_running_answer_are_not_fatal() {
+        let (link, t) = busy_engine();
+        let w = start(vec![two("a")], link);
+        let (cancel, rx) = held(&w);
+        for text in ["crowded 1", "crowded 2", "crowded 3"] {
+            assert_eq!(
+                failure(&w, said("a", text)).0,
+                ErrorCode::BackendUnavailable
+            );
+        }
+        assert_eq!(w.health.get(), ServeState::Healthy);
+        cancel.store(true, Ordering::SeqCst);
+        cancelled(rx);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_reports_the_engines_counters() {
+        let (link, t) = engine(usual);
+        let w = start(vec![model("a")], link);
+        finished(&w, ask("a"));
+        until("published", || {
+            w.health.metrics.lock().unwrap().exl3_experts == Some([7, 2, 1, 3])
+        });
+        let m = *w.health.metrics.lock().unwrap();
+        assert_eq!((m.ram_fill, m.vram_fill()), (Some(0.5), Some(0.75)));
+        assert_eq!(w.health.snapshot().device_cache_skip_ratio, Some(0.7));
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn expert_counts_survive_switches_and_idle_unloads() {
+        let (link, t) = engine(usual);
+        let idle = Some(Duration::from_millis(300));
+        let w = spawn(vec![model("a"), model("b")], idle, true, false, link).unwrap();
+        for m in ["a", "b", "a"] {
+            finished(&w, ask(m));
+        }
+        let all = || w.health.metrics.lock().unwrap().exl3_experts == Some([21, 6, 3, 9]);
+        until("published", all);
+        until("idle", || w.health.get() == ServeState::Idle);
+        assert!(all());
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn no_needed_experts_is_no_ratio() {
+        let (link, t) = engine(|m| {
+            let mut r = usual(m);
+            if m["op"] == "generate" {
+                r.last_mut().unwrap()["tiers"]["experts"]["needed"] = json!(0);
+            }
+            r
+        });
+        let w = start(vec![model("a")], link);
+        finished(&w, ask("a"));
+        until("published", || {
+            w.health.metrics.lock().unwrap().exl3_experts == Some([7, 2, 0, 3])
+        });
+        assert_eq!(w.health.snapshot().device_cache_skip_ratio, None);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn locked_ram_covers_every_resident_model() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (link, t) = engine(move |m| {
+            if m["op"] == "load" && m["model"] == "b" {
+                wait.recv().unwrap();
+            }
+            usual(m)
+        });
+        let w = spawn(vec![model("a"), model("b")], None, false, true, link).unwrap();
+        let locked = || w.health.metrics.lock().unwrap().locked_ram_bytes;
+        finished(&w, ask("a"));
+        let (_, rx) = send(&w, ask("b"));
+        until("loading", || w.health.get() == ServeState::Loading);
+        let during = locked();
+        go.send(()).unwrap();
+        assert_eq!(during, 4096);
+        assert!(matches!(collect(rx).3, Some(Event::Done(_))));
+        until("both", || locked() == 8192);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_load_leaves_no_locked_ram_behind() {
+        let (link, t) = engine(|m| {
+            if m["op"] == "load" && m["model"] == "b" {
+                return error("no room", "memory");
+            }
+            usual(m)
+        });
+        let w = spawn(vec![model("a"), model("b")], None, false, true, link).unwrap();
+        finished(&w, ask("a"));
+        failure(&w, ask("b"));
+        assert_eq!(w.health.metrics.lock().unwrap().locked_ram_bytes, 0);
+        stop(w);
+        t.join().unwrap();
+    }
+
+    type Calls = Vec<Option<(u64, u64)>>;
+
+    #[test]
+    fn a_load_reserves_the_card_and_then_what_it_uses() {
+        let calls = Arc::new(std::sync::Mutex::new(Calls::new()));
+        let seen = calls.clone();
+        let reserve: Reserve = Box::new(move |used| {
+            seen.lock().unwrap().push(used);
+            (5, 6)
+        });
+        let (link, t) = engine(|m| match m["model"].as_str() {
+            Some("c") => error("no room", "memory"),
+            _ => usual(m),
+        });
+        let models = vec![model("c"), model("a"), model("b")];
+        let w = spawn_exl3_worker(models, None, false, false, false, link, || {}, reserve).unwrap();
+        failure(&w, ask("c"));
+        assert_eq!(*calls.lock().unwrap(), [None]);
+        for m in ["a", "b"] {
+            finished(&w, ask(m));
+        }
+        let used = Some((1234, 99));
+        assert_eq!(calls.lock().unwrap()[1..], [None, used, None, used]);
+        failure(&w, ask("c"));
+        assert_eq!(calls.lock().unwrap()[5..], [None, used]);
+        stop(w);
+        for m in t.join().unwrap().iter().filter(|m| m["op"] == "load") {
+            assert_eq!(m["others"], json!([5, 6]));
+        }
     }
 
     #[test]
@@ -1153,7 +1650,16 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(50));
             f.store(true, Ordering::SeqCst);
         };
-        let w = spawn_exl3_worker(vec![model("a")], None, false, false, false, link, on_exit);
+        let w = spawn_exl3_worker(
+            vec![model("a")],
+            None,
+            false,
+            false,
+            false,
+            link,
+            on_exit,
+            Box::new(|_| (0, 0)),
+        );
         let w = w.unwrap();
         finished(&w, ask("a"));
         stop(w);

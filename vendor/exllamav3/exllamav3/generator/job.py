@@ -27,7 +27,7 @@ class NonFiniteLogits(RuntimeError):
 
 # Convert list of strings to UTF32 format to pass by reference to partial matching function
 @lru_cache(100)
-def _strings_to_utf32(strings: tuple[str]) -> tuple[np.ndarray, np.ndarray] | None:
+def _cached_utf32(strings: tuple[str]) -> tuple[np.ndarray, np.ndarray] | None:
     # An empty string occupies no range in the packed buffer, and the matcher has no terminator to
     # stop it at: it would scan off the end of the buffer and can report a partial match that never
     # resolves, holding output indefinitely. An empty needle cannot match anything meaningful in
@@ -48,6 +48,12 @@ def _strings_to_utf32(strings: tuple[str]) -> tuple[np.ndarray, np.ndarray] | No
     concat_strings = np.frombuffer(concat_strings, dtype = np.uint8)
     offsets = np.frombuffer(np.array(offsets, dtype = np.int32), dtype = np.uint8)
     return concat_strings, offsets
+
+
+def _strings_to_utf32(strings: tuple[str]):
+    if sum(map(len, strings)) > 4096:          # 100 entries of client text would otherwise stay
+        return _cached_utf32.__wrapped__(strings)
+    return _cached_utf32(strings)
 
 
 class Job:

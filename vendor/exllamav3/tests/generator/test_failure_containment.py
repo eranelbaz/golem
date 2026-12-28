@@ -32,7 +32,7 @@ class StubPagetable:
 
 
 class StubSequence:
-    pass
+    allocated_pages = None
 
 
 class StubJob:

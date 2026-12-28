@@ -3,7 +3,7 @@
 mod common;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 fn golem(rt: &Path, args: &[&str]) -> Output {
@@ -224,11 +224,9 @@ fn detach_reports_child_load_failure() {
     assert!(ids(&rt).is_empty());
 }
 
-/// `exl3` mode without its Python packages, then with ones that do not work
-/// (without libpython3.14, as in CI, Python itself does not open): the second
-/// gets past the relaunch and into the engine's start.
-#[test]
-fn exl3_mode_reports_a_broken_installation() {
+/// A home in `exl3` mode with a model folder `model`; `torch_init` is the code
+/// of a fake PyTorch.
+fn exl3_env(torch_init: Option<&str>) -> PathBuf {
     let rt = common::tempdir_env();
     let model = rt.join("model");
     std::fs::create_dir_all(&model).unwrap();
@@ -240,6 +238,25 @@ fn exl3_mode_reports_a_broken_installation() {
     let config = rt.join("config/golem");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("golem.toml"), "mode = \"exl3\"\n").unwrap();
+    if let Some(code) = torch_init {
+        fake_torch(&rt, code);
+    }
+    rt
+}
+
+fn fake_torch(rt: &Path, code: &str) {
+    let torch = rt.join("data/exl3-env/lib/python3.14/site-packages/torch");
+    std::fs::create_dir_all(&torch).unwrap();
+    std::fs::write(torch.join("__init__.py"), code).unwrap();
+}
+
+/// `exl3` mode without its Python packages, then with ones that do not work
+/// (without libpython3.14, as in CI, Python itself does not open): the second
+/// gets past the relaunch and into the engine's start.
+#[test]
+fn exl3_mode_reports_a_broken_installation() {
+    let rt = exl3_env(None);
+    let model = rt.join("model");
     let fails = |args: &[&str], why: &str| {
         let out = golem(&rt, &[&["serve", model.to_str().unwrap()], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
@@ -248,14 +265,36 @@ fn exl3_mode_reports_a_broken_installation() {
         assert!(ids(&rt).is_empty());
     };
     fails(&[], "scripts/setup-exl3.sh");
-    let torch = rt.join("data/exl3-env/lib/python3.14/site-packages/torch");
-    std::fs::create_dir_all(&torch).unwrap();
-    std::fs::write(torch.join("__init__.py"), "raise ImportError('broken')\n").unwrap();
+    fake_torch(&rt, "raise ImportError('broken')\n");
     fails(&["--allow-overcommit"], "the engine did not start");
     fails(
         &["--allow-overcommit", "--detach"],
         "the engine did not start",
     );
+}
+
+#[test]
+#[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
+fn sigterm_ends_a_server_whose_engine_is_still_starting() {
+    assert_eq!(
+        std::env::var("GOLEM_PYTHON_TESTS").as_deref(),
+        Ok("1"),
+        "needs libpython3.14"
+    );
+    let rt = exl3_env(Some("import time\ntime.sleep(60)\n"));
+    let mut child = common::golem_cmd(&rt)
+        .args([
+            "serve",
+            rt.join("model").to_str().unwrap(),
+            "--allow-overcommit",
+        ])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let t = std::time::Instant::now();
+    kill(&[], child.id());
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]
