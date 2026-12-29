@@ -1,8 +1,12 @@
 from __future__ import annotations
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import itertools
 import os
 import re
+import sys
+import threading
 import time
 import weakref
 import numpy as np
@@ -32,6 +36,7 @@ and the slots of the current layer are the most recently used ones.
 ALIGN = 4096
 SCAN_EXPERTS = 64       # more distinct experts than this in one call is a prompt chunk, not decode
 STAGING_SLOTS = 32
+READERS = 16
 SUBKEYS = ("suh", "svh", "trellis")
 
 
@@ -66,6 +71,15 @@ def current_stream(config):
     return ref() if ref is not None else None
 
 
+def reader_pool(copies: int):
+    """The reader threads, which take turns on the copies. They share one queue, so a free disk reads next"""
+    turn, local = itertools.count(), threading.local()
+    pool = ThreadPoolExecutor(
+        READERS, thread_name_prefix = "expert-read",
+        initializer = lambda: setattr(local, "copy", next(turn) % copies))
+    return pool, local
+
+
 def _close_files(fds: dict):
     for fd in fds.values():
         os.close(fd)
@@ -94,6 +108,9 @@ class ExpertStream:
         self.saved = []                                             # what add_layer replaced, per layer
         self.num_loaded = 0
         self.fds = {}
+        self.replicas = module.config.infer_params.moe_stream_replicas
+        self.copies = max(map(len, self.replicas.values()), default = 1)
+        self.lost = set()
         self.close_files = weakref.finalize(self, _close_files, self.fds)
         self.predict = os.environ.get("EXL3_MOE_STREAM_PREDICT", "1") != "0"
 
@@ -116,7 +133,7 @@ class ExpertStream:
         self.ram_view = memoryview(ram_map)
 
         self.copy_stream = torch.cuda.Stream(self.device)
-        self.readers = ThreadPoolExecutor(16, thread_name_prefix = "expert-read")
+        self.readers, self.local = reader_pool(self.copies)
         self._reset()
         self.reset_stats()
 
@@ -125,7 +142,7 @@ class ExpertStream:
         """Forget everything resident, once no read or copy is running"""
         self.readers.shutdown()
         self.copy_stream.synchronize()
-        self.readers = ThreadPoolExecutor(16, thread_name_prefix = "expert-read")
+        self.readers, self.local = reader_pool(self.copies)
         self.slot_of = OrderedDict()                                # expert -> VRAM slot, least recent first
         self.free_slots = list(range(self.num_slots))
         self.slot_event = [None] * self.num_slots
@@ -215,14 +232,21 @@ class ExpertStream:
         if module in self.layers:
             layer = self.layers.index(module)
         else:
-            where, shape = [], None
+            where, shape, orders = [], None, {}
             for idx in range(self.num_experts):
                 filename, start, span, layout = self._locate(self._keys(module, idx))
                 shape = shape or (span, layout)
                 assert (span, layout) == shape, f"{module.key}: expert {idx} differs in layout"
-                if filename not in self.fds:
-                    self.fds[filename] = os.open(filename, os.O_RDONLY | os.O_DIRECT)
-                where.append((self.fds[filename], start))
+                name = os.path.basename(filename)
+                assert not self.replicas or name in self.replicas, f"expert stream: the manifest does not list {name}"
+                paths = tuple(os.path.join(d, name) for d in self.replicas.get(name, ())) or (filename,)
+                for path in paths:
+                    if path not in self.fds:
+                        self.fds[path] = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                if paths not in orders:
+                    handles = tuple((self.fds[path], path) for path in paths)
+                    orders[paths] = tuple(handles[i:] + handles[:i] for i in range(len(handles)))
+                where.append((orders[paths], start))
             assert span <= self.span, f"{module.key}: experts larger than the slots"
             if layout not in self.slots:
                 self.slots[layout] = self._slot_linears(module, layout)
@@ -268,18 +292,34 @@ class ExpertStream:
 
 
     def _read(self, gid: int, ram_slot: int):
-        """Once more after an error: a passing one would otherwise count as a lost disk"""
-        try:
-            self._read_once(gid, ram_slot)
-        except OSError:
-            try:
-                self._read_once(gid, ram_slot)
-            except OSError as e:
-                raise ExpertReadError(f"expert {gid}: {e}") from e
+        """This thread's copy first, then the others. Each gets a second try: a passing error would otherwise
+        count as a lost disk. A copy that fails both while another reads the expert is tried last from then on,
+        until it is the one that works"""
+        orders, start = self._locate_id(gid)
+        order = orders[getattr(self.local, "copy", 0) % len(orders)]
+        if self.lost:
+            order = sorted(order, key = lambda copy: copy[1] in self.lost)
+        error, failed = None, ()
+        for fd, path in order:
+            for _ in range(2):
+                try:
+                    self._read_once(gid, ram_slot, fd, start)
+                except OSError as e:
+                    error = e
+                    continue
+                if self.lost:
+                    self.lost.discard(path)
+                for bad, why in failed:
+                    if bad not in self.lost:
+                        self.lost.add(bad)
+                        with contextlib.suppress(OSError, ValueError):
+                            print(f"expert stream: cannot read {bad}: {why}", file = sys.stderr, flush = True)
+                return
+            failed += ((path, error),)
+        raise ExpertReadError(f"expert {gid}: {error}") from error
 
 
-    def _read_once(self, gid: int, ram_slot: int):
-        fd, start = self._locate_id(gid)
+    def _read_once(self, gid: int, ram_slot: int, fd: int, start: int):
         head = start % ALIGN
         base = ram_slot * self.ram_stride
         want, got = head + self.spans[gid // self.num_experts], 0

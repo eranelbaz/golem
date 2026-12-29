@@ -181,6 +181,14 @@ engram_dir = "<path-to>/deepseek-v4.1-flash-1214-engram"
 
 DeepSeek-V4.1-Flash EXL3 folders leave out the Engram tables. Download `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` (203 GB) from `deepseek-ai/DeepSeek-V4.1-Flash-1214` into a folder of their own and name it `engram_dir`. The key is read only with `mode = "exl3"`; GGUF models ignore it.
 
+To read experts from two disks, copy the model folder to the second disk and list both in a `manifest.json` inside the folder `path` names:
+
+```sh
+scripts/manifest-builder.py <folder> <name> <repo> <revision> <quant> --replica <copy>
+```
+
+A free disk takes the next read, though a step that needs 16 experts or fewer can split them almost evenly whatever the disks' speeds. If one copy fails, reads go on from the others, and Golem logs it. Only experts are read from the copies. Every listed copy must be there when the model loads, and the manifest must list the folder `path` names, or the model does not load. A `manifest.json` in the model folder is used unless `manifest =` in the model's table names another; write that path in full, as `~` is not expanded. Copies are checked by size only, so a corrupt copy of the right size gives wrong output, and every load warns that the manifest has no `sampled_sha256`.
+
 - One mode runs at a time: `gguf` runs llama.cpp, `exl3` runs ExLlamaV3. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
 - The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start. `parallel` above 1 needs `GOLEM_ALLOW_PARALLEL=1`. While a long prompt loads, a running answer slows down 13 to 18 times.
 - The main differences: `golem run`, `plan` and `optimize` support GGUF only. A model without a name is served under its folder's name. Without `ram_experts_gib`, Golem locks up to 75% of free RAM for experts. Saved conversations are lost when a model unloads. The cache types are `f16` for both, or any two of `q8_0`, `q5_0` and `q4_0`. Models that store K and V as one, such as DeepSeek-V4.1-Flash, need the same type for both.

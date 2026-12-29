@@ -564,7 +564,7 @@ class Engine:
         self.debris = []                # (model, config) of failed loads
 
     def load(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others):
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas):
         """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
         as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
         import torch
@@ -582,6 +582,7 @@ class Engine:
         if options:
             options["layer_type"] = CacheLayer_quant
         config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
+        config.infer_params.moe_stream_replicas = replicas
         net = Model.from_config(config)
         ctx = -(-ctx // PAGE) * PAGE
         chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)

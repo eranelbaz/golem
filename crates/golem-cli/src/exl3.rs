@@ -187,7 +187,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         cpu_expert_math,
         cpu_expert_frac,
         cpu_expert_threads,
-        manifest,
+        manifest: _,
         timing_csv,
         routing_trace,
         miss_policy,
@@ -220,7 +220,6 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         ("cpu_expert_math", on(*cpu_expert_math), "false"),
         ("cpu_expert_frac", text(cpu_expert_frac), ""),
         ("cpu_expert_threads", text(cpu_expert_threads), ""),
-        ("manifest", text(manifest), ""),
         ("timing_csv", text(timing_csv), ""),
         ("routing_trace", text(routing_trace), ""),
         ("miss_policy", text(miss_policy), "off"),
@@ -361,6 +360,9 @@ impl ModelFiles for Exl3 {
             .into());
         }
         c.parallel = parallel;
+        if c.manifest_path.is_none() {
+            c.manifest_path = Some(path.join("manifest.json")).filter(|m| m.is_file());
+        }
         let saved = c.snapshot_ram_bytes;
         Ok((c, saved))
     }
@@ -635,6 +637,32 @@ mod tests {
         assert!(
             e.starts_with("model `a`: ") && e.ends_with("not found"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn a_folders_manifest_is_used_unless_one_is_named() {
+        let base = layers(
+            "manifest",
+            "[models.a]\npath = \"{0}/a\"\n[models.b]\npath = \"{0}/b\"\nmanifest = \"{0}/m.json\"\n",
+        );
+        let a = resolve(&parse(&["serve"]), &base).unwrap().models[0]
+            .1
+            .model_path
+            .clone();
+        std::fs::write(a.join("manifest.json"), "{}").unwrap();
+        let p = resolve(&parse(&["serve"]), &base).unwrap();
+        let found: Vec<_> = p
+            .models
+            .iter()
+            .map(|(_, c)| c.manifest_path.clone())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                Some(a.join("manifest.json")),
+                Some(a.with_file_name("m.json"))
+            ]
         );
     }
 

@@ -187,7 +187,9 @@ pub struct EngineArgs {
     /// Model manifest (§4.2): the P3 expert pool then reads expert planes
     /// from the manifest's replica set through the shared chunk queue
     /// (striped, CRC-checked) instead of the single GGUF replica. Omitted →
-    /// `manifest.json` next to the model file, when present.
+    /// `manifest.json` next to the model file, when present. EXL3 mode reads
+    /// experts from its replicas; omitted → `manifest.json` in the model
+    /// folder.
     #[arg(long, value_name = "PATH")]
     pub manifest: Option<PathBuf>,
     /// §11 per-step timing CSV destination: opened/truncated with a header

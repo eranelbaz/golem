@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a manifest.json for one quant dir of GGUF shards.
+"""Build a manifest.json for one quant dir of GGUF shards, or for an EXL3 folder.
 
 Usage:
   manifest-builder.py <dir> <name> <repo> <revision> <quant> [--replica PATH ...] [--header-only]
@@ -8,6 +8,9 @@ Usage:
 --local-dir`; pass the inner dir). --header-only skips hashing/streaming and
 prints header facts + tensor-walk summary instead of writing the manifest
 (usable while later shards are still downloading).
+
+For EXL3, <dir> is the folder of .safetensors files, and every --replica must
+already hold a copy of each.
 """
 
 import argparse
@@ -20,8 +23,6 @@ import sys
 
 GGUF_PY = os.path.join(os.path.dirname(__file__), "..", "vendor", "llama.cpp", "gguf-py")
 sys.path.insert(0, GGUF_PY)
-
-import gguf  # noqa: E402
 
 MOE_RE = re.compile(r"ffn_(up|down|gate|gate_up)_(ch|)exps")
 BLK_RE = re.compile(r"blk\.(\d+)\.")
@@ -40,6 +41,40 @@ def field_int(reader, key):
     return int(f.parts[-1][0]) if f is not None else None
 
 
+def hash_shards(args, files):
+    """Full pass: stream every shard through sha256, record exact sizes."""
+    primary = os.path.abspath(args.dir)
+    shards = []
+    for f in files:
+        st = os.stat(f)
+        size = st.st_size
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if (fst.st_size != size or fst.st_ino != st.st_ino or fst.st_dev != st.st_dev):
+                sys.exit(f"FATAL: {f} replaced/changed between stat and open — file in flight, aborting")
+            while chunk := fh.read(CHUNK):
+                h.update(chunk)
+        if os.stat(f).st_size != size:
+            sys.exit(f"FATAL: {f} changed size during hashing — file in flight, aborting")
+        shards.append({
+            "file": os.path.basename(f),
+            "bytes": size,
+            "sha256": h.hexdigest(),
+            "replicas": [primary] + [os.path.abspath(p) for p in args.replica],
+        })
+        print(f"hashed {os.path.basename(f)}  {size}  {shards[-1]['sha256']}")
+    return shards
+
+
+def write_manifest(args, manifest):
+    out = os.path.join(args.dir, "manifest.json")
+    with open(out, "w") as fh:
+        json.dump(manifest, fh, indent=2)
+    total = sum(s["bytes"] for s in manifest["shards"])
+    print(f"MANIFEST-OK: {out}  shards={len(manifest['shards'])}  total={total}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
@@ -51,6 +86,19 @@ def main():
     ap.add_argument("--header-only", action="store_true")
     args = ap.parse_args()
 
+    tensors = sorted(glob.glob(os.path.join(args.dir, "*.safetensors")))
+    if tensors:
+        if args.header_only:
+            sys.exit("FATAL: --header-only is for GGUF folders")
+        for copy in args.replica:
+            for f in tensors:
+                other = os.path.join(copy, os.path.basename(f))
+                if not os.path.isfile(other) or os.path.getsize(other) != os.path.getsize(f):
+                    sys.exit(f"FATAL: {other} is missing or differs in size from {f}")
+        write_manifest(args, {"name": args.name, "repo": args.repo, "revision": args.revision,
+                              "quant": args.quant, "shards": hash_shards(args, tensors)})
+        return
+
     files = sorted(glob.glob(os.path.join(args.dir, "*.gguf")))
     if not files:
         sys.exit(f"FATAL: no .gguf files in {args.dir}")
@@ -60,6 +108,8 @@ def main():
     for f in files:
         if os.path.basename(f).startswith("mmproj"):
             sys.exit(f"FATAL: mmproj (vision) file present, text path only in v1: {f}")
+
+    import gguf
 
     readers = {f: gguf.GGUFReader(f) for f in files}
     first = files[0]
@@ -129,28 +179,7 @@ def main():
         print("HEADER-ONLY: manifest not written")
         return
 
-    # Full pass: stream every shard through sha256, record exact sizes.
-    primary = os.path.abspath(args.dir)
-    shards = []
-    for f in files:
-        st = os.stat(f)
-        size = st.st_size
-        h = hashlib.sha256()
-        with open(f, "rb") as fh:
-            fst = os.fstat(fh.fileno())
-            if (fst.st_size != size or fst.st_ino != st.st_ino or fst.st_dev != st.st_dev):
-                sys.exit(f"FATAL: {f} replaced/changed between stat and open — file in flight, aborting")
-            while chunk := fh.read(CHUNK):
-                h.update(chunk)
-        if os.stat(f).st_size != size:
-            sys.exit(f"FATAL: {f} changed size during hashing — file in flight, aborting")
-        shards.append({
-            "file": os.path.basename(f),
-            "bytes": size,
-            "sha256": h.hexdigest(),
-            "replicas": [primary] + [os.path.abspath(p) for p in args.replica],
-        })
-        print(f"hashed {os.path.basename(f)}  {size}  {shards[-1]['sha256']}")
+    shards = hash_shards(args, files)
 
     tmpl = field_str(readers[first], "tokenizer.chat_template")
     if tmpl is None:
@@ -166,11 +195,7 @@ def main():
         "expert_index": expert_index,
         "chat_template_sha": hashlib.sha256(tmpl.encode()).hexdigest(),
     }
-    out = os.path.join(args.dir, "manifest.json")
-    with open(out, "w") as fh:
-        json.dump(manifest, fh, indent=2)
-    total = sum(s["bytes"] for s in shards)
-    print(f"MANIFEST-OK: {out}  shards={len(shards)}  total={total}")
+    write_manifest(args, manifest)
 
 
 if __name__ == "__main__":
