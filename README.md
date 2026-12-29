@@ -187,6 +187,7 @@ DeepSeek-V4.1-Flash EXL3 folders leave out the Engram tables. Download `model-00
 - Golem fits as many experts per layer into VRAM as each model allows. `vram_reserve_gib` sets how much VRAM stays free, `device_cache_experts` asks for a number, which is adjusted with a warning to what fits and to the engine's minimum.
 - A stop can take up to two minutes. If a systemd unit runs Golem, set `TimeoutStopSec=180`: the default of 90 s can cut a stop short. Add `SuccessExitStatus=130 143`, the exit codes of a stop while the start model (`model`) loads. A stop while a request's model loads waits for the load, and exits with 3 if that takes too long.
 - Tested with GLM-5.3-Flash 2.5bpw, Qwen4-35B-A3B and DeepSeek-V4.1-Flash 2.9bpw. At least one layer of experts must fit in VRAM. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
+- Known limits with DeepSeek-V4.1-Flash: `tool_choice: "required"` is not enforced, and a disk error while reading an Engram table can crash Golem (SIGBUS).
 
 ## Reasoning control
 

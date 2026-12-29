@@ -2231,7 +2231,7 @@ impl SessionHooks {
     /// keeps its in-flight headroom and the CLOCK sweep never evicts an
     /// earlier, hotter warm unit. Background thread; no request waits on
     /// it. No-op without a restored warm state or after the first call.
-    /// GLM, 59 GiB pool: ≈ 3,900 units ≈ 59 GiB / 4.7 GB/s ≈ 13 s of reads.
+    /// GLM, 59 GiB pool: ≈ 3,900 units.
     pub(crate) fn start_warm_fill(&mut self) {
         let Some(fill) = self.warm_fill.take() else {
             return;
@@ -3916,8 +3916,8 @@ pub extern "C" fn stream_release(payload: *mut c_void, seq: u64) {
 /// evicted fully-valid slab slots of one layer; decide per expert whether its
 /// bytes move into the pool (D2H on the split backend's stream — the SAME
 /// stream the H2D refills use, issued first so stream order lands the D2H
-/// before the refill; ≈ 15.2 MB / 25 GB/s ≈ 0.6 ms per evicted expert,
-/// measured decode impact pending A/B) or drop. Runs on the decode thread,
+/// before the refill; 15.2 MB per evicted expert, decode impact pending A/B)
+/// or drop. Runs on the decode thread,
 /// ONCE per layer per compute with the whole eviction list — one entry
 /// lookup, one snapshot source and one pending-D2H lock per batch, never per
 /// expert — BEFORE that compute's `ensure`: so a unit evicted and copied

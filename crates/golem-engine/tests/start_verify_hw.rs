@@ -1,6 +1,6 @@
 //! R-8 HW leg: start-time model check on the real 6-shard model, sampled vs
-//! `--full-verify`, each from a cold page cache. Writes the numbers that go
-//! into `docs/baselines/m4.7-start-verify.md`. Never loads the model.
+//! `--full-verify`, each from a cold page cache. Prints the numbers for the PR
+//! description. Never loads the model.
 use std::time::Instant;
 
 #[test]

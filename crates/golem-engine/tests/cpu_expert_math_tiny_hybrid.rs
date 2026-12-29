@@ -11,7 +11,7 @@
 //! Criterion: the CPU kernel's exactness vs the ggml CPU reference (clamp
 //! included) is the vendor test golem-cpu-expert; here the session has no
 //! forced-token API and the recurrent state compounds activation-quantization
-//! drift even under an identical token prefix (0.9986 at step 2), so the
+//! drift even under an identical token prefix, so the
 //! step-0 logits must have cosine ≥ 0.999 and the first `FORCED` greedy
 //! tokens must be equal wherever the off-run's top-1 margin exceeds 1e-2
 //! (a near-tie may flip). The clamped
@@ -137,7 +137,7 @@ fn cpu_expert_math_matches_gpu_output() {
             if i == 0 {
                 let c = cosine(a, b);
                 min_cos = c;
-                // Q8_K (CPU) vs q8_1 (GPU MMVQ) activation quantization, measured 0.99981 at step 0.
+                // Q8_K (CPU) vs q8_1 (GPU MMVQ) activation quantization.
                 assert!(c >= 0.999, "frac {frac} step 0: logit cosine {c}");
             }
             if top1_margin(a) > 1e-2 {

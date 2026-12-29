@@ -113,7 +113,7 @@ def test_a_smaller_expert_is_read_and_copied_at_its_own_size(stream):
 
 def test_slots_are_sized_for_the_largest_expert_of_the_loaded_model(tmp_path):
     tensors = {}
-    for layer, size in (("layers.0", 100), ("layers.1", 300), ("mtp.0", 900)):
+    for layer, size in (("layers.0", 100), ("layers.1", 300), ("layers.2", 900)):         # the last is a draft head
         for part in ("w1", "w2", "w3"):
             key = f"{layer}.ffn.experts.0.{part}"
             tensors[f"{key}.mul1"] = torch.zeros((), dtype = torch.int32)

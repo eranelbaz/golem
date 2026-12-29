@@ -17,7 +17,7 @@ mkdir -p "$LEG"
 PROMPT="$OUT/prompt.txt"
 if [[ ! -s "$PROMPT" ]]; then
   python3 - > "$PROMPT" <<'EOF'
-# ~162 tokens of neutral prose; exact text embedded in the baseline doc.
+# ~162 tokens of neutral prose.
 text = ("The harbor town woke slowly under a grey sky, fishing boats knocking "
         "against the pier as the tide pulled back and gulls circled the masts. ")
 print(text * 6 + " Continue the story.")

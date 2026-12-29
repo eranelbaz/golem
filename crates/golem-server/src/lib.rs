@@ -82,8 +82,8 @@ pub enum ServeError {
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bound on closing connections once the drain ended: a cancelled stream
-/// stops within one plane (≈0.11 s cold), in exl3 mode only after its prompt
-/// chunks (≈9 s each, one per loading prompt), and its last frames remain to
+/// stops within one plane, in exl3 mode only after its prompt chunks (one per
+/// loading prompt), and its last frames remain to
 /// flush; a reader that stalls past 30 s is cut (30 s grace + 30 s + 60 s
 /// join = 120 s, under `golem stop`'s 180 s exit wait).
 const CLOSE_DEADLINE: Duration = Duration::from_secs(30);

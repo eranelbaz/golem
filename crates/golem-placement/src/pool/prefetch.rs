@@ -192,7 +192,7 @@ pub fn spawn_prefetch(
     io_cpuset: Option<golem_store::sys::CpuSet>,
 ) -> PrefetchHandle {
     const IDLE: Duration = Duration::from_millis(25);
-    // One unit page-in is ≈ 15.2 MB / 6.5 GB/s ≈ 2.3 ms; re-check well inside it.
+    // Re-check well inside one unit page-in.
     const DEMAND_BACKOFF: Duration = Duration::from_micros(200);
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));

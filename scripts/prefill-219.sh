@@ -69,7 +69,6 @@ for k, q in enumerate(reqs):
           f"| {sw:.1f} ({100*sw/ps:.0f}%) | {dm('golem_stream_slot_wait_seconds_total'):.3f} "
           f"| {dm('golem_store_serial_fallbacks_total'):.0f} | {t0m:.1f} / {t1m:.1f} |")
 print("""
-Ceiling (fio, #219): nvme0 10.2, nvme1 6.85, both 17.0 GB/s.
 - disk GB/s: /proc/diskstats over the request's wall time (includes decode and gaps).
 - planes in flight = Σ reader read s / prefill s (3 readers max).
 - GB/s per drain = stream GB / Σ read s: one plane batch's rate while it runs.
