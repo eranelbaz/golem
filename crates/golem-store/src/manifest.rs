@@ -229,14 +229,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires GOLEM_M03_MANIFEST"]
-    fn m03_real_manifest_loads() {
-        let path = std::env::var("GOLEM_M03_MANIFEST").expect("set GOLEM_M03_MANIFEST");
-        let m = load_manifest(Path::new(&path)).unwrap();
-        assert_eq!(m.expert_index.unwrap().len(), 129);
-    }
-
-    #[test]
     fn rejects_empty_replicas() {
         let dir = std::env::temp_dir().join("golem-store-manifest-test");
         std::fs::create_dir_all(&dir).unwrap();

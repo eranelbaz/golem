@@ -435,18 +435,21 @@ mod tests {
         assert_eq!(path(Some("")), own);
     }
 
-    fn wants_python() {
-        assert_eq!(
-            std::env::var("GOLEM_PYTHON_TESTS").as_deref(),
-            Ok("1"),
-            "needs libpython3.14 and a process per test"
-        );
-    }
-
+    /// Needs libpython3.14. The interpreter starts once per process, so it runs
+    /// in its own: plain `cargo test` shares one between tests.
     #[test]
-    #[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
     fn python_runs_once_and_lets_the_process_exit() {
-        wants_python();
+        const ALONE: &str = "GOLEM_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "exl3::tests::python_runs_once_and_lets_the_process_exit";
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let (mut ours, thread) = start(|fd| {
             format!(
                 "import _ctypes, os, socket\ns = socket.socket(fileno = os.dup({fd}))\n\
@@ -463,9 +466,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
     fn a_script_that_fails_closes_the_socket() {
-        wants_python();
         let (mut ours, thread) =
             start(|fd| format!("import os\nos.write({fd}, b'x')\n1 / 0\n")).unwrap();
         let mut sent = String::new();

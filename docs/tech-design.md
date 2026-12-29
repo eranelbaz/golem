@@ -651,7 +651,7 @@ KV per token without loading the model: read from the arch table (glm5next entry
 
 A test that cannot meet its precondition **fails**; it never returns early as a pass. Every P1–P5 change is evidenced by `--features hip-tests` output with zero `SKIPPED` lines through **engine-registered** hooks. Fixtures match real shape where it matters: `.weight` names, a split GGUF with a metadata-only shard 1, mixed-stride K-quant planes, and a device budget smaller than one expert tensor. Every design deviation carries one line of arithmetic against the real model's numbers.
 
-The benchmark harness (`scripts/benchmark.sh`, not a product subcommand): cold-start TTFP, warm TTFP, tok/s at ctx ∈ {4k, 16k, 32k} × cache ∈ {cold, warm, pre-promoted} × replicas ∈ {1, 2} — the cold/warm split the spec demands. Every run stamps the baseline record: RAM, drives (model + link), kernel, ROCm version, fork commit, quant + revision, ctx. Results go in PR descriptions or `BENCHMARKS.md`. No target numbers are invented; the spec forbids it.
+The benchmark harness (not a product subcommand): cold-start TTFP, warm TTFP, tok/s at ctx ∈ {4k, 16k, 32k} × cache ∈ {cold, warm, pre-promoted} × replicas ∈ {1, 2} — the cold/warm split the spec demands. Every run stamps the baseline record: RAM, drives (model + link), kernel, ROCm version, fork commit, quant + revision, ctx. Results go in PR descriptions or `BENCHMARKS.md`. No target numbers are invented; the spec forbids it.
 
 **Teacher-forced top-k parity.** Next to T2's greedy match rate, report a teacher-forced comparison against the reference runtime on the same token sequences. Per position, both sides emit their top-20 log-probs. Report:
 - argmax agreement and top-5/top-10 overlap;

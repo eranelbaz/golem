@@ -2,7 +2,7 @@
 
 ## Evidence
 
-- A test that cannot meet its precondition **fails**. Opt-in skips use `#[ignore]` plus an explicit env flag and are reported as skipped.
+- A test that cannot meet its precondition **fails**. No `#[ignore]` tests: a test runs with the suite or does not exist.
 - GPU-path changes (substrate hooks, pool, device cache) need HIP test output with zero `SKIPPED` lines, run through the engine-registered hooks, not test-installed ones.
 - Every memory, VRAM or throughput decision carries one line of arithmetic against the real target, not just the tiny fixture:
   - Model: GLM-5.3-Flash, any quant (name the one measured), 42 MoE layers × 288 experts × 3 planes (plane size per quant, e.g. ~4.7/5.8 MB at UD-Q4_K_XL), hybrid linear/sparse attention with recurrent state, split shards.
