@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #211 evidence on the real model: (1) HIP gate through engine-registered
+# #211 evidence: (1) HIP gate through engine-registered
 # hooks, failing on any SKIPPED line; (2) warm pop-cost bench; (3) decode and
 # prefill A/B, origin/main vs this tree, cold and warm, ABBA (perf-205.sh legs
 # base/new-d2 and base/new-pf). Output under $PERF_OUT (default .ab-work/perf-211).
@@ -27,6 +27,10 @@ done | tee "$OUT/pop-bench.log"
 
 if [[ ${SKIP_AB:-0} != 1 ]]; then
   echo "== decode/prefill A/B"
+  # A second process on the model skews the numbers, and the pool needs the RAM.
+  if fuser "${GOLEM_MODEL%-00001-of-*}"*.gguf 2>/dev/null; then
+    echo "FATAL: another process maps the model (stop golem serve/run first)"; exit 2
+  fi
   PERF_OUT="$OUT/ab" PERF_LEGS='^(base|new)-(d2|pf)$' scripts/perf-205.sh
   ! rg -q 'failed legs' "$OUT/ab/summary.md" || { echo "FATAL: A/B legs failed, see $OUT/ab/summary.md"; exit 1; }
 fi

@@ -442,12 +442,18 @@ mod tests {
         const ALONE: &str = "GOLEM_TEST_ALONE";
         if std::env::var_os(ALONE).is_none() {
             let name = "exl3::tests::python_runs_once_and_lets_the_process_exit";
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env(ALONE, "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            let report = String::from_utf8_lossy(&out.stdout);
+            // A name that matches no test also exits with success.
+            assert!(
+                out.status.success() && report.contains("1 passed"),
+                "{report}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
         let (mut ours, thread) = start(|fd| {

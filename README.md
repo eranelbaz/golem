@@ -46,7 +46,7 @@ Measured results and the method are in [`BENCHMARKS.md`](BENCHMARKS.md). Run
 | OS | Linux only (`golem-llama-sys` refuses to build elsewhere) |
 | GPU | AMD with ROCm/HIP, ROCm ≥ 7.2.4 (advisory pin in `engine/llama-cpp.lock`) |
 | Toolchain | Rust ≥ 1.99 (`rust-toolchain.toml` pins 1.99.1 under rustup), cmake, a C++ compiler, OpenMP (libgomp), libclang (bindgen) |
-| Tools | [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) CLI for pulling models; `cargo-nextest` for the tests |
+| Tools | [`hf`](https://huggingface.co/docs/huggingface_hub/guides/cli) CLI for pulling models; for the tests, `cargo-nextest`, `libpython3.14.so.1.0` and [`uv`](https://docs.astral.sh/uv/) (network access on its first run) |
 
 No minimum VRAM or RAM is required: experts that do not fit in VRAM or RAM
 are streamed from disk. After downloading, `golem plan` reports how a given

@@ -657,14 +657,6 @@ fn ws_fitted_model_matches_t8_points() {
 /// Combined ROCm overhead on gfx1100.
 pub const ROCM_OVERHEAD: u64 = 2_834_678_415;
 
-/// Part of [`ROCM_OVERHEAD`] each session allocates and frees, outside every
-/// llama-logged buffer: ggml's legacy HIP scratch pool (VMM off) plus runtime
-/// workspaces. Fitted on gfx1100 as T8 actual minus every logged term, inside
-/// T8's under-prediction bound. The remainder is the one-time HIP context
-/// that a before/after `hipMemGetInfo` does not see.
-pub const ROCM_SESSION_OVERHEAD: u64 = 544 << 20;
-const _: () = assert!(ROCM_SESSION_OVERHEAD < ROCM_OVERHEAD);
-
 /// Default [`PlanInput::vram_reserve`]: `max(1.5 GiB, 6 % of device total)`.
 /// Target, 23.98 GiB card: 6 % = 1.44 GiB, so 1.5 GiB (#168: too little left
 /// for other GPU clients crashes).
