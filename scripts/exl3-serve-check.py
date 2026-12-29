@@ -3,7 +3,7 @@
 
 usage: exl3-serve-check.py <golem> <GLM EXL3 folder> <Qwen4 EXL3 folder> <reference text> <vram_reserve_gib> <new log>
 Kills golem at once if it takes more than half of the reserve or the card cannot be read. Stops after the first run
-with a failure. <log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
+with a failure. Both soak phases run. <log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
 EXL3_CHECK_ORDER=beside-first measures an answer beside a long prompt before the answer alone.
 EXL3_CHECK_SOAK=<seconds> adds a soak run at the end; it needs several hours for its 25 rounds with unloads.
 """
@@ -44,6 +44,14 @@ CARD = os.path.dirname(CARD)
 
 def card(which = "used"):
     return int(read(f"{CARD}/mem_info_vram_{which}")) / 2**30
+
+
+def own_vram(pid):
+    total = 0
+    for path in glob.glob(f"/sys/class/kfd/kfd/proc/{pid}/vram_*"):
+        with contextlib.suppress(OSError):                  # the process has just ended
+            total += int(read(path))
+    return total / 2**30
 
 
 def ram_free():
@@ -107,8 +115,9 @@ def interrupted():
 class Golem:
     """`golem serve` in its own systemd scope and instance registry, watched for memory"""
 
-    def __init__(self, program, reserve, log, models, settings, ram = "60G", stop = signal.SIGTERM, runtime = 1500):
+    def __init__(self, program, reserve, log, models, settings, ram = "60G", stop = signal.SIGTERM, runtime = 1500, own = False):
         self.stop, self.log = stop, log
+        self.own, self.own_peak = own, 0
         self.limit, self.reserve, self.peak = card("total") - reserve / 2, reserve, 0
         self.before, self.ram_before = card(), ram_free()
         if self.before >= 2:
@@ -128,6 +137,7 @@ class Golem:
         try:
             while self.process.poll() is None:
                 self.peak = max(self.peak, card())
+                self.own_peak = max(self.own_peak, own_vram(self.process.pid))
                 if self.peak > self.limit:
                     break
                 time.sleep(0.1)
@@ -137,7 +147,7 @@ class Golem:
     def record(self):
         """Apart from `watch`: a slow disk must not hold up the guard"""
         while self.process.poll() is None:
-            note(f"vram {card():.2f} GiB, busy {read(f'{CARD}/gpu_busy_percent')}%, junction {sensor('temp2_input', 1000)} C, "
+            note(f"vram {card():.2f} GiB, golem's {own_vram(self.process.pid):.2f}, busy {read(f'{CARD}/gpu_busy_percent')}%, junction {sensor('temp2_input', 1000)} C, "
                  f"power {sensor('power1_average', 1000000)} W, ram free {ram_free():.1f} GiB")
             os.fsync(notes.fileno())
             os.fsync(self.log.fileno())
@@ -177,8 +187,12 @@ class Golem:
         if self.process.poll() is None:
             sys.exit("golem is still alive after SIGKILL: do not start anything on the GPU")
         time.sleep(3)
-        check(self.peak <= card("total") - self.reserve, f"card peak {self.peak:.2f} of {card('total'):.2f} GiB, {self.reserve} reserved")
-        check(card() < self.before + 0.3, f"card after exit {card():.2f} GiB, before {self.before:.2f}")
+        peak = self.own_peak if self.own else self.peak
+        check(peak <= card("total") - self.reserve, f"{'golem' if self.own else 'card'} peak {peak:.2f} of {card('total'):.2f} GiB, {self.reserve} reserved")
+        if self.own:
+            say(f"card peak {self.peak:.2f} GiB, after exit {card():.2f}, before {self.before:.2f}")
+        else:
+            check(card() < self.before + 0.3, f"card after exit {card():.2f} GiB, before {self.before:.2f}")
         check(ram_free() > self.ram_before - 4, f"RAM free after exit {ram_free():.1f} GiB, before {self.ram_before:.1f}")
 
     def last(self, field):
@@ -339,8 +353,8 @@ def two_at_once():
 
 
 def usage_now(golem):
-    """(VRAM, RSS) in GiB"""
-    return card(), int(re.search(r"VmRSS:\s+(\d+)", read(f"/proc/{golem.process.pid}/status"))[1]) / 2**20
+    """(golem's VRAM, RSS) in GiB"""
+    return own_vram(golem.process.pid), int(re.search(r"VmRSS:\s+(\d+)", read(f"/proc/{golem.process.pid}/status"))[1]) / 2**20
 
 
 def mixed_round(golem, n, unload):
@@ -357,26 +371,31 @@ def mixed_round(golem, n, unload):
         check(False, "a prompt above the context was accepted")
     except urllib.error.HTTPError as e:
         check(e.code == 400, f"round {n}: a prompt above the context gives {e.code}")
+    left = None
     if unload:
         time.sleep(90)                                      # idle_unload_min = 1
-        # 1.9 GiB stays after a long prompt, most of it the driver's
-        check(card() < golem.before + 2.5, f"round {n}: idle unload: card {card():.2f} GiB, before {golem.before:.2f}")
+        left = own_vram(golem.process.pid)
+        # 2.04 to 2.25 GiB was measured over 30 unloads, most of it the driver's
+        check(left < 2.5, f"round {n}: idle unload: golem holds {left:.2f} GiB")
     capital(f"round {n}")
+    return left
 
 
 def soak(golem, seconds, unload):
-    end, seen = time.time() + seconds, []
-    while time.time() < end and not failures:
+    end, seen, known = time.time() + seconds, [], len(failures)
+    while time.time() < end and len(failures) == known:
         try:
-            mixed_round(golem, len(seen), unload)
-            seen.append(usage_now(golem))
+            left = mixed_round(golem, len(seen), unload)
+            seen.append((*usage_now(golem), *([left] if unload else [])))
         except (OSError, ValueError, http.client.HTTPException) as e:
             check(False, f"round {len(seen)}: {type(e).__name__}: {e}")
     seen = seen[5:]                                         # pools and kernel caches fill first
     check(len(seen) >= 20, f"{len(seen)} rounds")
     if len(seen) < 20:
         return
-    for i, (what, limit) in enumerate((("VRAM", 0.2), ("RSS", 1))):
+    check(all(min(row) > 0 for row in seen), "golem's own VRAM was read in every round")
+    limits = (("VRAM", 0.2), ("RSS", 1), ("VRAM after unload", 0.05))
+    for i, (what, limit) in enumerate(limits[:len(seen[0])]):
         first, last = (sorted(row[i] for row in part)[5] for part in (seen[:10], seen[-10:]))
         check(last - first < limit, f"{what} grew {last - first:.2f} GiB over {seconds} s")
 
@@ -434,12 +453,12 @@ def main():
         if seconds := int(os.environ.get("EXL3_CHECK_SOAK", 0)):
             say("== soak")
             os.environ["GOLEM_ALLOW_PARALLEL"] = "1"
-            for unload, share in ((False, 0.7), (True, 0.3)):
+            for unload, share in ((True, 0.3), (False, 0.7)):
                 settings = "ctx = 32768\nram_experts_gib = 40\nparallel = 2\nprefill_stream = true"
                 with Golem(program, float(reserve), log, {"glm": glm}, settings + "\nidle_unload_min = 1" * unload,
-                           runtime = seconds + 3600) as golem:
+                           runtime = seconds + 3600, own = True) as golem:
                     soak(golem, seconds * share, unload)
-                passed()
+            passed()
 
 
 main()

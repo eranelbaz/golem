@@ -30,22 +30,22 @@ def per_layer(weights, reserve, wanted = 0, frac = 1.0, total = CARD, ctx = 4096
 def test_the_reserve_and_the_model_decide_how_many_experts_fit():
     assert default_reserve(CARD) == 3 * GIB // 2
     assert default_reserve(100 * GIB) == 100 * GIB // 100 * 6
-    assert (per_layer(GLM, 1.5), per_layer(GLM, 4)) == (39, 31)
+    assert (per_layer(GLM, 1.5), per_layer(GLM, 4)) == (37, 29)
     assert per_layer(QWEN4, 1.5) == 256                 # every expert fits: no streaming
-    assert per_layer(QWEN4, 4) == 223
-    assert (per_layer(GLM, 1.5, total = 20 * GIB), per_layer(GLM, 1.5, total = 32 * GIB)) == (26, 65)
-    with pytest.raises(ValueError, match = "at most 6 experts per layer fit"):
+    assert per_layer(QWEN4, 4) == 215
+    assert (per_layer(GLM, 1.5, total = 20 * GIB), per_layer(GLM, 1.5, total = 32 * GIB)) == (24, 63)
+    with pytest.raises(ValueError, match = "at most 5 experts per layer fit"):
         per_layer(GLM, 1.5, total = 14 * GIB)
     room = [expert_room(CARD, 0, 4 * GIB, 0, GLM, ctx, 2048) for ctx in (0, 131072)]
     assert room[0] - room[1] == GIB                     # the work buffers grow with ctx, next to the state
-    assert per_layer(GLM, 1.5, chunk = 4096) < 39
+    assert per_layer(GLM, 1.5, chunk = 4096) < 37
 
 
 def test_explicit_experts_are_clamped_to_what_fits_and_to_the_minimum():
     assert per_layer(GLM, 1.5, wanted = 20) == 20
-    assert per_layer(GLM, 1.5, wanted = 100) == 39
+    assert per_layer(GLM, 1.5, wanted = 100) == 37
     assert per_layer(GLM, 1.5, wanted = 4) == 7         # one layer of experts: 288 / 42
-    assert per_layer(GLM, 1.5, frac = 0.5) == 19
+    assert per_layer(GLM, 1.5, frac = 0.5) == 18
     for reserve, frac in ((13.5, 1.0), (1.5, 0.1)):
         with pytest.raises(ValueError, match = "this model needs 7"):
             per_layer(GLM, reserve, frac = frac)
@@ -87,8 +87,8 @@ def test_state_grows_with_parallel():
 
 def test_two_long_conversations_need_a_small_reserve():
     two = replace(GLM, state = int(2.29 * GIB)).times(2)
-    assert [per_layer(two, reserve, ctx = 131072) for reserve in (1.5, 3)] == [21, 17]
-    with pytest.raises(ValueError, match = "at most 4 experts per layer fit"):
+    assert [per_layer(two, reserve, ctx = 131072) for reserve in (1.5, 3)] == [20, 15]
+    with pytest.raises(ValueError, match = "at most 2 experts per layer fit"):
         per_layer(two, 7, ctx = 131072)
 
 
