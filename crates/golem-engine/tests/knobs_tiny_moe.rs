@@ -89,6 +89,100 @@ fn assert_default_unchanged(set: impl Fn(&mut EngineConfig)) -> (EngineConfig, S
     (base, want)
 }
 
+/// `pooled()` with a second copy, split 2:1, and no manifest.
+fn copied() -> EngineConfig {
+    let mut c = pooled();
+    let primary = c.model_path.parent().unwrap().to_path_buf();
+    let second = primary.join("copy");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::copy(
+        &c.model_path,
+        second.join(c.model_path.file_name().unwrap()),
+    )
+    .unwrap();
+    let at = golem_store::disk::mount_point(&primary).unwrap();
+    c.read_paths = [("knobs_a", primary, 2), ("knobs_b", second, 1)]
+        .map(|(alias, dir, ratio)| golem_store::ReadCopy {
+            alias: alias.into(),
+            at: at.clone(),
+            dir,
+            ratio,
+        })
+        .into();
+    c.manifest_path = None;
+    c
+}
+
+#[test]
+fn read_paths_keep_greedy_output_and_read_both_copies() {
+    let want = greedy(&pooled()).unwrap();
+    assert_eq!(greedy(&copied()).unwrap(), want);
+    for alias in ["knobs_a", "knobs_b"] {
+        let n = golem_store::bytes_counter(alias).load(std::sync::atomic::Ordering::Relaxed);
+        assert!(n > 0, "{alias}");
+    }
+}
+
+/// HIP: the settings the split runs under in use, `o_direct` and streamed
+/// prefill, without a manifest.
+#[cfg(feature = "hip-tests")]
+#[test]
+fn read_paths_split_by_ratio_with_o_direct_and_prefill_stream() {
+    use golem_engine::session::expert_placement;
+    let bytes = |a: &str| golem_store::bytes_counter(a).load(std::sync::atomic::Ordering::Relaxed);
+    // Experts in host buffers, attention on the GPU: the split that copies them.
+    let gpu = |c: EngineConfig| {
+        let off = common::offload::offload_config();
+        EngineConfig {
+            n_gpu_layers: off.n_gpu_layers,
+            cpu_moe_layers: off.cpu_moe_layers,
+            ..c
+        }
+    };
+    let want = greedy(&gpu(pooled())).unwrap();
+    let before = (bytes("knobs_a"), bytes("knobs_b"));
+    let c = gpu(EngineConfig {
+        o_direct: true,
+        prefill_stream: true,
+        prefill_ubatch: 64,
+        prefill_stream_min: 1,
+        ..copied()
+    });
+    let placed = expert_placement();
+    let mut s = Session::new(&c).unwrap();
+    let mut out = String::new();
+    s.chat_turn(
+        &[ChatTurn {
+            role: "user",
+            content: "the quick brown fox",
+        }],
+        &mut |p| out.push_str(p),
+    )
+    .unwrap();
+    assert_eq!(out, want);
+    // Streaming turns itself off on a failed precondition.
+    assert!(s.prefill_streaming(), "streaming is off");
+    let stats = s.p3_hooks().expect("pooled session").stream_stats();
+    assert!(stats.expect("stream stats").planes > 0, "no plane streamed");
+    let after = expert_placement();
+    let (on_gpu, on_cpu) = (after.on_gpu - placed.on_gpu, after.on_cpu - placed.on_cpu);
+    assert!(on_cpu == 0 && on_gpu > 0, "on_gpu={on_gpu} on_cpu={on_cpu}");
+    let (a, b) = (bytes("knobs_a") - before.0, bytes("knobs_b") - before.1);
+    let share = a as f64 / (a + b) as f64;
+    assert!((0.55..0.75).contains(&share), "{a} {b}");
+}
+
+#[test]
+fn a_copy_with_other_bytes_is_refused_by_alias() {
+    let c = copied();
+    let second = c.read_paths[1].dir.join(c.model_path.file_name().unwrap());
+    let mut bytes = std::fs::read(&second).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&second, bytes).unwrap();
+    let e = greedy(&c).unwrap_err().to_string();
+    assert!(e.contains("knobs_b"), "{e}");
+}
+
 #[test]
 fn io_depth_default_one_and_two_keep_greedy_output() {
     let d = EngineConfig::default().io_depth;

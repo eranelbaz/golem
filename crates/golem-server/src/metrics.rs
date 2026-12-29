@@ -268,6 +268,19 @@ pub(crate) fn render(h: &HealthState) -> String {
              golem_exl3_experts_total{{source=\"disk\"}} {disk}"
         );
     }
+    let disks = golem_store::bytes_by_alias();
+    if !disks.is_empty() {
+        let _ = writeln!(
+            labeled,
+            "# HELP golem_expert_read_bytes_total Expert bytes read, by disk alias\n# TYPE golem_expert_read_bytes_total counter"
+        );
+        for (disk, bytes) in disks {
+            let _ = writeln!(
+                labeled,
+                "golem_expert_read_bytes_total{{disk=\"{disk}\"}} {bytes}"
+            );
+        }
+    }
     if let Some(early) = m.early_h2d_units {
         g(
             "golem_expert_early_h2d_units_total",
@@ -560,6 +573,16 @@ mod tests {
         );
         h.metrics.lock().unwrap().stream = None;
         assert!(!render(&h).contains("golem_stream_"));
+    }
+
+    #[test]
+    fn bytes_read_per_disk_are_labelled_by_alias() {
+        golem_store::bytes_counter("metric1").fetch_add(7, std::sync::atomic::Ordering::Relaxed);
+        let out = render(&HealthState::new());
+        assert!(
+            out.contains("golem_expert_read_bytes_total{disk=\"metric1\"} 7"),
+            "{out}"
+        );
     }
 
     #[test]

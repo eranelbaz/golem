@@ -17,8 +17,8 @@ use golem_gguf::{
     arch_kv_int, blk_of, data_section_offset, ggml_row_bytes, read_kvs, shard_path, tensor_entries,
 };
 use golem_store::{
-    ChunkQueue, InstanceHealth, ReadJob, ReplicaRegistry, StoreError, instance_health,
-    load_manifest,
+    ChunkQueue, ExpertIndexEntry, InstanceHealth, ModelManifest, ReadCopy, ReadJob,
+    ReplicaRegistry, ShardEntry, StoreError, instance_health, load_manifest,
 };
 
 use super::residency::ExpertKind;
@@ -184,19 +184,57 @@ impl StoreExpertSource {
     /// plane.
     pub fn open(manifest_path: &Path, queue: Arc<ChunkQueue>) -> Result<Self, SourceError> {
         let manifest = load_manifest(manifest_path)?;
-        let index = manifest
-            .expert_index
-            .as_ref()
-            .filter(|i| !i.is_empty())
-            .ok_or_else(|| {
-                SourceError::Store(StoreError::Invalid {
-                    msg: format!(
-                        "manifest {}: missing `expert_index`",
-                        manifest_path.display()
-                    ),
-                })
-            })?
-            .clone();
+        if manifest.expert_index.as_ref().is_none_or(Vec::is_empty) {
+            return Err(SourceError::Store(StoreError::Invalid {
+                msg: format!(
+                    "manifest {}: missing `expert_index`",
+                    manifest_path.display()
+                ),
+            }));
+        }
+        Self::from_manifest(manifest, manifest_path, queue)
+    }
+
+    /// Opens the split of `model` with every copy's folder as a replica of
+    /// every shard. A `manifest` supplies the shards and checksums; without
+    /// one the shards are stat'ed and the planes come from the tensor tables.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus a failed split walk; an absent `expert_index`
+    /// is derived, not an error.
+    pub fn open_copies(
+        model: &Path,
+        copies: &[ReadCopy],
+        manifest: Option<&Path>,
+        queue: Arc<ChunkQueue>,
+    ) -> Result<Self, SourceError> {
+        let dirs: Vec<_> = copies.iter().map(|c| c.dir.clone()).collect();
+        let mut m = match manifest {
+            Some(p) => load_manifest(p)?,
+            None => ModelManifest {
+                shards: golem_gguf::shard_stamps(model)?
+                    .into_iter()
+                    .map(|(file, bytes, _)| ShardEntry {
+                        file,
+                        bytes,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        };
+        for shard in &mut m.shards {
+            shard.replicas.clone_from(&dirs);
+        }
+        Self::from_manifest(m, manifest.unwrap_or(model), queue)
+    }
+
+    /// `label` names the manifest (or the model) in log messages.
+    fn from_manifest(
+        manifest: ModelManifest,
+        label: &Path,
+        queue: Arc<ChunkQueue>,
+    ) -> Result<Self, SourceError> {
         let registry = ReplicaRegistry::open(&manifest)?;
 
         // Shard-split arithmetic, same as GgufPreadSource derives from the
@@ -339,6 +377,20 @@ impl StoreExpertSource {
             }
         }
 
+        let index = match manifest.expert_index.clone().filter(|i| !i.is_empty()) {
+            Some(index) => index,
+            None => tables
+                .iter()
+                .map(|(name, &(_, _, stride, experts))| ExpertIndexEntry {
+                    tensor: name.clone(),
+                    experts,
+                    bytes_per_expert: stride,
+                    offsets_bytes: (0..u64::from(experts)).map(|i| i * stride).collect(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+
         let mut planes: Vec<Option<StorePlane>> = Vec::new();
         let mut crc_count = 0usize;
         let mut max_covering = 0usize;
@@ -441,13 +493,13 @@ impl StoreExpertSource {
         if !crc_enabled {
             // Once at startup, not once per read (§5.3 D-4 opt-out).
             tracing::info!(
-                manifest = %manifest_path.display(),
+                manifest = %label.display(),
                 "manifest carries no crc32c digests; plane CRC verification is skipped"
             );
         } else if crc_count < index.len() {
             // Partially digested manifest: only some planes are verified.
             tracing::warn!(
-                manifest = %manifest_path.display(),
+                manifest = %label.display(),
                 "manifest carries crc32c for {crc_count} of {} planes; the rest skip verification",
                 index.len()
             );
@@ -1024,6 +1076,37 @@ mod tests {
         let path = dir.join("manifest.json");
         std::fs::write(&path, json).unwrap();
         (path, d0, d1)
+    }
+
+    #[test]
+    fn copies_open_with_and_without_a_manifest() {
+        let (mpath, _, _) = fixture_in("copies", [Some(true), Some(true)], 2);
+        let dir = mpath.parent().unwrap();
+        let copies: Vec<_> = [dir.to_path_buf(), dir.join("rep1")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, dir)| golem_store::ReadCopy {
+                alias: format!("open{i}"),
+                at: dir.clone(),
+                dir,
+                ratio: 1,
+            })
+            .collect();
+        // An empty index derives the planes like an absent one.
+        let empty = dir.join("empty-index.json");
+        let json = std::fs::read_to_string(&mpath).unwrap();
+        let (head, _) = json.split_once("\"expert_index\"").unwrap();
+        std::fs::write(&empty, format!("{head}\"expert_index\": []}}")).unwrap();
+        for manifest in [None, Some(mpath.as_path()), Some(empty.as_path())] {
+            let queue = Arc::new(ChunkQueue::new(1, None).with_copies(&copies));
+            let src = StoreExpertSource::open_copies(&dir.join(SHARD0), &copies, manifest, queue)
+                .unwrap();
+            assert_eq!(src.registry().shards()[1].replicas.len(), 2);
+            assert_eq!(src.crc_enabled(), manifest == Some(mpath.as_path()));
+            let mut buf = vec![0u8; STRIDE as usize];
+            src.read_expert(0, ExpertKind::Up, 1, &mut buf, 0).unwrap();
+            assert_eq!(buf, row_bytes(1, 1));
+        }
     }
 
     #[test]

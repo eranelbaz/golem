@@ -138,12 +138,17 @@ fn listen(
     })
 }
 
+fn is_file_name(p: &str) -> bool {
+    Path::new(p).file_name().is_some_and(|n| n == p)
+}
+
 /// `[models.<name>]` tables of `golem.toml` (§8.1): each names a further
 /// served model. `path` is its file or folder; every other key overrides the file
 /// layer for that model only (`ctx`, `device_cache_experts`, …), and its own
 /// `golem optimize` profile applies when the model resolves the KV cache
 /// types the sweep measured under. Returns `(name, path, layers)` of the
-/// models `mode` runs; the others are skipped unchecked, with a warning.
+/// models `mode` runs; the others are skipped with a warning, only their
+/// `read_paths` checked.
 fn served_models<'a>(
     layers: &crate::config::Layers<'a>,
     mode: Mode,
@@ -172,13 +177,63 @@ fn served_models<'a>(
         let t = t
             .as_table()
             .ok_or_else(|| invalid(key.clone(), t.to_string(), "must be a table"))?;
-        let path = t
-            .get("path")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("{key}.path"), t.to_string(), "missing model path"))?;
-        let path = crate::config::expand_tilde(PathBuf::from(path), layers.env);
+        let mut own = layers.file.clone();
+        own.extend(t.clone());
+        let copies = crate::disks::read_copies(&own, layers.env)?;
+        let path = t.get("path").and_then(toml::Value::as_str);
+        let bad_path = |msg: &str| invalid(format!("{key}.path"), t.to_string(), msg);
+        let missing = |c: &golem_store::ReadCopy, p: &Path| {
+            invalid(
+                format!("{key}.read_paths.{}", c.alias),
+                p.display().to_string(),
+                "not found",
+            )
+        };
+        if let Some(c) = copies.first() {
+            let exl3 = Mode::of(&c.dir) == Mode::Exl3;
+            match path {
+                Some(p) if !is_file_name(p) => {
+                    return Err(bad_path("with read_paths, `path` is a file name"));
+                }
+                Some(_) if exl3 => {
+                    return Err(bad_path("an EXL3 folder is the model: omit `path`"));
+                }
+                None if !c.dir.is_dir() => {
+                    if mode == Mode::Gguf {
+                        tracing::warn!("skipping model \"{name}\": {} not found", c.dir.display());
+                        continue;
+                    }
+                    return Err(missing(c, &c.dir));
+                }
+                None if !exl3 && mode == Mode::Gguf => {
+                    return Err(bad_path(
+                        "a GGUF model needs `path`, the file name in each folder",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let path = match (copies.first(), path) {
+            (Some(c), Some(file)) => c.dir.join(file),
+            (Some(c), None) => c.dir.clone(),
+            (None, Some(p)) => crate::config::expand_tilde(PathBuf::from(p), layers.env),
+            (None, None) => return Err(bad_path("missing model path")),
+        };
         if crate::mode::skip(name, &path, mode) {
             continue;
+        }
+        if let Some(c) = copies.first().filter(|_| !path.exists()) {
+            return Err(missing(c, &path));
+        }
+        let total: u64 = copies.iter().map(|c| u64::from(c.ratio)).sum();
+        for c in &copies {
+            tracing::info!(
+                "golem: model {name}: disk {} at {} reads {}/{total} of expert bytes from {}",
+                c.alias,
+                c.at.display(),
+                c.ratio,
+                c.dir.display()
+            );
         }
         if let Some(k) = ["model", "model_name"]
             .into_iter()
@@ -255,6 +310,9 @@ pub fn start_model<'a>(
     });
     match model {
         Ok(path) => {
+            if let Some(why) = crate::disks::unsplit(&base.file, &path) {
+                tracing::warn!("{why}");
+            }
             let mut file = base.file.clone();
             file.remove("models");
             let layers = crate::config::Layers {
@@ -1065,5 +1123,86 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// `[disks]` plus one `[models.m]` table whose only copy is `dir`.
+    fn one_copy(dir: &std::path::Path, path: &str) -> crate::config::Layers<'static> {
+        let toml = format!(
+            "[disks]\na = {{ at = \"/\", ratio = 1 }}\n[models.m]\n{path}\nread_paths.a = \"{}\"\n",
+            dir.display()
+        );
+        crate::config::Layers {
+            file: toml::from_str(&toml).unwrap(),
+            ..crate::config::Layers::none()
+        }
+    }
+
+    fn rp_dirs(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("golem-rp-{tag}-{}", std::process::id()));
+        for n in ["gguf", "fast", "exl3"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        std::fs::write(d.join("gguf/g.gguf"), []).unwrap();
+        std::fs::write(d.join("fast/g.gguf"), []).unwrap();
+        std::fs::write(
+            d.join("exl3/quantization_config.json"),
+            r#"{"quant_method": "exl3"}"#,
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn a_model_with_read_paths_is_served_from_its_primary_copy() {
+        let d = rp_dirs("primary");
+        let toml = format!(
+            "[disks]\nslow = {{ at = \"/\", ratio = 1 }}\nfast = {{ at = \"/\", ratio = 2 }}\n\
+             [models.g]\npath = \"g.gguf\"\nread_paths.slow = \"{0}/gguf\"\nread_paths.fast = \"{0}/fast\"\n",
+            d.display()
+        );
+        let l = crate::config::Layers {
+            file: toml::from_str(&toml).unwrap(),
+            ..crate::config::Layers::none()
+        };
+        let m = super::served_models(&l, Mode::Gguf, true, (None, None)).unwrap();
+        assert_eq!(m[0].1, d.join("fast/g.gguf"));
+        assert!(m[0].2.file.contains_key("read_paths"));
+    }
+
+    #[test]
+    fn read_paths_takes_only_a_file_name_that_fits_the_model() {
+        let d = rp_dirs("rejected");
+        for (mode, folder, path, key) in [
+            (
+                Mode::Gguf,
+                "gguf",
+                "path = \"/abs/g.gguf\"",
+                "models.m.path",
+            ),
+            (Mode::Gguf, "gguf", "path = \"sub/g.gguf\"", "models.m.path"),
+            (Mode::Gguf, "gguf", "", "models.m.path"),
+            (Mode::Exl3, "exl3", "path = \"g.gguf\"", "models.m.path"),
+            (Mode::Exl3, "absent", "", "models.m.read_paths.a"),
+            (
+                Mode::Gguf,
+                "absent",
+                "path = \"g.gguf\"",
+                "models.m.read_paths.a",
+            ),
+        ] {
+            let l = one_copy(&d.join(folder), path);
+            let e = super::served_models(&l, mode, true, (None, None))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains(key), "{folder} {path}: {e}");
+        }
+        // Another mode's model on an unmounted disk stays skipped.
+        let l = one_copy(&d.join("absent"), "");
+        assert!(
+            super::served_models(&l, Mode::Gguf, true, (None, None))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -5,6 +5,7 @@
 use clap::{Parser, Subcommand};
 
 mod config;
+mod disks;
 mod exl3;
 mod list;
 mod mode;

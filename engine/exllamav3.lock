@@ -2,5 +2,5 @@
 repo = https://github.com/turboderp-org/exllamav3
 tag = v1.7.6
 commit = ae654789ee8e6d836c6f9ff9f9fec0200454c850
-content_sha256 = 75cd5a8d6f0cfe5763d37119ab96e45d80aa5c4b1be0c3a01fe24e236be3bfc0
+content_sha256 = 8d5778ef5388bbf5082fdc127f002d8acc6b065258c99c4668d38dfdf21e1819
 file_count=1134

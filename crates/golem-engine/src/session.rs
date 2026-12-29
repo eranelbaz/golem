@@ -866,9 +866,13 @@ impl Session {
                 "cpu_expert_math: needs the RAM expert pool (ram_experts_gib > 0)".into(),
             ));
         }
-        if config.o_direct && (config.manifest_path.is_none() || config.ram_experts_gib == 0) {
+        if config.o_direct
+            && ((config.manifest_path.is_none() && config.read_paths.is_empty())
+                || config.ram_experts_gib == 0)
+        {
             return Err(EngineError::InvalidConfig(
-                "o_direct needs the store-backed pool (a manifest and ram_experts_gib > 0)".into(),
+                "o_direct needs the store-backed pool (a manifest or read_paths, and ram_experts_gib > 0)"
+                    .into(),
             ));
         }
         if !(config.vram_experts_frac > 0.0 && config.vram_experts_frac <= 1.0) {
@@ -884,13 +888,20 @@ impl Session {
                 Err(e) => return Err(e.into()),
             }
         }
-        match &config.manifest_path {
-            Some(m) => {
-                for w in crate::verify::verify_model(&config.model_path, m, config.full_verify)? {
-                    tracing::warn!("{w}");
+        if config.read_paths.is_empty() {
+            match &config.manifest_path {
+                Some(m) => {
+                    for w in crate::verify::verify_model(&config.model_path, m, config.full_verify)?
+                    {
+                        tracing::warn!("{w}");
+                    }
                 }
+                None => tracing::warn!("no manifest: start-time model verification (R-8) skipped"),
             }
-            None => tracing::warn!("no manifest: start-time model verification (R-8) skipped"),
+        } else {
+            for w in crate::verify::verify_copies(config)? {
+                tracing::warn!("{w}");
+            }
         }
         // One copy stream per hook ctx: a second device backend would hit the
         // C-side FFI abort in golem_cs_begin, and the load's self-check decode

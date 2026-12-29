@@ -93,14 +93,16 @@ if pgrep -x golem >/dev/null; then
 fi
 [[ ${SKIP_BUILD:-0} == 1 ]] || cargo build --release -p golem-cli
 
-shards=$(python3 - "$MODEL" <<'EOF'
-import os, sys, tomllib, glob
-cfg = tomllib.load(open(os.path.expanduser("~/.config/golem/golem.toml"), "rb"))
-p = os.path.expanduser(cfg["models"][sys.argv[1]]["path"])
-print("\n".join(sorted(glob.glob(p.split("-00001-of-")[0] + "-*.gguf"))))
-EOF
-)
-replicas=$(for s in $shards; do echo "$s"; echo "/mnt/ssd1/golem/${s#"$HOME"/models/}"; done | while read -r f; do [[ -f $f ]] && echo "$f"; done)
+model_path=$(eval "$(scripts/golem-toml-model.py "$MODEL")" && echo "$GOLEM_MODEL")
+shards=$(ls "${model_path%-00001-of-*}"-*.gguf)
+read_dirs=$(eval "$(scripts/golem-toml-model.py "$MODEL")" && echo "${GOLEM_READ_DIRS:-}")
+replicas=$(for s in $shards; do
+  if [[ -n $read_dirs ]]; then
+    while read -r d; do echo "$d/${s##*/}"; done <<< "$read_dirs"
+  else
+    echo "$s"; echo "/mnt/ssd1/golem/${s#"$HOME"/models/}"
+  fi
+done | while read -r f; do [[ -f $f ]] && echo "$f"; done)
 
 {
   echo "date: $(date -Is)"

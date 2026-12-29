@@ -18,8 +18,10 @@
 //! Scope: [`StoreError`], manifest types + validating loader ([`manifest`]),
 //! replica I/O, striping, and the pread engine ([`engine`]).
 
+mod copies;
 /// §4.3 R-8 shard digests: full and sampled SHA-256.
 pub mod digest;
+pub mod disk;
 mod engine;
 /// Instance-level health state machine (§5.2, §11): per-replica health +
 /// checksum degradation → one classification, with transition surfacing.
@@ -33,12 +35,14 @@ mod queue;
 #[allow(unsafe_code)]
 mod readers;
 mod replica;
+mod split;
 mod stripe;
 
 /// Raw syscall wrappers; with [`readers`] the only `unsafe` in this crate.
 #[allow(unsafe_code)]
 pub mod sys;
 
+pub use copies::{ReadCopy, bytes_by_alias, bytes_counter, check_copies};
 pub use engine::{ChunkSource, DEFAULT_IO_THREADS, IoEngine, PageRead, ShardSources};
 pub use health::{InstanceHealth, instance_health};
 pub use manifest::{ExpertIndexEntry, ModelManifest, ShardEntry, load_manifest};

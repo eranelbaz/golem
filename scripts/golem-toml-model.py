@@ -2,7 +2,8 @@
 """Prints shell assignments for a [models.<name>] entry in golem.toml
 ($GOLEM_CONFIG_DIR, else ~/.config/golem), default its model_name:
 GOLEM_MODEL, GOLEM_AB_GIB and GOLEM_MODEL_FLAGS (the model's VRAM knobs as
-`golem run` flags).
+`golem run` flags) and, with read_paths, GOLEM_READ_DIRS (every copy's folder,
+one per line).
 usage: eval "$(scripts/golem-toml-model.py [name])" """
 import os
 import shlex
@@ -21,8 +22,15 @@ def main() -> None:
     flags = [f"--{k.replace('_', '-')} {m[k]}" for k in FLAGS if k in m]
     if m.get("flash_attn"):
         flags.append("--flash-attn")
-    print(f"GOLEM_MODEL={shlex.quote(os.path.expanduser(m['path']))}")
-    print(f"GOLEM_AB_GIB={m['ram_experts_gib']}")
+    path = m.get("path", "")
+    if copies := m.get("read_paths"):
+        primary = min(copies, key=lambda a: (-t["disks"][a]["ratio"], a))
+        path = os.path.join(copies[primary], path) if path else copies[primary]
+        dirs = "\n".join(map(os.path.expanduser, copies.values()))
+        print(f"GOLEM_READ_DIRS={shlex.quote(dirs)}")
+    print(f"GOLEM_MODEL={shlex.quote(os.path.expanduser(path))}")
+    if "ram_experts_gib" in m:                  # unset: the scripts that need it fail loudly
+        print(f"GOLEM_AB_GIB={m['ram_experts_gib']}")
     print(f"GOLEM_MODEL_FLAGS={shlex.quote(' '.join(flags))}")
 
 

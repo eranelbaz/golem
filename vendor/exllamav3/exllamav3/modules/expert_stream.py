@@ -73,7 +73,8 @@ def current_stream(config):
 
 
 def reader_pool(copies: int):
-    """The reader threads, which take turns on the copies. They share one queue, so a free disk reads next"""
+    """The reader threads, which share one queue and take turns on the copies, so without ratios a free disk
+    reads next. With ratios each read's copy is picked when it is queued, not by the thread that runs it"""
     turn, local = itertools.count(), threading.local()
     pool = ThreadPoolExecutor(
         READERS, thread_name_prefix = "expert-read",
@@ -109,9 +110,14 @@ class ExpertStream:
         self.saved = []                                             # what add_layer replaced, per layer
         self.num_loaded = 0
         self.fds = {}
+        self.copy_of = {}                                           # path -> its copy's index, for read_bytes
         self.replicas = module.config.infer_params.moe_stream_replicas
         self.copies = max(map(len, self.replicas.values()), default = 1)
         self.lost = {}                                              # copy that failed -> when it is next tried
+        self.ratios = list(module.config.infer_params.moe_stream_ratios)
+        self.assigned = [0] * len(self.ratios)
+        self.read_bytes = [0] * len(self.ratios)
+        self.count_lock = threading.Lock()
         self.close_files = weakref.finalize(self, _close_files, self.fds)
         self.predict = os.environ.get("EXL3_MOE_STREAM_PREDICT", "1") != "0"
 
@@ -241,7 +247,8 @@ class ExpertStream:
                 name = os.path.basename(filename)
                 assert not self.replicas or name in self.replicas, f"expert stream: the manifest does not list {name}"
                 paths = tuple(os.path.join(d, name) for d in self.replicas.get(name, ())) or (filename,)
-                for path in paths:
+                for i, path in enumerate(paths):
+                    self.copy_of[path] = i
                     if path not in self.fds:
                         self.fds[path] = os.open(path, os.O_RDONLY | os.O_DIRECT)
                 if paths not in orders:
@@ -292,12 +299,23 @@ class ExpertStream:
         return self.where[gid // self.num_experts][gid % self.num_experts]
 
 
-    def _read(self, gid: int, ram_slot: int):
-        """This thread's copy first, then the others. Each gets a second try: a passing error would otherwise
-        count as a lost disk. A copy that fails both while another reads the expert is tried last for RETRY_S,
-        then tried as before. It is logged the first time only"""
+    def _pick(self, gid: int):
+        """The copy furthest behind its share of bytes, or None without ratios"""
+        if not self.ratios:
+            return None
+        span = self.spans[gid // self.num_experts]
+        copy = min(range(len(self.ratios)), key = lambda i: ((self.assigned[i] + span) / self.ratios[i], i))
+        self.assigned[copy] += span
+        return copy
+
+
+    def _read(self, gid: int, ram_slot: int, copy: int | None = None):
+        """`copy` first (picked by ratio), or without ratios this thread's copy, then the others in rotation.
+        Each gets a second try: a passing error would otherwise count as a lost disk. A copy that fails both
+        while another reads the expert is tried last for RETRY_S, then tried as before. It is logged the first
+        time only"""
         orders, start = self._locate_id(gid)
-        order = orders[getattr(self.local, "copy", 0) % len(orders)]
+        order = orders[(getattr(self.local, "copy", 0) if copy is None else copy) % len(orders)]
         if self.lost:
             now = time.monotonic()
             order = sorted(order, key = lambda copy: self.lost.get(copy[1], 0) > now)
@@ -317,6 +335,9 @@ class ExpertStream:
                     if new:
                         with contextlib.suppress(OSError, ValueError):
                             print(f"expert stream: cannot read {bad}: {why}", file = sys.stderr, flush = True)
+                if self.ratios:
+                    with self.count_lock:
+                        self.read_bytes[self.copy_of[path]] += self.spans[gid // self.num_experts]
                 return
             failed += ((path, error),)
         raise ExpertReadError(f"expert {gid}: " + "; ".join(f"{path}: {why}" for path, why in failed)) from error
@@ -349,7 +370,7 @@ class ExpertStream:
         if self.ram_event[ram_slot] is not None:
             self.ram_event[ram_slot].synchronize()
             self.ram_event[ram_slot] = None
-        self.ram_read[ram_slot] = self.readers.submit(self._read, gid, ram_slot)
+        self.ram_read[ram_slot] = self.readers.submit(self._read, gid, ram_slot, self._pick(gid))
         if not staged:
             self.ram_of[gid] = ram_slot
         self.stats["disk_reads"] += 1

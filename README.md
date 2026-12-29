@@ -139,7 +139,7 @@ snapshot_ram_gib = 0   # any engine key here overrides golem.toml for this model
 
 **Other**
 
-- `coresident = true` (top level) keeps models loaded together, so switching costs nothing. It is refused with `ram_experts_gib` or `cpu_moe_layers`.
+- `coresident = true` (top level) keeps models loaded together, so switching costs nothing. It is refused with `ram_experts_gib`, `read_paths` or `cpu_moe_layers`.
 - `parallel` applies to all models. Engine flags and `GOLEM_*` env vars apply to all models and override per-model keys.
 
 Anthropic clients:
@@ -156,6 +156,75 @@ Claude Code's background calls (titles, summaries) use the small/fast and
 per-tier models; unset, they name a `claude-*` model and get
 `golem_model_mismatch`. Claude Code's first request carries ≈ 53 KB of system
 prompt and tool schemas, so `--ctx` must exceed that plus the conversation.
+
+### Reading from several disks
+
+Golem can split expert reads across copies of a model on several disks, by a ratio you set.
+
+**Copying.** Copy the model folder to each further disk yourself. Golem never copies or syncs.
+
+```sh
+rsync -a --info=progress2 <model folder>/ /mnt/ssd1/golem/<model>/
+```
+
+**Finding a disk.** `at` names the disk by its mount point or by a full `/dev/disk/by-id/` path.
+
+```sh
+findmnt -T <folder> -o TARGET,SOURCE   # the mount point
+ls -l /dev/disk/by-id/                 # the id
+```
+
+**Configuring**, here 2:1. With `read_paths`, `path` is a file name that every listed folder holds:
+
+```toml
+[disks]
+ssd1 = { at = "/", ratio = 2 }           # 9100 PRO
+ssd2 = { at = "/mnt/ssd1", ratio = 1 }   # 990 PRO
+# `at` also takes a full /dev/disk/by-id/ path
+
+[models."glm-5.3-flash"]
+path = "GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf"
+read_paths.ssd1 = "~/models/glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS"
+read_paths.ssd2 = "/mnt/ssd1/golem/glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS"
+```
+
+In exl3 mode the folders are the model, so there is no `path`. `[disks]` is the same:
+
+```toml
+mode = "exl3"
+
+[models."glm-5.3-flash-exl3"]
+read_paths.ssd1 = "~/models/glm-5.3-flash-exl3-2.5bpw"
+read_paths.ssd2 = "/mnt/ssd1/golem/glm-5.3-flash-exl3-2.5bpw"
+```
+
+**Choosing a ratio.** Run this once per disk, then use the speeds as whole numbers (about 13 and 7.5 give 2:1):
+
+```sh
+scripts/disk-bandwidth.py --file <a large shard on that disk, not the first> --pattern seq --threads 2
+```
+
+**Checking.** At start, `serve` logs one line per copy:
+
+```
+golem: model <name>: disk <alias> at <at> reads 2/3 of expert bytes from <dir>
+```
+
+While serving, the bytes read from each disk are in the metrics:
+
+```sh
+curl -s <endpoint>/metrics | rg golem_expert_read_bytes_total
+```
+
+**Rules in short**
+
+- The primary copy is the one on the disk with the highest ratio (on a tie, the alias that sorts first). Everything but expert reads comes from it.
+- `read_paths` is the complete list of copies, and works in `[models.*]` tables only.
+- Every copy must hold the same shard files, with the same sizes and sampled hashes, on the disk its alias names.
+- It needs the RAM expert pool. Golem sizes the pool when `ram_experts_gib` is unset or 0, and refuses the load if none fits. An EXL3 model that fits wholly in VRAM has no pool, so it is refused with `read_paths`.
+- It cannot be used with `coresident = true`.
+- Served models must all have a pool or all have none. If they disagree, set `ram_experts_gib`.
+- Disks are assumed to be healthy.
 
 ### EXL3 models
 
@@ -187,7 +256,7 @@ To read experts from two disks, copy the model folder to the second disk and lis
 scripts/manifest-builder.py <folder> <name> <repo> <revision> <quant> --replica <copy>
 ```
 
-A free disk takes the next read, though a step that needs 16 experts or fewer can split them almost evenly whatever the disks' speeds, so a much slower second disk can make Golem slower than one copy would. If one copy fails, reads go on from the others, Golem logs it, and tries it again a minute later. Only experts are read from the copies. Every listed copy must be there when the model loads, and the manifest must list the folder `path` names, or the model does not load. A `manifest.json` in the model folder is used unless `manifest =` in the model's table names another. Copies are checked by size only, so a corrupt copy of the right size gives wrong output, and every load warns that the manifest has no `sampled_sha256`.
+A free disk takes the next read, though a step that needs 16 experts or fewer can split them almost evenly whatever the disks' speeds, so a much slower second disk can make Golem slower than one copy would. If one copy fails, reads go on from the others, Golem logs it, and tries it again a minute later. Only experts are read from the copies. Every listed copy must be there when the model loads, and the manifest must list the folder `path` names, or the model does not load. A `manifest.json` in the model folder is used unless `manifest =` in the model's table names another. `read_paths` ([Reading from several disks](#reading-from-several-disks)) replaces the manifest's copy list. Manifest copies are checked by size only, so a corrupt copy of the right size gives wrong output, and every load warns that the manifest has no `sampled_sha256`.
 
 - One mode runs at a time: `gguf` runs llama.cpp, `exl3` runs ExLlamaV3. Models of the other kind are skipped with a warning. To change mode, edit the line and restart.
 - The settings are the same as for GGUF, and so are the rules for several models. Settings the EXL3 engine cannot honour, such as `threads` or `cpu_expert_math`, are refused by name at start. `parallel` above 1 needs `GOLEM_ALLOW_PARALLEL=1`. While a long prompt loads, a running answer slows down 13 to 18 times.

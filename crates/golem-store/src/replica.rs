@@ -424,6 +424,12 @@ pub fn physical_device_name(path: &Path) -> Option<String> {
             Err(_) => cur = cur.parent()?,
         }
     };
+    // No sysfs entry: numeric identity still detects same-device sharing.
+    Some(block_name(dev).unwrap_or_else(|| dev.to_string()))
+}
+
+/// The sysfs whole-disk name of block device number `dev`.
+pub(crate) fn block_name(dev: u64) -> Option<String> {
     let major = libc::major(dev);
     let minor = libc::minor(dev);
     if let Ok(resolved) = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")) {
@@ -437,8 +443,7 @@ pub fn physical_device_name(path: &Path) -> Option<String> {
             }
         }
     }
-    // No sysfs entry: numeric identity still detects same-device sharing.
-    Some(dev.to_string())
+    None
 }
 
 /// Pure helper: `"nvme0n1p2"` → `Some("nvme0n1")`, `"nvme0n1"` →

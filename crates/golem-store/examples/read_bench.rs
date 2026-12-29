@@ -37,7 +37,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use golem_store::{
-    CHUNK, ChunkQueue, ReadJob, ReplicaHealth, ReplicaRegistry, load_manifest, plan_aligned,
+    CHUNK, ChunkQueue, ReadCopy, ReadJob, ReplicaHealth, ReplicaRegistry, load_manifest,
+    plan_aligned,
 };
 
 const DEFAULT_N: usize = 200;
@@ -55,6 +56,7 @@ struct Args {
     whole: bool,
     replica: usize,
     piece: usize,
+    ratios: Vec<u32>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -69,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
     let mut whole = false;
     let mut replica = 0usize;
     let mut piece = 0usize;
+    let mut ratios = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -123,6 +126,15 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--n must be a usize")?;
             }
+            "--ratios" => {
+                ratios = it
+                    .next()
+                    .ok_or("--ratios needs a value")?
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "--ratios must be u32,u32,...")?;
+            }
             "--plane-bytes" => {
                 plane_bytes = it
                     .next()
@@ -139,7 +151,7 @@ fn parse_args() -> Result<Args, String> {
             }
             _ => {
                 return Err(format!(
-                    "unknown arg {a}; usage: read_bench --manifest <path> [--n <reads>] [--plane-bytes <usize>] [--seed <u64>] [--sequential] [--whole [--replica <i>] [--piece <bytes>]] [--io-threads <usize>] [--io-depth <usize>] [--batch <reads>]"
+                    "unknown arg {a}; usage: read_bench --manifest <path> [--n <reads>] [--plane-bytes <usize>] [--seed <u64>] [--sequential] [--whole [--replica <i>] [--piece <bytes>]] [--io-threads <usize>] [--io-depth <usize>] [--batch <reads>] [--ratios <a,b>]"
                 ));
             }
         }
@@ -159,6 +171,7 @@ fn parse_args() -> Result<Args, String> {
         whole,
         replica,
         piece,
+        ratios,
     })
 }
 
@@ -195,8 +208,6 @@ fn run() -> Result<(), golem_store::StoreError> {
         return run_whole(&args, &manifest);
     }
     let registry = ReplicaRegistry::open(&manifest)?;
-    let queue = Arc::new(ChunkQueue::new(args.io_threads, None).with_io_depth(args.io_depth)); // reader threads per physical drive; 0 = DEFAULT_IO_DEPTH (D-12)
-
     // Startup hygiene (H-9): a replica whose open-time probe failed serves
     // buffered from byte 0 — its GB/s is a page-cache number, not a disk one.
     for (s, shard) in registry.shards().iter().enumerate() {
@@ -225,7 +236,6 @@ fn run() -> Result<(), golem_store::StoreError> {
     // works on any shard size; plan_aligned keeps every read CHUNK-aligned.
     let mut total_logical = 0u64;
     let mut total_chunks = 0usize;
-    let mut shard0_chunks = 0usize;
     // Split GGUFs lead with a metadata-only shard (9 MB on GLM-5.3-Flash):
     // reads wrapping inside it hit the drive cache, not the media.
     let shards: Vec<usize> = (0..manifest.shards.len())
@@ -237,6 +247,24 @@ fn run() -> Result<(), golem_store::StoreError> {
         });
     }
     let shard_count = shards.len();
+    let copies: Vec<ReadCopy> = manifest.shards[shards[0]]
+        .replicas
+        .iter()
+        .zip(&args.ratios)
+        .enumerate()
+        .map(|(i, (dir, &ratio))| ReadCopy {
+            alias: format!("r{i}"),
+            at: dir.clone(),
+            dir: dir.clone(),
+            ratio,
+        })
+        .collect();
+    // reader threads per physical drive; 0 = DEFAULT_IO_DEPTH (D-12)
+    let queue = Arc::new(
+        ChunkQueue::new(args.io_threads, None)
+            .with_io_depth(args.io_depth)
+            .with_copies(&copies),
+    );
     let t0 = Instant::now();
     // `--batch k`: k reads enqueued then drained together (one decode
     // layer's misses, §3.4 P3); 1 = one drain per plane.
@@ -245,7 +273,14 @@ fn run() -> Result<(), golem_store::StoreError> {
         let mut rb = queue.batch();
         let mut rest: &mut [u8] = &mut *buf;
         for _ in 0..args.batch.min(args.n - i) {
-            let s = shards[i % shard_count];
+            // Independent of `i`, so the shard order cannot line up with the
+            // ratio split's repeat period. `--sequential` offsets need the
+            // round-robin order.
+            let s = if args.ratios.is_empty() || args.sequential {
+                shards[i % shard_count]
+            } else {
+                shards[(mix64(args.seed ^ !(i as u64)) % shard_count as u64) as usize]
+            };
             let offset = read_offset(&args, manifest.shards[s].bytes, i, shard_count);
             let plan = plan_aligned(offset, args.plane_bytes);
             let covering: usize = plan.iter().map(|c| c.1).sum();
@@ -263,9 +298,6 @@ fn run() -> Result<(), golem_store::StoreError> {
             });
             total_logical += args.plane_bytes as u64;
             total_chunks += plan.len();
-            if s == shards[0] {
-                shard0_chunks += plan.len();
-            }
             i += 1;
         }
         rb.wait()?;
@@ -285,21 +317,26 @@ fn run() -> Result<(), golem_store::StoreError> {
         shards[0]
     );
 
-    // Measured share: chunks each replica actually served (§5.2 striping
-    // homes chunks round-robin across healthy replicas; skew shows up here).
-    for (r, slot) in registry.shards()[shards[0]].replicas.iter().enumerate() {
-        let served = slot.served_chunks();
-        let direct = slot.served_direct();
+    // Measured share: chunks each replica actually served over all benched
+    // shards (§5.2 striping or `--ratios`; skew shows up here).
+    for r in 0..replica_count {
+        let slots = || {
+            shards
+                .iter()
+                .filter_map(|&s| registry.shards()[s].replicas.get(r))
+        };
+        let served: u64 = slots().map(|slot| slot.served_chunks()).sum();
+        let direct: u64 = slots().map(|slot| slot.served_direct()).sum();
         eprintln!(
-            "replica {r}: {served}/{shard0_chunks} chunks ({:.1}%), direct: {direct}, buffered: {}",
-            if shard0_chunks > 0 {
-                100.0 * served as f64 / shard0_chunks as f64
+            "replica {r}: {served}/{total_chunks} chunks ({:.1}%), direct: {direct}, buffered: {}",
+            if total_chunks > 0 {
+                100.0 * served as f64 / total_chunks as f64
             } else {
                 0.0
             },
             served - direct
         );
-        if served > 0 && !slot.direct_ok() {
+        if slots().any(|slot| slot.served_chunks() > 0 && !slot.direct_ok()) {
             eprintln!(
                 "WARNING: replica {r} fell back to buffered mid-run (direct_ok == false); its share of the numbers is NOT O_DIRECT"
             );

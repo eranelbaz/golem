@@ -138,7 +138,7 @@ pub struct EngineArgs {
     #[arg(long)]
     pub numa_interleave: bool,
     /// Require `O_DIRECT` store reads: fail instead of falling back to
-    /// buffered + DONTNEED. Needs a manifest.
+    /// buffered + DONTNEED. Needs a manifest or `read_paths`.
     #[arg(long)]
     pub o_direct: bool,
     /// Pooled H2D on a dedicated HIP copy stream (needs the RAM expert
@@ -380,6 +380,7 @@ impl EngineArgs {
             manifest_path: l
                 .opt(self.manifest.clone(), "manifest")?
                 .map(|p| crate::config::expand_tilde(p, l.env)),
+            read_paths: crate::disks::read_copies(&l.file, l.env)?,
             timing_csv: l.opt(self.timing_csv.clone(), "timing_csv")?,
             routing_trace: l.opt(self.routing_trace.clone(), "routing_trace")?,
             miss_policy: l.get(self.miss_policy, "miss_policy", d.miss_policy)?,
@@ -447,7 +448,7 @@ pub fn engine_config(
     config.parallel = parallel;
     // §9 inference: explicit flags already won in `to_config`; fill the rest
     // from the model folder and the compiled backend.
-    let inferred = infer_defaults(&mut config, engine.n_gpu_layers);
+    let inferred = infer_defaults(&mut config, engine.n_gpu_layers, suggest_pool_gib);
     if !inferred.is_empty() {
         eprintln!(
             "golem: inferred {}",
@@ -468,6 +469,9 @@ pub fn engine_config(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+    }
+    if !config.read_paths.is_empty() && config.ram_experts_gib == 0 {
+        return Err("read_paths needs the RAM expert pool, and no pool fits".into());
     }
     // §3.4 P3: the store path only exists behind the RAM expert pool; a
     // --manifest without the pool would silently decode off the plain GGUF
@@ -511,7 +515,10 @@ pub fn engine_config(
     config.model_facts = Some(facts);
     preflight_mlock(
         model,
-        config.manifest_path.as_deref(),
+        config
+            .manifest_path
+            .as_deref()
+            .filter(|_| config.read_paths.is_empty()),
         config.ram_experts_gib,
         snap,
     )?;
@@ -627,6 +634,9 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         args.engine.no_optimize_profile,
         (args.engine.cache_type_k, args.engine.cache_type_v),
     )?;
+    if let Some(why) = crate::disks::unsplit(&layers.file, &model) {
+        tracing::warn!("{why}");
+    }
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let ram_free = if args.allow_overcommit {
@@ -834,6 +844,7 @@ fn pool_stats_line(split_units: u64, ensure_calls: usize) -> String {
 fn infer_defaults(
     config: &mut EngineConfig,
     explicit_gpu_layers: Option<u32>,
+    suggest: impl Fn(&Path, Option<&Path>) -> Option<u64>,
 ) -> Vec<&'static str> {
     let mut inferred = Vec::new();
     if config.manifest_path.is_none()
@@ -852,8 +863,11 @@ fn infer_defaults(
         config.n_gpu_layers = 99;
         inferred.push("n-gpu-layers");
     }
-    if config.ram_experts_gib == 0 && config.manifest_path.is_some() {
-        match suggest_pool_gib(&config.model_path, config.manifest_path.as_deref()) {
+    let split = !config.read_paths.is_empty();
+    if config.ram_experts_gib == 0 && (config.manifest_path.is_some() || split) {
+        // A split reads from `read_paths`, so the manifest's replicas are ignored.
+        let manifest = config.manifest_path.as_deref().filter(|_| !split);
+        match suggest(&config.model_path, manifest) {
             Some(gib) => {
                 config.ram_experts_gib = gib;
                 inferred.push("ram-experts-gib");
@@ -861,10 +875,11 @@ fn infer_defaults(
             // No workable pool size → the manifest would hard-error against
             // the pool requirement while the plain GGUF path would have
             // worked: drop the inferred manifest, keep the run going.
-            None => {
+            None if !split => {
                 config.manifest_path = None;
                 inferred.retain(|&name| name != "manifest");
             }
+            None => {}
         }
     }
     inferred
@@ -1982,6 +1997,47 @@ mod tests {
     }
 
     #[test]
+    fn read_paths_sizes_an_unset_pool() {
+        let mut config = EngineConfig {
+            read_paths: vec![golem_store::ReadCopy {
+                alias: "a".into(),
+                at: "/".into(),
+                dir: "/m".into(),
+                ratio: 1,
+            }],
+            ..Default::default()
+        };
+        let inferred = infer_defaults(&mut config, Some(0), |_, manifest| {
+            assert!(manifest.is_none());
+            Some(40)
+        });
+        assert_eq!(config.ram_experts_gib, 40);
+        assert!(inferred.contains(&"ram-experts-gib"));
+    }
+
+    #[test]
+    fn read_paths_without_a_pool_that_fits_is_refused() {
+        let l = crate::config::Layers {
+            file: toml::from_str(
+                "[disks]\na = { at = \"/\", ratio = 1 }\n[read_paths]\na = \"/nonexistent\"\n",
+            )
+            .unwrap(),
+            ..crate::config::Layers::none()
+        };
+        let args = parse_run_args(&["run", "/nonexistent/m.gguf"]);
+        let e = engine_config(
+            &args.engine,
+            Path::new("/nonexistent/m.gguf"),
+            1,
+            &l,
+            64 << 30,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("read_paths needs the RAM expert pool"), "{e}");
+    }
+
+    #[test]
     fn infer_defaults_discovers_manifest_and_keeps_explicit_flags() {
         let dir = scratch_dir("infer");
         let model = dir.join("model.gguf");
@@ -1996,7 +2052,7 @@ mod tests {
             .to_config("model.gguf".into(), &crate::config::Layers::none())
             .unwrap();
         config.model_path = model.clone();
-        let inferred = infer_defaults(&mut config, None);
+        let inferred = infer_defaults(&mut config, None, suggest_pool_gib);
         assert_eq!(
             config.manifest_path, None,
             "unusable manifest → plain GGUF path, no hard error"
@@ -2023,7 +2079,7 @@ mod tests {
             .to_config("model.gguf".into(), &crate::config::Layers::none())
             .unwrap();
         config.model_path = model.clone();
-        infer_defaults(&mut config, Some(0));
+        infer_defaults(&mut config, Some(0), suggest_pool_gib);
         assert_eq!(config.n_gpu_layers, 0, "explicit 0 must not be re-inferred");
 
         // Explicit flags win: no manifest file in the folder, no inference.
@@ -2041,7 +2097,7 @@ mod tests {
         .to_config("model.gguf".into(), &crate::config::Layers::none())
         .unwrap();
         config.model_path = model;
-        infer_defaults(&mut config, Some(7));
+        infer_defaults(&mut config, Some(7), suggest_pool_gib);
         assert_eq!(config.n_gpu_layers, 7);
         assert_eq!(config.ram_experts_gib, 3);
         assert_eq!(

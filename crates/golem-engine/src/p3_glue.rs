@@ -351,7 +351,8 @@ struct HookState {
     /// (`--manifest`); the [`ExpertSource`] seam is what the registration
     /// cross-checks and the pool page-in both drive.
     source: Arc<dyn ExpertSource>,
-    /// Concrete store-backed source when `config.manifest_path` was set:
+    /// Concrete store-backed source when `config.manifest_path` or
+    /// `config.read_paths` was set:
     /// owns the shared queue's lifetime (§11 disk timing reads it).
     store: Option<Arc<StoreExpertSource>>,
     /// Dense-lead-adjusted expert layer count (from the GGUF walk at enable).
@@ -2618,38 +2619,47 @@ fn enable_inner(config: &EngineConfig) -> Result<SessionHooks, EngineError> {
         .map_err(|e| EngineError::PoolInit(e.to_string()))?
         .ok_or_else(|| EngineError::PoolInit("model has no expert tensors".into()))?;
 
-    // Expert byte source: the store-backed reader when a manifest is
-    // configured (§5.2 — the shared queue drives the P3 slow path; the
-    // queue lives in the session's source Arc), else the single-replica GGUF
-    // pread path.
-    let (source, store): (Arc<dyn ExpertSource>, Option<Arc<StoreExpertSource>>) =
-        match &config.manifest_path {
-            Some(manifest_path) => {
-                let queue = Arc::new(
-                    ChunkQueue::new(config.io_threads.unwrap_or(0), config.io_cpuset.clone())
-                        .with_io_depth(config.io_depth as usize),
-                );
-                let store = Arc::new(
-                    StoreExpertSource::open(manifest_path, queue)
-                        .map_err(|e| EngineError::PoolInit(e.to_string()))?,
-                );
-                if config.o_direct {
-                    for r in store.registry().shards().iter().flat_map(|s| &s.replicas) {
-                        r.require_direct()
-                            .map_err(|e| EngineError::PoolInit(format!("o_direct: {e}")))?;
-                    }
+    // Expert byte source: the store-backed reader when `read_paths` or a
+    // manifest is configured (§5.2 — the shared queue drives the P3 slow
+    // path; the queue lives in the session's source Arc), else the
+    // single-replica GGUF pread path.
+    let queue = || {
+        ChunkQueue::new(config.io_threads.unwrap_or(0), config.io_cpuset.clone())
+            .with_io_depth(config.io_depth as usize)
+    };
+    let opened = if config.read_paths.is_empty() {
+        config
+            .manifest_path
+            .as_deref()
+            .map(|m| StoreExpertSource::open(m, Arc::new(queue())))
+    } else {
+        Some(StoreExpertSource::open_copies(
+            &config.model_path,
+            &config.read_paths,
+            config.manifest_path.as_deref(),
+            Arc::new(queue().with_copies(&config.read_paths)),
+        ))
+    };
+    let (source, store): (Arc<dyn ExpertSource>, Option<Arc<StoreExpertSource>>) = match opened {
+        Some(opened) => {
+            let store = Arc::new(opened.map_err(|e| EngineError::PoolInit(e.to_string()))?);
+            if config.o_direct {
+                for r in store.registry().shards().iter().flat_map(|s| &s.replicas) {
+                    r.require_direct()
+                        .map_err(|e| EngineError::PoolInit(format!("o_direct: {e}")))?;
                 }
-                let source: Arc<dyn ExpertSource> = store.clone();
-                (source, Some(store))
             }
-            None => {
-                let source = Arc::new(
-                    GgufPreadSource::open(&config.model_path, dense_lead)
-                        .map_err(|e| EngineError::PoolInit(e.to_string()))?,
-                );
-                (source, None)
-            }
-        };
+            let source: Arc<dyn ExpertSource> = store.clone();
+            (source, Some(store))
+        }
+        None => {
+            let source = Arc::new(
+                GgufPreadSource::open(&config.model_path, dense_lead)
+                    .map_err(|e| EngineError::PoolInit(e.to_string()))?,
+            );
+            (source, None)
+        }
+    };
 
     let n_layers = geo.n_layers();
     let pool_bytes = config

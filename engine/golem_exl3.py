@@ -564,7 +564,7 @@ class Engine:
         self.debris = []                # (model, config) of failed loads
 
     def load(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas):
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios):
         """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
         as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
         import torch
@@ -583,6 +583,7 @@ class Engine:
             options["layer_type"] = CacheLayer_quant
         config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
         config.infer_params.moe_stream_replicas = replicas
+        config.infer_params.moe_stream_ratios = ratios
         net = Model.from_config(config)
         ctx = -(-ctx // PAGE) * PAGE
         chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)
@@ -606,6 +607,8 @@ class Engine:
         elif room < 0:
             raise ValueError(f"the model is {-room / GIB:.1f} GiB too big for the free VRAM less vram_reserve_gib")
         streamed = per_layer < weights.count
+        if ratios and not streamed:
+            raise ValueError("read_paths needs the RAM expert pool, and this model is on the card whole: remove read_paths")
         if streamed and coresident:
             raise ValueError("coresident models must fit on the card whole")
         pool, snapshots, short = split_ram(
@@ -794,7 +797,8 @@ class Engine:
             vram_free = free, vram_total = total,
             ram_fill = None if stream is None else len(stream.ram_of) / (stream.num_ram - staging),
             experts = None if stream is None else
-                {k: stream.stats[k] for k in ("needed", "vram_hits", "ram_hits", "disk_reads")})
+                dict({k: stream.stats[k] for k in ("needed", "vram_hits", "ram_hits", "disk_reads")},
+                     read_bytes = list(stream.read_bytes)))
 
     def done(self, rid, how, tokens, index):
         running = self.running.pop(rid)
