@@ -3,7 +3,8 @@
 
 usage: exl3-serve-check.py <golem> <GLM EXL3 folder> <Qwen4 EXL3 folder> <reference text> <vram_reserve_gib> <new log>
 Kills golem at once if it takes more than half of the reserve or the card cannot be read. Stops after the first run
-with a failure. Both soak phases run. <log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
+with a failure; a failed soak check does not skip the other soak phase.
+<log>.card has a reading per second and the results, <log>.kernel the kernel's messages.
 EXL3_CHECK_ORDER=beside-first measures an answer beside a long prompt before the answer alone.
 EXL3_CHECK_SOAK=<seconds> adds a soak run at the end; it needs several hours for its 25 rounds with unloads.
 """
@@ -147,7 +148,8 @@ class Golem:
     def record(self):
         """Apart from `watch`: a slow disk must not hold up the guard"""
         while self.process.poll() is None:
-            note(f"vram {card():.2f} GiB, golem's {own_vram(self.process.pid):.2f}, busy {read(f'{CARD}/gpu_busy_percent')}%, junction {sensor('temp2_input', 1000)} C, "
+            note(f"vram {card():.2f} GiB, golem's {own_vram(self.process.pid):.2f}, "
+                 f"busy {read(f'{CARD}/gpu_busy_percent')}%, junction {sensor('temp2_input', 1000)} C, "
                  f"power {sensor('power1_average', 1000000)} W, ram free {ram_free():.1f} GiB")
             os.fsync(notes.fileno())
             os.fsync(self.log.fileno())
@@ -188,7 +190,7 @@ class Golem:
             sys.exit("golem is still alive after SIGKILL: do not start anything on the GPU")
         time.sleep(3)
         peak = self.own_peak if self.own else self.peak
-        check(peak <= card("total") - self.reserve, f"{'golem' if self.own else 'card'} peak {peak:.2f} of {card('total'):.2f} GiB, {self.reserve} reserved")
+        check(0 < peak <= card("total") - self.reserve, f"{'golem' if self.own else 'card'} peak {peak:.2f} of {card('total'):.2f} GiB, {self.reserve} reserved")
         if self.own:
             say(f"card peak {self.peak:.2f} GiB, after exit {card():.2f}, before {self.before:.2f}")
         else:
@@ -198,6 +200,10 @@ class Golem:
     def last(self, field):
         """A figure of the last answer, from golem's log"""
         return float(re.findall(rf'{field}\W+([\d.]+)', read(self.log.name))[-1])
+
+    def experts_per_layer(self):
+        """Of the last load"""
+        return int(re.findall(r"(\d+) of \d+ experts per layer", read(self.log.name))[-1])
 
 
 def speed(golem, expected):
@@ -376,20 +382,22 @@ def mixed_round(golem, n, unload):
         time.sleep(90)                                      # idle_unload_min = 1
         left = own_vram(golem.process.pid)
         # 2.04 to 2.25 GiB was measured over 30 unloads, most of it the driver's
-        check(left < 2.5, f"round {n}: idle unload: golem holds {left:.2f} GiB")
+        check(0 < left < 2.5, f"round {n}: idle unload: golem holds {left:.2f} GiB")
     capital(f"round {n}")
     return left
 
 
 def soak(golem, seconds, unload):
-    end, seen, known = time.time() + seconds, [], len(failures)
-    while time.time() < end and len(failures) == known:
+    start, seen, layers, known = time.time(), [], [], len(failures)
+    while time.time() < start + seconds and len(failures) == known:
         try:
             left = mixed_round(golem, len(seen), unload)
+            layers.append(golem.experts_per_layer())
             seen.append((*usage_now(golem), *([left] if unload else [])))
-        except (OSError, ValueError, http.client.HTTPException) as e:
+        except (OSError, ValueError, IndexError, http.client.HTTPException) as e:    # IndexError: no such line in the log
             check(False, f"round {len(seen)}: {type(e).__name__}: {e}")
-    seen = seen[5:]                                         # pools and kernel caches fill first
+    took = time.time() - start
+    seen, layers = seen[5:], layers[5:]                     # pools and kernel caches fill first
     check(len(seen) >= 20, f"{len(seen)} rounds")
     if len(seen) < 20:
         return
@@ -397,7 +405,9 @@ def soak(golem, seconds, unload):
     limits = (("VRAM", 0.2), ("RSS", 1), ("VRAM after unload", 0.05))
     for i, (what, limit) in enumerate(limits[:len(seen[0])]):
         first, last = (sorted(row[i] for row in part)[5] for part in (seen[:10], seen[-10:]))
-        check(last - first < limit, f"{what} grew {last - first:.2f} GiB over {seconds} s")
+        check(last - first < limit, f"{what} grew {last - first:.2f} GiB in {len(seen)} rounds over {took:.0f} s")
+        if last - first >= limit:       # one step or steady growth? Other programs change the experts a reload takes
+            say(f"{what} by round (experts per layer): " + " ".join(f"{row[i]:.3f}({n})" for row, n in zip(seen, layers)))
 
 
 def idle(before):
@@ -421,6 +431,7 @@ def main():
     with contextlib.ExitStack() as stack:
         log = stack.enter_context(open(log_path, "x"))
         notes = stack.enter_context(open(f"{log_path}.card", "x"))
+        stack.push(lambda kind, e, _: e and note(f"stopped: {kind.__name__}: {e}"))
         kernel = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "journalctl", "-kf", "-n", "0"], stdout = stack.enter_context(open(f"{log_path}.kernel", "x")))
         stack.callback(kernel.kill)
         say("== the fork's own test settings: 7 GiB of slots")

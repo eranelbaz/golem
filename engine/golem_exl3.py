@@ -17,8 +17,9 @@ from dataclasses import dataclass, replace
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
-# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens; DRIVER at ctx 32768 and two prompts of 11,260 at once
-DRIVER = 2 * GIB                # driver memory PyTorch does not count: 1.76 GiB measured
+# Measured with GLM-5.3-Flash EXL3 2.5bpw at ctx 4096 and prompts of up to 2,618 tokens.
+# DRIVER, same quant: at ctx 32768 and 131072 with two prompts at once; 1.76 GiB in one run, at most 1.45 GiB in the others
+DRIVER = 2 * GIB                # driver memory PyTorch does not count
 WORK = 5 * GIB // 2             # PyTorch work buffers per 2,048-token prompt chunk: at most 1.83 GiB measured
 HOST = 4 * GIB                  # RAM of the process besides pool and saved state: 3.5 GiB measured
 RAM_HEADROOM = 4 * GIB          # as golem's GGUF RAM rule
