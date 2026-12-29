@@ -37,6 +37,7 @@ ALIGN = 4096
 SCAN_EXPERTS = 64       # more distinct experts than this in one call is a prompt chunk, not decode
 STAGING_SLOTS = 32
 READERS = 16
+RETRY_S = 60            # a copy that failed is tried last for this long
 SUBKEYS = ("suh", "svh", "trellis")
 
 
@@ -110,7 +111,7 @@ class ExpertStream:
         self.fds = {}
         self.replicas = module.config.infer_params.moe_stream_replicas
         self.copies = max(map(len, self.replicas.values()), default = 1)
-        self.lost = set()
+        self.lost = {}                                              # copy that failed -> when it is next tried
         self.close_files = weakref.finalize(self, _close_files, self.fds)
         self.predict = os.environ.get("EXL3_MOE_STREAM_PREDICT", "1") != "0"
 
@@ -293,13 +294,14 @@ class ExpertStream:
 
     def _read(self, gid: int, ram_slot: int):
         """This thread's copy first, then the others. Each gets a second try: a passing error would otherwise
-        count as a lost disk. A copy that fails both while another reads the expert is tried last from then on,
-        until it is the one that works"""
+        count as a lost disk. A copy that fails both while another reads the expert is tried last for RETRY_S,
+        then tried as before. It is logged the first time only"""
         orders, start = self._locate_id(gid)
         order = orders[getattr(self.local, "copy", 0) % len(orders)]
         if self.lost:
-            order = sorted(order, key = lambda copy: copy[1] in self.lost)
-        error, failed = None, ()
+            now = time.monotonic()
+            order = sorted(order, key = lambda copy: self.lost.get(copy[1], 0) > now)
+        failed = ()
         for fd, path in order:
             for _ in range(2):
                 try:
@@ -308,15 +310,16 @@ class ExpertStream:
                     error = e
                     continue
                 if self.lost:
-                    self.lost.discard(path)
+                    self.lost.pop(path, None)
                 for bad, why in failed:
-                    if bad not in self.lost:
-                        self.lost.add(bad)
+                    new = bad not in self.lost
+                    self.lost[bad] = time.monotonic() + RETRY_S
+                    if new:
                         with contextlib.suppress(OSError, ValueError):
                             print(f"expert stream: cannot read {bad}: {why}", file = sys.stderr, flush = True)
                 return
             failed += ((path, error),)
-        raise ExpertReadError(f"expert {gid}: {error}") from error
+        raise ExpertReadError(f"expert {gid}: " + "; ".join(f"{path}: {why}" for path, why in failed)) from error
 
 
     def _read_once(self, gid: int, ram_slot: int, fd: int, start: int):

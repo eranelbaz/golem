@@ -1,5 +1,6 @@
 import inspect
 import json
+import math
 import os
 import socket
 import sys
@@ -780,7 +781,7 @@ def test_a_load_makes_room_for_every_conversation_and_for_other_instances(fake_f
 def test_a_pool_below_the_forks_minimum_is_refused(fake_fork, monkeypatch):
     _, _, load = fake_fork
     monkeypatch.setattr(golem_exl3, "weigh", lambda *_: replace(GLM, state = GIB, largest = 13_315_596))
-    with pytest.raises(ValueError, match = "below the 1.19 GiB"):
+    with pytest.raises(ValueError, match = "of 1.00 GiB is below the 1.19 GiB"):
         load(golem_exl3.Engine(), ram_experts_gib = 1)
     load(golem_exl3.Engine(), ram_experts_gib = 2)
 
@@ -914,7 +915,7 @@ def stream_over(paths, lost = ()):
     handles = tuple((stream.fds[path], path) for path in paths)
     orders = tuple(handles[i:] + handles[:i] for i in range(len(handles)))
     stream.num_experts, stream.spans, stream.where = 1, [5000], [[(orders, 100)]]
-    stream.lost, stream.local = set(), threading.local()
+    stream.lost, stream.local = {}, threading.local()
     stream.ram_stride = 12288
     stream.ram_view = memoryview(mmap.mmap(-1, stream.ram_stride))
     return stream
@@ -943,7 +944,7 @@ def test_a_lost_copy_is_read_from_the_other_and_left_out(tmp_path, capsys):
     paths = copies(tmp_path, 1, 2)
     stream = stream_over(paths, lost = paths[:1])         # reading a write-only file fails
     stream._read(0, 0)
-    assert stream.ram_view[100] == 2 and stream.lost == {paths[0]}
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
     stream._read(0, 0)
     assert capsys.readouterr().err.count(paths[0]) == 1
 
@@ -954,7 +955,7 @@ def test_a_truncated_copy_is_read_from_the_other(tmp_path):
     stream = stream_over(paths)
     os.truncate(paths[0], 0)
     stream._read(0, 0)
-    assert stream.ram_view[100] == 2 and stream.lost == {paths[0]}
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
 
 
 @exl3_env
@@ -963,29 +964,48 @@ def test_with_every_copy_lost_the_read_fails(tmp_path):
     paths = copies(tmp_path, 1, 2)
     stream = stream_over(paths, lost = paths)
     for _ in range(2):
-        with pytest.raises(ExpertReadError, match = "expert 0"):
+        with pytest.raises(ExpertReadError, match = "expert 0") as raised:
             stream._read(0, 0)
-    assert stream.lost == set()                             # no copy read it, so none is singled out
+        assert all(path in str(raised.value) for path in paths)
+    assert stream.lost == {}                             # no copy read it, so none is singled out
 
 
 @exl3_env
 def test_a_copy_left_out_is_still_read_when_the_others_fail(tmp_path):
     paths = copies(tmp_path, 1, 2)
     stream = stream_over(paths, lost = paths[:1])
-    stream.lost = {paths[1]}
+    stream.lost = {paths[1]: math.inf}
     stream._read(0, 0)
-    assert stream.ram_view[100] == 2 and stream.lost == {paths[0]}
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
 
 
 @exl3_env
 def test_a_copy_left_out_is_not_read_again(tmp_path):
     paths = copies(tmp_path, 1, 2)
     stream = stream_over(paths)
-    stream.lost, read, seen = {paths[0]}, stream._read_once, []
+    stream.lost, read, seen = {paths[0]: math.inf}, stream._read_once, []
     stream._read_once = lambda gid, ram_slot, fd, start: (seen.append(fd), read(gid, ram_slot, fd, start))
     stream._read(0, 0)
     assert seen == [stream.fds[paths[1]]]
 
+
+@exl3_env
+def test_a_copy_left_out_is_tried_again_later(tmp_path):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths)
+    stream.lost = {paths[0]: 0}                            # its time to be tried has come
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 1 and stream.lost == {}
+
+
+@exl3_env
+def test_a_copy_that_fails_again_waits_again(tmp_path, capsys):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths, lost = paths[:1])
+    stream.lost = {paths[0]: 0}
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 2 and stream.lost[paths[0]] > 0
+    assert not capsys.readouterr().err                    # logged when it was first left out
 
 @exl3_env
 def test_one_passing_error_leaves_no_copy_out(tmp_path):
@@ -999,7 +1019,7 @@ def test_one_passing_error_leaves_no_copy_out(tmp_path):
 
     stream._read_once = flaky
     stream._read(0, 0)
-    assert stream.ram_view[100] == 1 and stream.lost == set()
+    assert stream.ram_view[100] == 1 and stream.lost == {}
 
 
 @exl3_env

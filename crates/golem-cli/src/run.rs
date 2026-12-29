@@ -377,7 +377,9 @@ impl EngineArgs {
                 "cpu_expert_threads",
                 d.cpu_expert_threads,
             )?,
-            manifest_path: l.opt(self.manifest.clone(), "manifest")?,
+            manifest_path: l
+                .opt(self.manifest.clone(), "manifest")?
+                .map(|p| crate::config::expand_tilde(p, l.env)),
             timing_csv: l.opt(self.timing_csv.clone(), "timing_csv")?,
             routing_trace: l.opt(self.routing_trace.clone(), "routing_trace")?,
             miss_policy: l.get(self.miss_policy, "miss_policy", d.miss_policy)?,
@@ -2263,6 +2265,20 @@ mod tests {
         assert!(config.flash_attn_on);
         assert_eq!(config.n_gpu_layers, 0);
         assert_eq!(config.cpu_moe_layers, None);
+    }
+
+    #[test]
+    fn a_manifest_path_takes_a_tilde() {
+        let env = |k: &str| (k == "HOME").then(|| "/h".to_string());
+        let l = crate::config::Layers {
+            env: &env,
+            ..crate::config::Layers::none()
+        };
+        let config = parse_run_args(&["run", "m.gguf", "--manifest", "~/m.json"])
+            .engine
+            .to_config("model.gguf".into(), &l)
+            .unwrap();
+        assert_eq!(config.manifest_path, Some("/h/m.json".into()));
     }
 
     #[test]

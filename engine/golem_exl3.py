@@ -613,7 +613,7 @@ class Engine:
             ram_experts_gib, snapshot_ram, held.state, overcommit)
         notes += short
         if streamed and pool < least_pool(weights):
-            raise ValueError(f"an expert pool of {pool / GIB:.0f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
+            raise ValueError(f"an expert pool of {pool / GIB:.2f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
                              "needs: raise ram_experts_gib or free RAM")
         pages, checkpoints = split_snapshots(snapshots, held)
         params = config.infer_params
