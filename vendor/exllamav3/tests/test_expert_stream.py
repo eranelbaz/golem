@@ -36,7 +36,8 @@ def stream(tmp_path, monkeypatch):
     es.copy_stream = SimpleNamespace(synchronize = lambda: None, record_event = lambda: event)
     es.readers = ThreadPoolExecutor(1)
     fd = os.open(path, os.O_RDONLY)
-    es.where = [[(fd, gid * SPAN) for gid in range(EXPERTS)]]
+    es.fds, es.copies, es.lost, es.local = {str(path): fd}, 1, set(), threading.local()
+    es.where = [[((((fd, str(path)),),), gid * SPAN) for gid in range(EXPERTS)]]
     es._reset()
     es.reset_stats()
     yield es
@@ -54,11 +55,11 @@ def fail(es, times):
     """The next `times` reads fail"""
     real, left = es._read_once, [times]
 
-    def read(gid, ram_slot):
+    def read(*a):
         if left[0]:
             left[0] -= 1
             raise OSError(5, "Input/output error")
-        real(gid, ram_slot)
+        real(*a)
 
     es._read_once = read
 
@@ -145,6 +146,7 @@ def test_each_layout_gets_its_own_linears_over_the_same_slots(tmp_path, monkeypa
     es.stc, es.config = SafetensorsCollection(str(tmp_path)), SimpleNamespace(num_hidden_layers = 3)
     es.device, es.num_experts, es.num_slots, es.num_loaded = torch.device("cpu"), 1, 2, 0
     es.layers, es.where, es.saved, es.spans, es.layouts, es.slots, es.fds = [], [], [], [], [], {}, {}
+    es.replicas = {}
     es.span = es._largest_span(es._keys(layers[0], 0))
     es.stride = (es.span + 255) // 256 * 256
     es.vram = torch.zeros(es.num_slots * es.stride, dtype = torch.uint8)

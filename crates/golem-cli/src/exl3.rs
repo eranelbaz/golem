@@ -187,7 +187,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         cpu_expert_math,
         cpu_expert_frac,
         cpu_expert_threads,
-        manifest,
+        manifest: _,
         timing_csv,
         routing_trace,
         miss_policy,
@@ -220,7 +220,6 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         ("cpu_expert_math", on(*cpu_expert_math), "false"),
         ("cpu_expert_frac", text(cpu_expert_frac), ""),
         ("cpu_expert_threads", text(cpu_expert_threads), ""),
-        ("manifest", text(manifest), ""),
         ("timing_csv", text(timing_csv), ""),
         ("routing_trace", text(routing_trace), ""),
         ("miss_policy", text(miss_policy), "off"),
@@ -361,6 +360,9 @@ impl ModelFiles for Exl3 {
             .into());
         }
         c.parallel = parallel;
+        if c.manifest_path.is_none() {
+            c.manifest_path = Some(path.join("manifest.json")).filter(|m| m.is_file());
+        }
         let saved = c.snapshot_ram_bytes;
         Ok((c, saved))
     }
@@ -433,18 +435,27 @@ mod tests {
         assert_eq!(path(Some("")), own);
     }
 
-    fn wants_python() {
-        assert_eq!(
-            std::env::var("GOLEM_PYTHON_TESTS").as_deref(),
-            Ok("1"),
-            "needs libpython3.14 and a process per test"
-        );
-    }
-
+    /// Needs libpython3.14. The interpreter starts once per process, so it runs
+    /// in its own: plain `cargo test` shares one between tests.
     #[test]
-    #[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
     fn python_runs_once_and_lets_the_process_exit() {
-        wants_python();
+        const ALONE: &str = "GOLEM_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "exl3::tests::python_runs_once_and_lets_the_process_exit";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&out.stdout);
+            // A name that matches no test also exits with success.
+            assert!(
+                out.status.success() && report.contains("1 passed"),
+                "{report}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let (mut ours, thread) = start(|fd| {
             format!(
                 "import _ctypes, os, socket\ns = socket.socket(fileno = os.dup({fd}))\n\
@@ -461,9 +472,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
     fn a_script_that_fails_closes_the_socket() {
-        wants_python();
         let (mut ours, thread) =
             start(|fd| format!("import os\nos.write({fd}, b'x')\n1 / 0\n")).unwrap();
         let mut sent = String::new();
@@ -635,6 +644,32 @@ mod tests {
         assert!(
             e.starts_with("model `a`: ") && e.ends_with("not found"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn a_folders_manifest_is_used_unless_one_is_named() {
+        let base = layers(
+            "manifest",
+            "[models.a]\npath = \"{0}/a\"\n[models.b]\npath = \"{0}/b\"\nmanifest = \"{0}/m.json\"\n",
+        );
+        let a = resolve(&parse(&["serve"]), &base).unwrap().models[0]
+            .1
+            .model_path
+            .clone();
+        std::fs::write(a.join("manifest.json"), "{}").unwrap();
+        let p = resolve(&parse(&["serve"]), &base).unwrap();
+        let found: Vec<_> = p
+            .models
+            .iter()
+            .map(|(_, c)| c.manifest_path.clone())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                Some(a.join("manifest.json")),
+                Some(a.with_file_name("m.json"))
+            ]
         );
     }
 

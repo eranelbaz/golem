@@ -133,16 +133,11 @@ async fn forced_tool_streams_input_json_deltas() {
     assert_eq!(delta.1["delta"]["stop_reason"], "tool_use");
 }
 
-/// Opt-in: the official Anthropic Python SDK, unmodified, against a real
+/// The official Anthropic Python SDK, unmodified, against a real
 /// `golem serve` socket. Needs `uv` and network for the first package fetch;
 /// either missing is a failure, never a skip.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "set GOLEM_ANTHROPIC_SDK=1 and run with --run-ignored"]
 async fn anthropic_python_sdk_runs_unmodified() {
-    assert!(
-        std::env::var_os("GOLEM_ANTHROPIC_SDK").is_some(),
-        "GOLEM_ANTHROPIC_SDK=1 is required for this leg"
-    );
     let cfg = golem_engine::config::EngineConfig {
         chat_template: Some(include_str!("qwen2.5-tools.jinja").into()),
         ..golem_server::test_engine_config()

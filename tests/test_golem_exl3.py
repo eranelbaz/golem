@@ -1,5 +1,6 @@
 import inspect
 import json
+import math
 import os
 import socket
 import sys
@@ -229,7 +230,7 @@ def test_load_takes_what_golem_sends():
     """The other end's list is in `every_setting_reaches_the_engine` in worker/exl3.rs"""
     assert set(inspect.signature(golem_exl3.Engine.load).parameters) == {
         "self", "model", "path", "engram_dir", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
-        "cache_types", "prefill_ubatch", "snapshot_ram", "parallel", "coresident", "overcommit", "others"}
+        "cache_types", "prefill_ubatch", "snapshot_ram", "parallel", "coresident", "overcommit", "others", "replicas"}
 
 
 def test_only_failures_that_would_repeat_are_fatal():
@@ -736,11 +737,17 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "lockable_ram", lambda: sys.maxsize)
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
-    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40):
+    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}):
         return engine.load("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib, device_cache_experts = 0, vram_experts_frac = 1.0,
                            vram_reserve = 2 * GIB, cache_types = "f16/f16", prefill_ubatch = 2048, snapshot_ram = None,
-                           coresident = False, overcommit = False, parallel = parallel, others = others)
+                           coresident = False, overcommit = False, parallel = parallel, others = others, replicas = replicas)
     return made, config, load
+
+
+def test_a_load_hands_the_copies_to_the_fork(fake_fork):
+    _, config, load = fake_fork
+    load(golem_exl3.Engine(), replicas = {"m.safetensors": ["/a", "/b"]})
+    assert config.infer_params.moe_stream_replicas == {"m.safetensors": ["/a", "/b"]}
 
 
 def test_a_failed_load_is_freed_by_the_cleanup(fake_fork):
@@ -774,7 +781,7 @@ def test_a_load_makes_room_for_every_conversation_and_for_other_instances(fake_f
 def test_a_pool_below_the_forks_minimum_is_refused(fake_fork, monkeypatch):
     _, _, load = fake_fork
     monkeypatch.setattr(golem_exl3, "weigh", lambda *_: replace(GLM, state = GIB, largest = 13_315_596))
-    with pytest.raises(ValueError, match = "below the 1.19 GiB"):
+    with pytest.raises(ValueError, match = "of 1.00 GiB is below the 1.19 GiB"):
         load(golem_exl3.Engine(), ram_experts_gib = 1)
     load(golem_exl3.Engine(), ram_experts_gib = 2)
 
@@ -897,6 +904,207 @@ def test_slots_and_the_whole_pool_fit_the_largest_expert():
 
 exl3_env = pytest.mark.skipif(os.environ.get("GOLEM_EXL3_TESTS") != "1",
                               reason = "set GOLEM_EXL3_TESTS=1 and run in the exl3 environment")
+
+
+def stream_over(paths, lost = ()):
+    """An `ExpertStream` with one 5,000-byte expert, copied at `paths`, and only what `_read` uses"""
+    import mmap
+    from exllamav3.modules.expert_stream import ExpertStream
+    stream = ExpertStream.__new__(ExpertStream)
+    stream.fds = {path: os.open(path, os.O_WRONLY if path in lost else os.O_RDONLY) for path in paths}
+    handles = tuple((stream.fds[path], path) for path in paths)
+    orders = tuple(handles[i:] + handles[:i] for i in range(len(handles)))
+    stream.num_experts, stream.spans, stream.where = 1, [5000], [[(orders, 100)]]
+    stream.lost, stream.local = {}, threading.local()
+    stream.ram_stride = 12288
+    stream.ram_view = memoryview(mmap.mmap(-1, stream.ram_stride))
+    return stream
+
+
+def copies(tmp_path, *fills):
+    paths = []
+    for i, fill in enumerate(fills):
+        paths.append(str(tmp_path / f"copy{i}"))
+        with open(paths[-1], "wb") as f:
+            f.write(bytes([fill]) * 8192)
+    return paths
+
+
+@exl3_env
+def test_each_reader_reads_its_own_copy(tmp_path):
+    stream = stream_over(copies(tmp_path, 1, 2))
+    for copy in (0, 1):
+        stream.local.copy = copy
+        stream._read(0, 0)
+        assert stream.ram_view[100] == copy + 1
+
+
+@exl3_env
+def test_a_lost_copy_is_read_from_the_other_and_left_out(tmp_path, capsys):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths, lost = paths[:1])         # reading a write-only file fails
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
+    stream._read(0, 0)
+    assert capsys.readouterr().err.count(paths[0]) == 1
+
+
+@exl3_env
+def test_a_truncated_copy_is_read_from_the_other(tmp_path):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths)
+    os.truncate(paths[0], 0)
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
+
+
+@exl3_env
+def test_with_every_copy_lost_the_read_fails(tmp_path):
+    from exllamav3.modules.expert_stream import ExpertReadError
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths, lost = paths)
+    for _ in range(2):
+        with pytest.raises(ExpertReadError, match = "expert 0") as raised:
+            stream._read(0, 0)
+        assert all(path in str(raised.value) for path in paths)
+    assert stream.lost == {}                             # no copy read it, so none is singled out
+
+
+@exl3_env
+def test_a_copy_left_out_is_still_read_when_the_others_fail(tmp_path):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths, lost = paths[:1])
+    stream.lost = {paths[1]: math.inf}
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 2 and stream.lost.keys() == {paths[0]}
+
+
+@exl3_env
+def test_a_copy_left_out_is_not_read_again(tmp_path):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths)
+    stream.lost, read, seen = {paths[0]: math.inf}, stream._read_once, []
+    stream._read_once = lambda gid, ram_slot, fd, start: (seen.append(fd), read(gid, ram_slot, fd, start))
+    stream._read(0, 0)
+    assert seen == [stream.fds[paths[1]]]
+
+
+@exl3_env
+def test_a_copy_left_out_is_tried_again_later(tmp_path):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths)
+    stream.lost = {paths[0]: 0}                            # its time to be tried has come
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 1 and stream.lost == {}
+
+
+@exl3_env
+def test_a_copy_that_fails_again_waits_again(tmp_path, capsys):
+    paths = copies(tmp_path, 1, 2)
+    stream = stream_over(paths, lost = paths[:1])
+    stream.lost = {paths[0]: 0}
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 2 and stream.lost[paths[0]] > 0
+    assert not capsys.readouterr().err                    # logged when it was first left out
+
+@exl3_env
+def test_one_passing_error_leaves_no_copy_out(tmp_path):
+    stream = stream_over(copies(tmp_path, 1, 2))
+    read, errors = stream._read_once, [OSError(5, "Input/output error")]
+
+    def flaky(*a):
+        if errors:
+            raise errors.pop()
+        read(*a)
+
+    stream._read_once = flaky
+    stream._read(0, 0)
+    assert stream.ram_view[100] == 1 and stream.lost == {}
+
+
+@exl3_env
+def test_the_readers_are_shared_by_the_copies():
+    from collections import Counter
+    from exllamav3.modules.expert_stream import READERS, reader_pool
+    pool, local = reader_pool(2)
+    together = threading.Barrier(READERS)
+
+    def copy():
+        together.wait(10)
+        return local.copy
+
+    with pool:
+        found = Counter(f.result() for f in [pool.submit(copy) for _ in range(READERS)])
+    assert found == {0: READERS // 2, 1: READERS // 2}
+
+
+def two_copy_stream(monkeypatch, tmp_path, listed):
+    """A real `ExpertStream` over two experts of `m.safetensors`; the manifest lists `listed` in `copy0` and `copy1`,
+    whose bytes are 1 and 2"""
+    import mmap
+    import torch
+    from exllamav3.modules import expert_stream as es
+    dirs = []
+    for i in (0, 1):
+        dirs.append(tmp_path / f"copy{i}")
+        dirs[-1].mkdir()
+        (dirs[-1] / "m.safetensors").write_bytes(bytes([i + 1]) * 16384)
+
+    def arena(size, *_, **__):
+        return SimpleNamespace(tensor = torch.empty(1), map = mmap.mmap(-1, size), close = lambda: None)
+
+    monkeypatch.setattr(es, "ROCM", True)
+    monkeypatch.setattr(es, "RECON_FOLDED", True)
+    monkeypatch.setattr(es, "PinnedArena", arena)
+    monkeypatch.setattr(es, "prepare_host_lock", lambda *_: None)
+    monkeypatch.setattr(es, "lock_host_tensors", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *_: SimpleNamespace(synchronize = lambda: None))
+    monkeypatch.setattr(es.ExpertStream, "_locate",
+                        lambda self, keys: (str(dirs[0] / "m.safetensors"), 100 + 8192 * int(keys[0][-1]), 5000, ()))
+    monkeypatch.setattr(es.ExpertStream, "_slot_linears", lambda *_: ([], [], []))
+    config = SimpleNamespace(
+        num_hidden_layers = 1, stc = SimpleNamespace(has_tensor = lambda _: True),
+        infer_params = SimpleNamespace(moe_stream_replicas = {listed: [str(d) for d in dirs]}))
+    experts = [SimpleNamespace(key = f"layers.0.experts.{i}") for i in range(2)]
+    module = SimpleNamespace(key = "layers.0", config = config, num_experts = 2, gates = experts, ups = experts,
+                             downs = experts, modules = [], num_local_experts = 2, routing_first = 0, routing_last = 2)
+    stream = es.ExpertStream(module, "cpu", 2 * 5120, 96 * 12288)
+    return stream, module, [str(d / "m.safetensors") for d in dirs]
+
+
+@exl3_env
+def test_a_layer_opens_every_copy_and_reads_from_each(monkeypatch, tmp_path):
+    stream, module, paths = two_copy_stream(monkeypatch, tmp_path, "m.safetensors")
+    stream.add_layer(module)
+    assert stream.copies == 2 and sorted(stream.fds) == paths
+    assert [[path for _, path in orders[0]] for orders, _ in stream.where[0]] == [paths] * 2
+    for copy in (0, 1):
+        stream.local.copy = copy
+        stream._read(1, 0)
+        assert stream.ram_view[100] == copy + 1
+    for _ in range(2):                                  # also with the pool `_reset` makes
+        together = threading.Barrier(es_readers())
+
+        def read(slot):
+            together.wait(10)
+            stream._read(0, slot)
+            return int(stream.ram_view[slot * stream.ram_stride + 100])
+
+        assert {f.result() for f in [stream.readers.submit(read, i) for i in range(es_readers())]} == {1, 2}
+        stream._reset()
+    stream.remove_layer(0)
+
+
+def es_readers():
+    from exllamav3.modules.expert_stream import READERS
+    return READERS
+
+
+@exl3_env
+def test_a_shard_the_manifest_does_not_list_is_refused(monkeypatch, tmp_path):
+    stream, module, _ = two_copy_stream(monkeypatch, tmp_path, "other.safetensors")
+    with pytest.raises(AssertionError, match = "does not list m.safetensors"):
+        stream.add_layer(module)
 
 
 @exl3_env

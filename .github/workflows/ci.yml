@@ -42,6 +42,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # The embedded-Python tests open libpython3.14; the SDK test runs `uv`.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@v6
       # Pool-enabled CPU tests mlock a 1 GiB arena (no unlocked fallback,
       # §5.4); the hosted runner's default RLIMIT_MEMLOCK is far below that.
       # Raise it on this step's shell so nextest and its children inherit it.
@@ -63,6 +68,29 @@ jobs:
       - run: python3 -m pip install --quiet 'pytest==8.4.2' openai
       - run: python3 -m pytest tests -q
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # exl3 engine and fork tests that need PyTorch and the fork's extension. No
+  # GPU; own job so the several GB of packages stay out of `test`.
+  exl3:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HIP_VISIBLE_DEVICES: '-1'
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: scripts/setup-exl3.sh
+      - run: |
+          env="$HOME/.local/share/golem/exl3-env"
+          "$env/bin/python" -m pip install --quiet 'pytest==8.4.2'
+          p="$env/lib/python3.14/site-packages"
+          export LD_LIBRARY_PATH="$p/_rocm_sdk_core/lib:$p/_rocm_sdk_libraries/lib:$p/_rocm_sdk_core/lib/rocm_sysdeps/lib:$p/_rocm_sdk_core/lib/llvm/lib:$LD_LIBRARY_PATH"
+          GOLEM_EXL3_TESTS=1 PYTHONPATH=vendor/exllamav3 "$env/bin/python" -m pytest -q -rs \
+            tests/test_golem_exl3.py vendor/exllamav3/tests/test_expert_stream.py
 
   # Release builds of golem-cli (production feature unification) and the
   # engine; own job so its two release builds stay out of `test`'s budget.

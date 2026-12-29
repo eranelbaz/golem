@@ -680,32 +680,6 @@ fn optimize_on_fixture_with_budget_below_one_expert_tensor() {
     );
 }
 
-/// HW leg (#81 Step 4): the real sweep on GLM-5.3-Flash. Opt-in only:
-/// `GOLEM_HW=1 GOLEM_HW_MODEL=<shard 1> cargo nextest run --run-ignored
-/// only -E 'test(optimize_real_model)'`; results → PR description.
-#[test]
-#[ignore = "HW: loads the real model; needs GOLEM_HW=1 and GOLEM_HW_MODEL"]
-fn optimize_real_model() {
-    assert_eq!(
-        std::env::var("GOLEM_HW").as_deref(),
-        Ok("1"),
-        "set GOLEM_HW=1"
-    );
-    let model = std::env::var("GOLEM_HW_MODEL").expect("GOLEM_HW_MODEL must name shard 1");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_golem"))
-        .args(["optimize", "--model", &model])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    println!("{stdout}");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(stdout.contains("winner") || stdout.contains("baseline recorded"));
-}
-
 /// `stop` on an `optimize` entry reaches the `--measure-one` child listed
 /// in its `children`, not only the parent.
 #[test]

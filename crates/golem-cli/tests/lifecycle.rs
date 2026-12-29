@@ -250,9 +250,8 @@ fn fake_torch(rt: &Path, code: &str) {
     std::fs::write(torch.join("__init__.py"), code).unwrap();
 }
 
-/// `exl3` mode without its Python packages, then with ones that do not work
-/// (without libpython3.14, as in CI, Python itself does not open): the second
-/// gets past the relaunch and into the engine's start.
+/// `exl3` mode without its Python packages, then with ones that do not work:
+/// the second gets past the relaunch and into the engine's start.
 #[test]
 fn exl3_mode_reports_a_broken_installation() {
     let rt = exl3_env(None);
@@ -274,13 +273,7 @@ fn exl3_mode_reports_a_broken_installation() {
 }
 
 #[test]
-#[ignore = "set GOLEM_PYTHON_TESTS=1 and run with --run-ignored"]
 fn sigterm_ends_a_server_whose_engine_is_still_starting() {
-    assert_eq!(
-        std::env::var("GOLEM_PYTHON_TESTS").as_deref(),
-        Ok("1"),
-        "needs libpython3.14"
-    );
     let rt = exl3_env(Some("import time\ntime.sleep(60)\n"));
     let mut child = common::golem_cmd(&rt)
         .args([

@@ -2,9 +2,10 @@
 //! other end of a socket pair and speaks one JSON object per line.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +13,13 @@ use std::time::Duration;
 
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
+use golem_engine::verify::verify_shards;
 use golem_engine::{
     ChatTemplates, EngineError, FinishReason, OutputParser, Rendered, SlotEvent, TurnOutcome,
     TurnRequest,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
+use golem_store::{ReplicaRegistry, load_manifest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -71,6 +74,48 @@ fn template(dir: &Path) -> Result<String, String> {
         ));
     }
     Ok(src)
+}
+
+/// Shard file → the folders holding a copy of it, by the model's manifest.
+fn replicas(cfg: &EngineConfig) -> Result<BTreeMap<String, Vec<PathBuf>>, EngineError> {
+    let Some(path) = &cfg.manifest_path else {
+        return Ok(BTreeMap::new());
+    };
+    // A stale manifest in the folder must be named, or the failure looks like the model's.
+    let bad = |e: &dyn std::fmt::Display| {
+        EngineError::InvalidConfig(format!("manifest {}: {e}", path.display()))
+    };
+    let manifest = load_manifest(path).map_err(|e| bad(&e))?;
+    let copies = ReplicaRegistry::open(&manifest).map_err(|e| bad(&e))?;
+    for warning in verify_shards(&cfg.model_path, &manifest, false)
+        // Its own text calls every model GGUF.
+        .map_err(|e| match e {
+            EngineError::InvalidModel(m) => bad(&m),
+            e => bad(&e),
+        })?
+        .into_iter()
+        .chain(copies.shared_device_warnings())
+    {
+        tracing::warn!("{warning}");
+    }
+    // Another model's shards can match in name and size.
+    let folder = cfg.model_path.canonicalize().map_err(|e| bad(&e))?;
+    let is_folder = |p: &PathBuf| p.canonicalize().is_ok_and(|p| p == folder);
+    if !manifest
+        .shards
+        .iter()
+        .all(|s| s.replicas.iter().any(is_folder))
+    {
+        return Err(bad(&format!(
+            "does not list the model folder {}",
+            folder.display()
+        )));
+    }
+    Ok(manifest
+        .shards
+        .into_iter()
+        .map(|s| (s.file, s.replicas))
+        .collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,6 +312,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             (true, 0) => 2048,
             (true, n) => n,
         };
+        let replicas = replicas(cfg)?;
         let others = (self.reserve)(None);
         let mut link = self.link.borrow_mut();
         link.send(&json!({
@@ -286,6 +332,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             "coresident": self.coresident,
             "overcommit": self.overcommit,
             "others": [others.0, others.1],
+            "replicas": replicas,
         }))?;
         let locked = match link.wait()? {
             Reply::Loaded {
@@ -971,7 +1018,7 @@ pub(super) mod tests {
                 "device_cache_experts": 22, "vram_experts_frac": 0.5,
                 "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
                 "snapshot_ram": 3_u64 << 30, "parallel": 2, "coresident": false, "overcommit": false,
-                "others": [0, 0]})
+                "others": [0, 0], "replicas": {}})
         );
         assert_eq!(
             seen[1],
@@ -979,6 +1026,95 @@ pub(super) mod tests {
                 "stop": ["x"], "seed": 3, "temperature": 0.5, "top_p": 0.25, "top_k": 7,
                 "frequency_penalty": 0.5, "presence_penalty": 0.25, "tool_grammar": null})
         );
+    }
+
+    /// Model `a` with one shard and a manifest naming its folder and a copy of
+    /// `copy_len` bytes.
+    fn copied(copy_len: usize) -> ((String, EngineConfig), std::path::PathBuf) {
+        let (name, mut config) = model("a");
+        let copy = config.model_path.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(config.model_path.join("m.safetensors"), [0; 8]).unwrap();
+        std::fs::write(copy.join("m.safetensors"), vec![0; copy_len]).unwrap();
+        let manifest = config.model_path.join("manifest.json");
+        let body = json!({"name": "a", "shards": [{"file": "m.safetensors", "bytes": 8,
+            "sha256": "0".repeat(64), "replicas": [config.model_path, copy]}]});
+        std::fs::write(&manifest, body.to_string()).unwrap();
+        config.manifest_path = Some(manifest);
+        ((name, config), copy)
+    }
+
+    #[test]
+    fn the_manifests_copies_reach_the_engine() {
+        let (link, t) = engine(usual);
+        let (model, copy) = copied(8);
+        let path = model.1.model_path.clone();
+        let w = start(vec![model], link);
+        finished(&w, ask("a"));
+        stop(w);
+        assert_eq!(
+            t.join().unwrap()[0]["replicas"],
+            json!({"m.safetensors": [path, copy]})
+        );
+    }
+
+    #[test]
+    fn a_copy_of_another_size_fails_the_load() {
+        let (link, t) = engine(usual);
+        let w = start(vec![copied(7).0], link);
+        let (_, message) = failure(&w, ask("a"));
+        assert!(message.contains("size mismatch"), "{message}");
+        stop(w);
+        assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
+    }
+
+    #[test]
+    fn a_manifest_of_other_folders_fails_the_load() {
+        let (link, t) = engine(usual);
+        let ((name, mut config), _) = copied(8);
+        // Another model with shards of the same names and sizes.
+        let other = model("b").1.model_path;
+        std::fs::write(other.join("m.safetensors"), [0; 8]).unwrap();
+        config.model_path = other;
+        let w = start(vec![(name, config)], link);
+        let (_, message) = failure(&w, ask("a"));
+        assert!(
+            message.contains("manifest.json") && message.contains("does not list the model folder"),
+            "{message}"
+        );
+        stop(w);
+        assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
+    }
+
+    #[test]
+    fn a_model_folder_that_differs_from_the_manifest_fails_the_load() {
+        let (link, t) = engine(usual);
+        let (model, copy) = copied(8);
+        let folder = model.1.model_path.clone();
+        let body = json!({"name": "a", "shards": [{"file": "m.safetensors", "bytes": 8,
+            "sha256": "0".repeat(64), "sampled_sha256": vec!["0".repeat(64); 16],
+            "replicas": [folder, copy]}]});
+        std::fs::write(model.1.manifest_path.as_ref().unwrap(), body.to_string()).unwrap();
+        let w = start(vec![model], link);
+        let (_, message) = failure(&w, ask("a"));
+        assert!(message.contains("sampled sha256"), "{message}");
+        stop(w);
+        assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
+    }
+
+    #[test]
+    fn a_malformed_manifest_fails_the_load_by_name() {
+        let (link, t) = engine(usual);
+        let (model, _) = copied(8);
+        std::fs::write(model.1.manifest_path.as_ref().unwrap(), "{").unwrap();
+        let w = start(vec![model], link);
+        let (_, message) = failure(&w, ask("a"));
+        assert!(
+            message.contains("manifest.json") && message.contains("parse"),
+            "{message}"
+        );
+        stop(w);
+        assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
     }
 
     /// A prompt with `forever` runs until cancelled, sending `progress` as the
