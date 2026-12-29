@@ -381,7 +381,7 @@ def mixed_round(golem, n, unload):
     if unload:
         time.sleep(90)                                      # idle_unload_min = 1
         left = own_vram(golem.process.pid)
-        # 2.04 to 2.25 GiB was measured over 30 unloads, most of it the driver's
+        # some stays after an unload, most of it the driver's
         check(0 < left < 2.5, f"round {n}: idle unload: golem holds {left:.2f} GiB")
     capital(f"round {n}")
     return left
