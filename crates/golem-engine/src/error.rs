@@ -53,6 +53,9 @@ pub enum EngineError {
     /// The EXL3 engine cannot serve this request, now or later.
     #[error("exl3 engine: {0}")]
     Exl3Refused(String),
+    /// The EXL3 model does not fit this machine with these settings.
+    #[error("exl3 engine: {0}")]
+    Exl3Infeasible(String),
     /// llama_sampler_chain_init returned null.
     #[error("llama_sampler_chain_init returned null")]
     SamplerInit,

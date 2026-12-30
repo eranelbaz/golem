@@ -7,11 +7,17 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use golem_engine::FinishReason;
 use golem_engine::config::EngineConfig;
 use golem_plan::{KvCacheType, Machine};
-use golem_server::{WorkerHandle, spawn_exl3_worker};
+use golem_server::{
+    EVENT_CAPACITY, Event, Exl3Plan, Job, ReasoningMode, WorkerHandle, spawn_exl3_worker,
+};
 
 use crate::config::{ConfigError, Layers};
 use crate::mode::{Mode, ModelFiles, Spawn};
@@ -137,29 +143,18 @@ pub fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// The settings of `args` and `l` the EXL3 engine cannot honour, as
+/// The settings of `engine` and `l` the EXL3 engine cannot honour, as
 /// `key = value`. A value that asks for what the engine does anyway is fine.
 /// Every field is named, so a new setting does not compile until it is sorted.
-fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn refused(
+    engine: &EngineArgs,
+    snapshot_idle_release_min: Option<u64>,
+    l: &Layers<'_>,
+) -> Result<Vec<String>, ConfigError> {
     fn text<T: std::fmt::Debug>(flag: &Option<T>) -> Option<String> {
         flag.as_ref().map(|v| format!("{v:?}").to_lowercase())
     }
     let on = |flag: bool| flag.then(|| "true".to_owned());
-    let ServeArgs {
-        model: _,
-        host: _,
-        port: _,
-        parallel: _,
-        model_name: _,
-        reasoning: _,
-        detach: _,
-        load_timeout: _,
-        allow_overcommit: _,
-        api_key: _,
-        no_warm_start: _, // every start is cold
-        snapshot_idle_release_min,
-        engine,
-    } = args;
     let EngineArgs {
         n_predict: _,
         ctx: _,
@@ -172,7 +167,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         prefill_stream: _,
         prefill_ubatch: _,
         snapshot_ram_gib: _,
-        no_optimize_profile: _, // there are none for EXL3 folders
+        no_optimize_profile: _, // read by start_model
         threads,
         n_gpu_layers,
         flash_attn,
@@ -242,7 +237,7 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
         ("full_verify", on(*full_verify), "false"),
         (
             "snapshot_idle_release_min",
-            text(snapshot_idle_release_min),
+            text(&snapshot_idle_release_min),
             "0",
         ),
     ];
@@ -257,6 +252,113 @@ fn refused(args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError>
     Ok(found)
 }
 
+/// The model's configuration and the snapshot bytes it asked for.
+pub(crate) fn engine_config(
+    name: &str,
+    path: &Path,
+    engine: &EngineArgs,
+    l: &Layers<'_>,
+    parallel: u32,
+) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
+    crate::serve::check_parallel(
+        parallel,
+        std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
+    )?;
+    if !path.exists() {
+        return Err(format!("model `{name}`: {} not found", path.display()).into());
+    }
+    if Mode::of(path) != Mode::Exl3 {
+        return Err(format!(
+            "model `{name}`: {} is not an EXL3 folder: no quantization_config.json with \
+             quant_method exl3",
+            path.display()
+        )
+        .into());
+    }
+    // Whole GiB below: 0.5 would become 0, which derives the largest pool.
+    if let Some(g) = l.opt(engine.ram_experts_gib, "ram_experts_gib")?
+        && g != 0.0
+        && g < 1.0
+    {
+        return Err(format!(
+            "model `{name}`: ram_experts_gib {g}: use at least 1, or 0 for a derived pool"
+        )
+        .into());
+    }
+    let mut c = engine.to_config(path.to_path_buf(), l)?;
+    let (k, v) = (c.cache_type_k, c.cache_type_v);
+    let quantized = |t| matches!(t, KvCacheType::Q8_0 | KvCacheType::Q5_0 | KvCacheType::Q4_0);
+    if (k, v) != (KvCacheType::F16, KvCacheType::F16) && !(quantized(k) && quantized(v)) {
+        return Err(format!(
+            "model `{name}`: cache_type_k/cache_type_v {k}/{v}: exl3 mode takes f16/f16, or \
+             any two of q8_0, q5_0, q4_0"
+        )
+        .into());
+    }
+    c.parallel = parallel;
+    if c.manifest_path.is_none() {
+        c.manifest_path = Some(path.join("manifest.json")).filter(|m| m.is_file());
+    }
+    let saved = c.snapshot_ram_bytes;
+    Ok((c, saved))
+}
+
+/// `engram_dir` of the `[models.*]` entry whose `path` is this folder.
+pub(crate) fn engram_dir(base: &Layers<'_>, path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+    let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let at = |v: &toml::Value, key: &str| {
+        v.get(key)
+            .and_then(toml::Value::as_str)
+            .map(|p| crate::config::expand_tilde(p.into(), base.env))
+    };
+    Ok(base
+        .file
+        .get("models")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter(|m| at(m, "path").is_some_and(|p| full(&p) == full(path)))
+        .find_map(|m| at(m, "engram_dir")))
+}
+
+/// [`engine_config`] for a command that is not `serve`: refuses what the
+/// engine cannot honour. `base` still holds the `[models.*]` tables.
+pub(crate) fn command_config(
+    name: &str,
+    path: &Path,
+    engine: &EngineArgs,
+    l: &Layers<'_>,
+    base: &Layers<'_>,
+    parallel: u32,
+) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
+    let found = refused(engine, None, l)?;
+    if !found.is_empty() {
+        return Err(format!(
+            "model `{name}`: not available in exl3 mode, remove: {}",
+            found.join(", ")
+        )
+        .into());
+    }
+    let (mut c, saved) = engine_config(name, path, engine, l, parallel)?;
+    if c.engram_dir.is_none() {
+        c.engram_dir = engram_dir(base, path)?;
+    }
+    Ok((c, saved))
+}
+
+/// Asks the engine what loading `cfg` would use.
+pub(crate) fn plan_sizes(
+    cfg: &EngineConfig,
+    others: (u64, u64),
+    coresident: bool,
+) -> Result<Exl3Plan, Box<dyn Error>> {
+    let python = Python::find()?;
+    let (link, engine) = start(|fd| python.script(fd))?;
+    let plan = golem_server::exl3_plan(cfg, others, coresident, link);
+    let _ = engine.join();
+    Ok(plan?)
+}
+
 /// Size of the card with the most memory, from sysfs: asking the driver here
 /// would take VRAM before PyTorch does.
 fn card_bytes() -> Option<u64> {
@@ -269,12 +371,7 @@ fn card_bytes() -> Option<u64> {
 }
 
 fn weights(dir: &Path) -> impl Iterator<Item = Metadata> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-        .filter_map(|e| std::fs::metadata(e.path()).ok())
+    crate::profile::safetensors(dir).map(|(_, m)| m)
 }
 
 fn weight_bytes(dir: &Path) -> u64 {
@@ -312,7 +409,22 @@ impl ModelFiles for Exl3 {
     }
 
     fn refused(&self, args: &ServeArgs, l: &Layers<'_>) -> Result<Vec<String>, ConfigError> {
-        refused(args, l)
+        let ServeArgs {
+            model: _,
+            host: _,
+            port: _,
+            parallel: _,
+            model_name: _,
+            reasoning: _,
+            detach: _,
+            load_timeout: _,
+            allow_overcommit: _,
+            api_key: _,
+            no_warm_start: _, // every start is cold
+            snapshot_idle_release_min,
+            engine,
+        } = args;
+        refused(engine, *snapshot_idle_release_min, l)
     }
 
     fn config(
@@ -324,47 +436,7 @@ impl ModelFiles for Exl3 {
         parallel: u32,
         _: u64,
     ) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
-        crate::serve::check_parallel(
-            parallel,
-            std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
-        )?;
-        if !path.exists() {
-            return Err(format!("model `{name}`: {} not found", path.display()).into());
-        }
-        if Mode::of(path) != Mode::Exl3 {
-            return Err(format!(
-                "model `{name}`: {} is not an EXL3 folder: no quantization_config.json with \
-                 quant_method exl3",
-                path.display()
-            )
-            .into());
-        }
-        // Whole GiB below: 0.5 would become 0, which derives the largest pool.
-        if let Some(g) = l.opt(args.engine.ram_experts_gib, "ram_experts_gib")?
-            && g != 0.0
-            && g < 1.0
-        {
-            return Err(format!(
-                "model `{name}`: ram_experts_gib {g}: use at least 1, or 0 for a derived pool"
-            )
-            .into());
-        }
-        let mut c = args.engine.to_config(path.to_path_buf(), l)?;
-        let (k, v) = (c.cache_type_k, c.cache_type_v);
-        let quantized = |t| matches!(t, KvCacheType::Q8_0 | KvCacheType::Q5_0 | KvCacheType::Q4_0);
-        if (k, v) != (KvCacheType::F16, KvCacheType::F16) && !(quantized(k) && quantized(v)) {
-            return Err(format!(
-                "model `{name}`: cache_type_k/cache_type_v {k}/{v}: exl3 mode takes f16/f16, or \
-                 any two of q8_0, q5_0, q4_0"
-            )
-            .into());
-        }
-        c.parallel = parallel;
-        if c.manifest_path.is_none() {
-            c.manifest_path = Some(path.join("manifest.json")).filter(|m| m.is_file());
-        }
-        let saved = c.snapshot_ram_bytes;
-        Ok((c, saved))
+        engine_config(name, path, &args.engine, l, parallel)
     }
 
     fn machine(&self) -> Machine {
@@ -394,6 +466,113 @@ impl ModelFiles for Exl3 {
             },
             s.reserve,
         )?)
+    }
+}
+
+/// One loaded model to ask, without a server.
+pub(crate) struct Chat {
+    worker: WorkerHandle,
+    name: String,
+}
+
+/// A whole reply.
+pub(crate) struct Answer {
+    pub text: String,
+    pub completion_tokens: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub finish: FinishReason,
+    pub ttft: Option<Duration>,
+    pub total: Duration,
+}
+
+impl Chat {
+    pub fn load(
+        name: &str,
+        config: EngineConfig,
+        overcommit: bool,
+        reserve: golem_server::Reserve,
+    ) -> Result<Self, Box<dyn Error>> {
+        let worker = Exl3.spawn(Spawn {
+            models: vec![(name.to_owned(), config)],
+            idle_unload: None,
+            snapshot_release: None,
+            preload: true,
+            coresident: false,
+            overcommit,
+            sinks: Default::default(),
+            reserve,
+        })?;
+        Ok(Self {
+            worker,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Greedy. `out` gets each piece; reasoning stays in the text.
+    pub fn ask(
+        &mut self,
+        history: &[serde_json::Value],
+        max_tokens: u32,
+        cancel: Arc<AtomicBool>,
+        out: &mut dyn FnMut(&str),
+    ) -> Result<Answer, Box<dyn Error>> {
+        let raw = serde_json::json!({
+            "model": self.name,
+            "messages": history,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        });
+        let req = golem_api::policy::validate(&raw, &self.name)?;
+        let (events, mut bounded) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
+        let (tx, drained) = std::sync::mpsc::channel();
+        // The worker cancels a job whose channel is full.
+        std::thread::spawn(move || {
+            while let Some(e) = bounded.blocking_recv() {
+                if tx.send((Instant::now(), e)).is_err() {
+                    break;
+                }
+            }
+        });
+        let start = Instant::now();
+        if !self.worker.submit(Job {
+            req,
+            cancel,
+            events,
+            reasoning: ReasoningMode::Inline,
+        }) {
+            return Err("the exl3 engine is gone".into());
+        }
+        let (mut text, mut ttft) = (String::new(), None);
+        for (at, event) in drained {
+            match event {
+                Event::Text(t) => {
+                    ttft.get_or_insert_with(|| at.duration_since(start));
+                    out(&t);
+                    text += &t;
+                }
+                Event::Done(o) => {
+                    return Ok(Answer {
+                        text,
+                        completion_tokens: o.completion_tokens,
+                        finish: o.finish,
+                        ttft,
+                        total: at.duration_since(start),
+                    });
+                }
+                Event::Failed(e) => return Err(e.into()),
+                Event::Reasoning(_) | Event::ToolCall(_) => {}
+            }
+        }
+        Err("the exl3 engine stopped before the answer ended".into())
+    }
+
+    pub fn experts(&self) -> Option<[u64; 4]> {
+        self.worker.health.exl3_experts()
+    }
+
+    /// Returns once the card is free.
+    pub fn close(self) -> Result<(), Box<dyn Error>> {
+        Ok(self.worker.shutdown(|| {}, Duration::from_secs(60))?)
     }
 }
 
@@ -520,6 +699,22 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_on_the_command_line_takes_its_tables_engram_folder() {
+        let base = layers(
+            "engram-cli",
+            "[models.a]\npath = \"{0}/a\"\nengram_dir = \"{0}/engram\"\n",
+        );
+        let a = PathBuf::from(base.file["models"]["a"]["path"].as_str().unwrap());
+        let want = a.with_file_name("engram");
+        assert_eq!(engram_dir(&base, &a).unwrap(), Some(want.clone()));
+        assert_eq!(engram_dir(&base, &a.with_file_name("b")).unwrap(), None);
+        let top = Layers::none();
+        let engine = parse(&["serve"]).engine;
+        let (c, _) = command_config("a", &a, &engine, &top, &base, 1).unwrap();
+        assert_eq!(c.engram_dir, Some(want));
+    }
+
+    #[test]
     fn models_take_their_settings_from_golem_toml() {
         let base = layers(
             "settings",
@@ -614,6 +809,94 @@ mod tests {
         let base = layers("other-kind", "[models.a]\npath = \"{0}\"\n");
         let e = resolve(&parse(&["serve"]), &base).err().unwrap();
         assert!(e.to_string().contains("is not an EXL3 folder"), "{e}");
+    }
+
+    fn scripted(answer: bool) -> (Chat, std::thread::JoinHandle<()>) {
+        use serde_json::json;
+        use std::io::BufRead;
+        let d = std::env::temp_dir().join(format!("golem-chat-{}-{answer}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"model_type": "glm5_next"}"#).unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let say = |v: serde_json::Value| writeln!(&theirs, "{v}").unwrap();
+            say(json!({"event": "ready"}));
+            for line in std::io::BufReader::new(theirs.try_clone().unwrap()).lines() {
+                let m: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                match m["op"].as_str().unwrap() {
+                    "load" => say(json!({"event": "loaded", "notes": [], "locked": 0})),
+                    "generate" if answer => {
+                        for i in 0..1000 {
+                            say(json!({"event": "text", "id": 0, "text": "x"}));
+                            // Paced: a burst can fill the job's channel before it is drained.
+                            if i % 64 == 63 {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        say(json!({"event": "done", "id": 0, "finish": "length",
+                            "prompt_tokens": 1, "completion_tokens": 1000, "stop_index": null,
+                            "tiers": null}));
+                    }
+                    "generate" => return,
+                    "unload" => say(json!({"event": "unloaded"})),
+                    _ => {}
+                }
+            }
+        });
+        let config = EngineConfig {
+            model_path: d,
+            n_ctx: 4096,
+            ..Default::default()
+        };
+        let worker = spawn_exl3_worker(
+            vec![("a".into(), config)],
+            None,
+            true,
+            false,
+            false,
+            ours,
+            || {},
+            Box::new(|_| (0, 0)),
+        )
+        .unwrap();
+        let name = "a".into();
+        (Chat { worker, name }, t)
+    }
+
+    #[test]
+    fn a_chat_keeps_every_piece_of_a_long_answer() {
+        let (mut chat, t) = scripted(true);
+        let history = [serde_json::json!({"role": "user", "content": "hi"})];
+        let mut seen = 0;
+        let a = chat
+            .ask(&history, 1000, Default::default(), &mut |s| {
+                // A slow reader: without the drain thread the channel fills.
+                if seen == 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                seen += s.len();
+            })
+            .unwrap();
+        assert_eq!(
+            (a.text.len(), seen, a.completion_tokens),
+            (1000, 1000, 1000)
+        );
+        assert_eq!(a.finish, FinishReason::Length);
+        assert!(a.ttft.unwrap() <= a.total);
+        chat.close().unwrap();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_dies_mid_answer_is_an_error() {
+        let (mut chat, t) = scripted(false);
+        let history = [serde_json::json!({"role": "user", "content": "hi"})];
+        assert!(
+            chat.ask(&history, 4, Default::default(), &mut |_| {})
+                .is_err()
+        );
+        let _ = chat.close();
+        t.join().unwrap();
     }
 
     #[test]

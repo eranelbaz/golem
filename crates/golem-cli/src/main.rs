@@ -56,8 +56,9 @@ enum Command {
         #[command(flatten)]
         args: serve::ServeArgs,
     },
-    /// Print the §10 memory plan (VRAM/RAM tables, governing numbers,
-    /// verdict) from the GGUF header; exit 2 when it does not fit.
+    /// Print the §10 memory plan (VRAM/RAM tables, verdict) without loading
+    /// weights: from the GGUF header, or in exl3 mode from the engine; exit 2
+    /// when it does not fit.
     Plan {
         #[command(flatten)]
         args: plan::PlanArgs,
@@ -77,7 +78,8 @@ enum Command {
         args: stop::StopArgs,
     },
     /// Sweep the scheduling knobs on this machine and save the winner as
-    /// the model's profile (loaded by run/serve below flags, env and file).
+    /// the model's profile (loaded by run/serve below flags, env and file);
+    /// in exl3 mode, the device cache share and prefill ubatch.
     Optimize {
         #[command(flatten)]
         args: optimize::OptimizeArgs,
@@ -116,8 +118,10 @@ fn serve_json_logs(detach: bool) -> bool {
 
 fn main() {
     let cli = Cli::parse();
-    if matches!(cli.command, Some(Command::Serve { .. }))
-        && let Err(e) = exl3::relaunch()
+    if matches!(
+        cli.command,
+        Some(Command::Serve { .. } | Command::Plan { .. } | Command::Optimize { .. })
+    ) && let Err(e) = exl3::relaunch()
     {
         eprintln!("{}", envelope(e.as_ref()));
         std::process::exit(1);
@@ -156,7 +160,7 @@ fn main() {
             .and_then(|reg| serve::serve(&args, &reg, serve::new_id(), |_| {})),
         Some(Command::Plan { args }) => match plan::plan(&args) {
             Ok(0) => Ok(()),
-            Ok(code) => std::process::exit(code),
+            Ok(code) => exl3::exit(code),
             Err(e) => Err(e),
         },
         Some(Command::List { args }) => list::list(&args),

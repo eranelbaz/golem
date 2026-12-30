@@ -75,7 +75,7 @@ Inside the instance process:
         ▲ libllama (vendored fork, HIP backend) linked into the process
 ```
 
-`golem list` / `golem stop` / `golem plan` are thin clients: the first two talk to the registry (§9.2), the last is a pure offline computation (§10).
+`golem list` / `golem stop` / `golem plan` are thin clients: the first two talk to the registry (§9.2), the last is an offline computation in GGUF mode (§10); in exl3 mode it asks the engine to size the model, on the GPU, without loading weights.
 
 There is **no placement thread**. RAM residency transitions happen inside `ResidencyMap::claim` on the decode thread. Scores and recency are booked by the `routing` hook on the decode thread (atomics only). One `golem-order-publisher` thread rebuilds each dirty layer's eviction order off the decode thread and pushes it with `golem_policy_order_push`. `golem-placement::Policy` has no production consumer: the engine uses only its score math (`HALF_LIFE_STEPS`, `decay_factor`).
 
@@ -548,8 +548,8 @@ Binds `127.0.0.1` by default (port: auto-select, recorded in the registry; `--ho
 | `golem serve [model]` | Foreground instance (§8.5). `--detach` supported (`--load-timeout`, default 600 s: the parent kills the instance and reaps its entry if it is not serving by then). Serves the start model plus any `[models.<name>]` tables (§8.1). `--no-warm-start` neither restores nor saves warm-start scores (§11) |
 | `golem list` | Default: running instances from the registry (id, model, kind, health, device-cache hit % as `TIER%`, `degraded` flag; `serve` health comes live over the control socket), plus `golem` processes with no entry as `unregistered`. `--models`: manifests under `$GOLEM_DATA_DIR` (name, quant, size, replicas). Both, never conflated |
 | `golem stop <id\|name>` | `name` is the served model name; one served by several instances needs an id. Graceful: stop accepting, drain in-flight requests (grace period 30 s), unload, exit. `--force`: SIGKILL. `--now`: skip drain. Stopping a nonexistent/dead instance is a typed error, not a shrug. Socketless kinds get SIGTERM then SIGKILL after a per-kind grace — `run` 60 s (teardown; the SIGKILL may land mid-load), others 5 s |
-| `golem plan [model] --ctx N --vram-experts-gib N --ram-experts-gib N ...` | §10. No GPU required; reads manifest + flags, prints per-tier byte table and a fit verdict with exact overages. Prices the §8.1 start model; `--model-name` picks a `[models.*]` entry |
-| `golem optimize [--model M]` | Sweeps the profile knobs (`threads`, `numa_interleave`, `o_direct`, `io_threads`, `io_depth`, `async_h2d`, `vram_experts_frac`, `cpu_expert_math`, `cpu_expert_frac`, `prefill_ubatch`; `--axes` overrides) by bounded coordinate descent (≤ 2 passes, `--max-minutes` default 120), one child process per measurement, each candidate paired with the incumbent in random order. A decode win needs +3% tok/s, hit rate within 0.5 pp, TTFT p50/p99 within 1.2× of baseline and matching greedy output; a prefill axis needs ≥ 10% faster long-prompt prefill with decode within 3%. The winner is confirmed by a reverse-order rerun and saved as the profile layer (§9.4) |
+| `golem plan [model] --ctx N --vram-experts-gib N --ram-experts-gib N ...` | §10. In GGUF mode no GPU is required; reads manifest + flags, prints per-tier byte table and a fit verdict with exact overages. Prices the §8.1 start model; `--model-name` picks a `[models.*]` entry. In exl3 mode the engine sizes the folder, which needs the GPU; admission is checked as `serve` checks it |
+| `golem optimize [--model M]` | Sweeps the profile knobs (`threads`, `numa_interleave`, `o_direct`, `io_threads`, `io_depth`, `async_h2d`, `vram_experts_frac`, `cpu_expert_math`, `cpu_expert_frac`, `prefill_ubatch`; `--axes` overrides) by bounded coordinate descent (≤ 2 passes, `--max-minutes` default 120), one child process per measurement, each candidate paired with the incumbent in random order. A decode win needs +3% tok/s, hit rate within 0.5 pp, TTFT p50/p99 within 1.2× of baseline and matching greedy output; a prefill axis needs ≥ 10% faster long-prompt prefill with decode within 3%. The winner is confirmed by a reverse-order rerun and saved as the profile layer (§9.4). In exl3 mode only `vram_experts_frac` and `prefill_ubatch` are swept, and greedy output, including a 32-token reply to a long prompt, must match byte for byte |
 
 Engine flags that change I/O, residency or state (each also `GOLEM_<FLAG>` / `golem.toml`, §9.4):
 
@@ -576,7 +576,7 @@ Flags > env (`GOLEM_*`, uppercase, one per flag) > config file (`$GOLEM_CONFIG_D
 
 ## 10. `golem plan` — the memory model
 
-All figures derive from the GGUF header via the manifest — never hardcoded model tables. Let `E` = experts/layer, `L` = expert layers, `b_e` = bytes per expert per layer, and `T_ne` = total bytes of non-expert tensors (computed by filtering the tensor table through the upstream MoE regex — the same classifier llama.cpp uses, so "expert" means the same thing in both).
+This model is GGUF mode's; in exl3 mode the engine sizes the folder (§2.1). All figures derive from the GGUF header via the manifest — never hardcoded model tables. Let `E` = experts/layer, `L` = expert layers, `b_e` = bytes per expert per layer, and `T_ne` = total bytes of non-expert tensors (computed by filtering the tensor table through the upstream MoE regex — the same classifier llama.cpp uses, so "expert" means the same thing in both).
 
 ```
 VRAM =

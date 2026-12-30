@@ -275,6 +275,9 @@ class FakeEngine:
             raise AssertionError("expert stream: gateless experts are not supported")
         return {"notes": ["a note"], "locked": 4096}
 
+    def plan(self, model, **settings):
+        return {"per_layer": 3}
+
     def unload(self, model):
         self.calls.append(("unload", model))
 
@@ -348,6 +351,12 @@ def test_requests_get_their_replies(link):
     ask(op = "unload", model = "m")
     assert reply() == {"event": "unloaded"}
     assert engine.calls == [("load", "m", {"ctx": 4096}), ("unload", "m")]
+
+
+def test_a_plan_gets_its_reply(link):
+    ask, reply, _ = link
+    ask(op = "plan", model = "m")
+    assert reply() == {"event": "planned", "per_layer": 3}
 
 
 def test_failures_get_one_reply_after_the_cleanup_and_the_loop_goes_on(link):
@@ -737,11 +746,39 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "lockable_ram", lambda: sys.maxsize)
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
-    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}):
-        return engine.load("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib, device_cache_experts = 0, vram_experts_frac = 1.0,
-                           vram_reserve = 2 * GIB, cache_types = "f16/f16", prefill_ubatch = 2048, snapshot_ram = None,
-                           coresident = False, overcommit = False, parallel = parallel, others = others, replicas = replicas)
+    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}, op = "load"):
+        return getattr(engine, op)("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib, device_cache_experts = 0,
+                                   vram_experts_frac = 1.0, vram_reserve = 2 * GIB, cache_types = "f16/f16",
+                                   prefill_ubatch = 2048, snapshot_ram = None, coresident = False, overcommit = False,
+                                   parallel = parallel, others = others, replicas = replicas)
     return made, config, load
+
+
+def test_a_plan_sizes_the_model_without_loading_it(fake_fork):
+    made, config, load = fake_fork
+    made["error"] = RuntimeError("weights must not load")
+    engine = golem_exl3.Engine()
+    reply = load(engine, op = "plan")
+    weights = replace(GLM, state = GIB)
+    per_layer = reply.pop("per_layer")
+    assert 0 < per_layer < weights.count
+    assert reply == dict(total = CARD, others = 0, reserve = 2 * GIB, driver = golem_exl3.DRIVER,
+                         work = golem_exl3.work_bytes(4096, 2048), other_weights = weights.other, state = 2 * GIB,
+                         experts_vram = per_layer * weights.layers * golem_exl3.slot_size(weights), count = weights.count,
+                         pool = 40 * GIB, snapshots = 4 * GIB, host = golem_exl3.HOST, notes = [])
+    assert made["closed"] and engine.models == {} and "generator" not in made
+
+
+def test_plan_takes_what_load_takes():
+    assert inspect.signature(golem_exl3.Engine.plan) == inspect.signature(golem_exl3.Engine.load)
+
+
+def test_a_model_that_does_not_fit_is_infeasible(fake_fork):
+    _, _, load = fake_fork
+    with pytest.raises(golem_exl3.Infeasible) as e:
+        load(golem_exl3.Engine(), others = (CARD, 0), op = "plan")
+    assert golem_exl3.failure(e.value)["kind"] == "infeasible"
+    assert not golem_exl3.failure(e.value)["message"].startswith("Infeasible")
 
 
 def test_a_load_hands_the_copies_to_the_fork(fake_fork):

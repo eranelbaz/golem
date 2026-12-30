@@ -19,6 +19,8 @@ use golem_engine::session::{ChatTurn, Session};
 use golem_registry::Registry;
 use serde::{Deserialize, Serialize};
 
+use crate::exl3::Chat;
+use crate::mode::Mode;
 use crate::profile::{self, Axis, Knobs, Metrics, Profile, StopSweep};
 use crate::run::{EngineArgs, engine_config};
 
@@ -45,6 +47,8 @@ const PROMPTS: [&str; 2] = [
 const PREFILL_WORDS: u32 = 3000;
 /// Warm long-prompt prefill runs (median).
 const PREFILL_RUNS: usize = 3;
+/// Length of the EXL3 parity reply to the long prompt.
+const PARITY_TOKENS: u32 = 32;
 /// VRAM a prefill-ubatch candidate must leave unplanned on the whole card, so
 /// that other GPU clients (the desktop) do not push it into OOM.
 const MIN_UBATCH_HEADROOM: u64 = 1200 << 20;
@@ -52,8 +56,9 @@ const MIN_UBATCH_HEADROOM: u64 = 1200 << 20;
 /// Arguments of the `optimize` subcommand.
 #[derive(Debug, clap::Args)]
 pub struct OptimizeArgs {
-    /// Path to the GGUF model file (first shard of a split); else
-    /// `GOLEM_MODEL`, else `model` in `golem.toml`.
+    /// Path to the GGUF model file (first shard of a split), or the EXL3
+    /// folder with `mode = "exl3"`; else `GOLEM_MODEL`, else `model` in
+    /// `golem.toml`.
     #[arg(long)]
     pub model: Option<PathBuf>,
     /// Wall-clock bound; coordinate descent stops early with the best so far.
@@ -61,7 +66,8 @@ pub struct OptimizeArgs {
     pub max_minutes: u64,
     /// Override the swept axes: `knob=v1,v2;knob=...` over threads,
     /// numa_interleave, o_direct, io_threads, io_depth, vram_experts_frac,
-    /// async_h2d, cpu_expert_math, cpu_expert_frac, prefill_ubatch.
+    /// async_h2d, cpu_expert_math, cpu_expert_frac, prefill_ubatch. Exl3
+    /// mode takes only vram_experts_frac and prefill_ubatch.
     #[arg(long)]
     pub axes: Option<String>,
     /// Internal: measure one knob set (JSON) and print its metrics.
@@ -101,23 +107,41 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     // Baseline = today's resolved config: env and file apply, no profile.
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
-    crate::mode::gguf_only("optimize", &model)?;
+    let mode = Mode::resolve(&layers)?;
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let mut mach = machine();
-    let (config, requested_snapshot) = engine_config(
-        &args.engine,
-        &model,
-        1,
-        &layers,
-        engine_ram_free(args, &mach),
-    )?;
-    let facts = config.model_facts.ok_or("model facts unresolved")?;
+    let (config, requested_snapshot, mut mach, mut axes, gguf, model_name) = match mode {
+        Mode::Gguf => {
+            crate::mode::gguf_only("optimize", &model)?;
+            let mach = machine();
+            let (config, snapshot) = engine_config(
+                &args.engine,
+                &model,
+                1,
+                &layers,
+                engine_ram_free(args, &mach),
+            )?;
+            let facts = config.model_facts.ok_or("model facts unresolved")?;
+            let axes = match &args.axes {
+                Some(s) => parse_axes(s)?,
+                None => default_axes(&config, &facts, &mach),
+            };
+            let name = model
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (config, snapshot, mach, axes, Some(facts), name)
+        }
+        Mode::Exl3 => {
+            let name = mode.files().default_name(&model)?;
+            let (config, snapshot) =
+                crate::exl3::command_config(&name, &model, &args.engine, &layers, &layers, 1)?;
+            let asked = args.axes.as_deref().map(parse_axes).transpose()?;
+            let axes = exl3_axes(asked, &config)?;
+            (config, snapshot, mode.files().machine(), axes, None, name)
+        }
+    };
     let fp = profile::fingerprint(&model)?;
     let (free_vram, free_ram) = (profile::sysfs_vram().map_or(0, |(f, _)| f), mach.ram_free);
-    let mut axes = match &args.axes {
-        Some(s) => parse_axes(s)?,
-        None => default_axes(&config, &facts, &mach),
-    };
     fold_defaults(&mut axes, &config);
     let prefill = axes.iter().any(Axis::is_prefill);
     // The entry reserves the largest candidate ubatch's compute buffer, so a
@@ -125,10 +149,6 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     let mut reserved = config.clone();
     apply(&mut reserved, &max_ubatch_knobs(&axes));
     let eff = crate::serve::effective(&reserved, requested_snapshot)?;
-    let model_name = model
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let inst = crate::serve::instance(
         crate::serve::new_id(),
         "optimize",
@@ -150,7 +170,7 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     guard.update(|i| i.health = "healthy".into());
     let id = guard.instance().id;
 
-    let base_plan = plan_for(&config, &facts, &mach, &Knobs::default());
+    let base_plan = gguf.map(|f| (f, plan_for(&config, &f, &mach, &Knobs::default())));
     let base = Knobs::default();
     let n_cand = 1 + 2 * axes
         .iter()
@@ -184,8 +204,15 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
             ))));
         }
         let t0 = Instant::now();
-        let r = plan_check(&config, &facts, &mach, k, &base_plan).and_then(|()| {
-            println!("plan ok: {}", serde_json::to_string(k)?);
+        // An EXL3 candidate that does not fit fails its load in the child.
+        let checked = match &base_plan {
+            Some((facts, base)) => plan_check(&config, facts, &mach, k, base),
+            None => Ok(()),
+        };
+        let r = checked.and_then(|()| {
+            if base_plan.is_some() {
+                println!("plan ok: {}", serde_json::to_string(k)?);
+            }
             run_child(&id, &guard, k, &model, prefill)
         });
         let line = serde_json::to_string(k)?;
@@ -594,6 +621,69 @@ fn default_axes(
     axes
 }
 
+/// The values that give the engine distinct chunks no longer than the long
+/// prompt; the baseline's chunk is spelled 0.
+fn exl3_ubatches(values: &[u32], config: &EngineConfig) -> Vec<u32> {
+    let ctx = config.n_ctx.div_ceil(256) * 256;
+    let chunk = |u: u32| (u.min(ctx) / 256 * 256).max(256);
+    let words = PREFILL_WORDS.min(config.n_ctx / 4);
+    let base = chunk(effective_ubatch(config));
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for &u in values {
+        let c = chunk(u);
+        if c <= words && !seen.contains(&c) {
+            seen.push(c);
+            out.push(if c == base { 0 } else { u });
+        }
+    }
+    out
+}
+
+/// The EXL3 engine honours `vram_experts_frac` without an explicit device
+/// cache, and `prefill_ubatch` with streamed prefill.
+fn exl3_axes(asked: Option<Vec<Axis>>, config: &EngineConfig) -> Result<Vec<Axis>, String> {
+    let frac = config.device_cache_experts == 0;
+    let stream = config.prefill_stream;
+    let asked = asked.unwrap_or_else(|| {
+        let mut a = Vec::new();
+        if frac {
+            a.push(Axis::VramExpertsFrac(vec![1.0, 0.75, 0.5]));
+        }
+        if stream {
+            a.push(Axis::PrefillUbatch(vec![512, 1024, 2048]));
+        }
+        a
+    });
+    let mut out = Vec::new();
+    for axis in asked {
+        match axis {
+            Axis::VramExpertsFrac(v) if frac => out.push(Axis::VramExpertsFrac(v)),
+            Axis::PrefillUbatch(v) if stream => {
+                let v = exl3_ubatches(&v, config);
+                if v.len() > 1 {
+                    out.push(Axis::PrefillUbatch(v));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "--axes {}: the exl3 engine ignores it with these settings",
+                    other.name()
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "nothing to sweep: exl3 mode sweeps vram_experts_frac without \
+                    device_cache_experts, and prefill_ubatch with prefill_stream and a ctx \
+                    long enough for two chunk sizes"
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
 /// Powers of two from the configured streamed ubatch up to the largest that
 /// passes [`plan_check`] (ctx and the pinned device cache bound it: ctx
 /// 262144, K = 8 → 512; ctx 16384 → 2048 on the target). Empty without
@@ -704,7 +794,12 @@ fn apply(config: &mut EngineConfig, k: &Knobs) {
 
 /// Evicts the model's shards from the page cache (cold measurement).
 fn evict(model: &Path) -> Result<(), Box<dyn Error>> {
-    for p in golem_gguf::shards(model)? {
+    let shards = if model.is_dir() {
+        profile::safetensors(model).map(|(p, _)| p).collect()
+    } else {
+        golem_gguf::shards(model)?
+    };
+    for p in shards {
         let f = std::fs::File::open(&p)?;
         let len = usize::try_from(f.metadata()?.len())?;
         golem_store::sys::drop_page_cache(&f, 0, len);
@@ -788,14 +883,20 @@ fn metrics(passes: &[Pass]) -> Metrics {
     }
 }
 
-/// One long-prompt turn generating a single token; `run` varies the
-/// prompt's first words so no state snapshot covers its prefix (§7.1).
-fn prefill_ms(s: &mut Session, n_ctx: u32, run: usize) -> Result<f64, Box<dyn Error>> {
+/// The long prompt; `run` varies its first words so no saved state or cached
+/// page covers its prefix.
+fn long_prompt(n_ctx: u32, run: usize) -> String {
     let words = PREFILL_WORDS.min(n_ctx / 4) as usize;
     let mut prompt = format!("Run {run}. Summarize:");
     for i in 0..words {
         prompt.push_str([" the", " lighthouse", " keeper", " counts", " waves"][i % 5]);
     }
+    prompt
+}
+
+/// One long-prompt turn generating a single token (§7.1).
+fn prefill_ms(s: &mut Session, n_ctx: u32, run: usize) -> Result<f64, Box<dyn Error>> {
+    let prompt = long_prompt(n_ctx, run);
     let messages = [ChatTurn {
         role: "user",
         content: &prompt,
@@ -807,6 +908,127 @@ fn prefill_ms(s: &mut Session, n_ctx: u32, run: usize) -> Result<f64, Box<dyn Er
     let t0 = Instant::now();
     s.turn(&req, &mut |_| {})?;
     Ok(t0.elapsed().as_secs_f64() * 1e3)
+}
+
+fn exl3_hit_rate(before: [u64; 4], after: [u64; 4]) -> f64 {
+    let [vram, ram, disk, _] = std::array::from_fn(|i| after[i] - before[i]);
+    match vram + ram + disk {
+        0 => 1.0,
+        n => (vram + ram) as f64 / n as f64,
+    }
+}
+
+fn exl3_greedy(text: &str) -> Vec<(i32, f32)> {
+    text.bytes().map(|b| (i32::from(b), f32::MAX)).collect()
+}
+
+fn exl3_ask(
+    chat: &mut Chat,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<crate::exl3::Answer, Box<dyn Error>> {
+    let history = [serde_json::json!({"role": "user", "content": prompt})];
+    chat.ask(&history, max_tokens, Default::default(), &mut |_| {})
+}
+
+/// Per prompt, its reply as [`Metrics::greedy`] rows.
+type Replies = Vec<Vec<(i32, f32)>>;
+
+fn exl3_pass(chat: &mut Chat, max_tokens: u32) -> Result<(Pass, Replies), Box<dyn Error>> {
+    let before = chat.experts().unwrap_or_default();
+    let (mut ttft_ms, mut greedy) = (Vec::new(), Vec::new());
+    let (mut tokens, mut decode_s) = (0u64, 0f64);
+    for prompt in PROMPTS {
+        let a = exl3_ask(chat, prompt, max_tokens)?;
+        ttft_ms.push(a.ttft.unwrap_or(a.total).as_secs_f64() * 1e3);
+        // A reply with no visible text has no decode time to count.
+        if let Some(ttft) = a.ttft {
+            tokens += u64::from(a.completion_tokens.saturating_sub(1));
+            decode_s += (a.total - ttft).as_secs_f64();
+        }
+        greedy.push(exl3_greedy(&a.text));
+    }
+    let pass = Pass {
+        ttft_ms,
+        tok_s: if decode_s > 0.0 {
+            tokens as f64 / decode_s
+        } else {
+            0.0
+        },
+        hit_rate: exl3_hit_rate(before, chat.experts().unwrap_or_default()),
+    };
+    Ok((pass, greedy))
+}
+
+fn exl3_prefill_ms(chat: &mut Chat, n_ctx: u32, run: usize) -> Result<f64, Box<dyn Error>> {
+    let a = exl3_ask(chat, &long_prompt(n_ctx, run), 1)?;
+    Ok(a.total.as_secs_f64() * 1e3)
+}
+
+/// [`measure_one`] through the EXL3 engine; parity is the replies' bytes.
+fn measure_exl3(
+    args: &OptimizeArgs,
+    knobs: &Knobs,
+    layers: &crate::config::Layers<'_>,
+    model: &Path,
+    parent: &str,
+) -> Result<Measured, Box<dyn Error>> {
+    let name = Mode::Exl3.files().default_name(model)?;
+    let (mut config, _) =
+        crate::exl3::command_config(&name, model, &args.engine, layers, layers, 1)?;
+    apply(&mut config, knobs);
+    let (reg, parent) = (Registry::open()?, parent.to_owned());
+    // No entry of its own: what others than the parent have planned.
+    let reserve: golem_server::Reserve = Box::new(move |_| {
+        reg.list_live().map_or((0, 0), |live| {
+            live.iter()
+                .filter(|i| i.id != parent)
+                .fold((0, 0), |(v, r), i| (v + i.planned_vram, r + i.planned_ram))
+        })
+    });
+    let (n_ctx, n_predict) = (config.n_ctx, config.n_predict);
+    evict(model)?;
+    let t = Instant::now();
+    let mut chat = Chat::load(&name, config, false, reserve)?;
+    let load_s = t.elapsed().as_secs_f64();
+    let mut cold = metrics(&[exl3_pass(&mut chat, n_predict)?.0]);
+    if args.measure_prefill {
+        evict(model)?;
+        cold.prefill_ms = exl3_prefill_ms(&mut chat, n_ctx, 0)?;
+    }
+    let mut last = cold.hit_rate;
+    for _ in 0..MAX_WARMUP {
+        let h = exl3_pass(&mut chat, n_predict)?.0.hit_rate;
+        let steady = (h - last).abs() < STEADY_PP;
+        last = h;
+        if steady {
+            break;
+        }
+    }
+    let mut passes = Vec::with_capacity(RUNS);
+    let mut greedy = Vec::new();
+    for _ in 0..RUNS {
+        let (pass, replies) = exl3_pass(&mut chat, n_predict)?;
+        passes.push(pass);
+        greedy = replies;
+    }
+    let mut warm = metrics(&passes);
+    // The short prompts fit in one chunk: only a long one shows that a
+    // `prefill_ubatch` changed the output. Its own run number, so no timed
+    // prefill has cached it.
+    let long = long_prompt(n_ctx, PREFILL_RUNS + 1);
+    greedy.push(exl3_greedy(
+        &exl3_ask(&mut chat, &long, PARITY_TOKENS)?.text,
+    ));
+    warm.greedy = greedy;
+    if args.measure_prefill {
+        let mut runs = (1..=PREFILL_RUNS)
+            .map(|i| exl3_prefill_ms(&mut chat, n_ctx, i))
+            .collect::<Result<Vec<_>, _>>()?;
+        warm.prefill_ms = percentile(&mut runs, 0.5);
+    }
+    chat.close()?;
+    Ok(Measured { warm, cold, load_s })
 }
 
 /// Child: loads with `knobs`, measures cold (page cache evicted, fresh
@@ -836,6 +1058,9 @@ fn measure_one(args: &OptimizeArgs, knobs: &Knobs) -> Result<Measured, Box<dyn E
     }
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
+    if Mode::resolve(&layers)? == Mode::Exl3 {
+        return measure_exl3(args, knobs, &layers, &model, parent);
+    }
     let (mut config, _) = engine_config(
         &args.engine,
         &model,
@@ -892,6 +1117,7 @@ fn measure_one(args: &OptimizeArgs, knobs: &Knobs) -> Result<Measured, Box<dyn E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::greedy_matches;
 
     /// GLM-5.3-Flash UD-IQ3_XXS shape on the 24 GiB target, K = 8 pinned,
     /// reserve 3 GiB, q8_0 KV (14,432 B/token).
@@ -956,6 +1182,78 @@ mod tests {
             ..config(16_384)
         };
         assert!(ubatch_candidates(&off, &f, &mach).is_empty());
+    }
+
+    fn exl3(ctx: u32, stream: bool, experts: u32) -> EngineConfig {
+        EngineConfig {
+            n_ctx: ctx,
+            prefill_stream: stream,
+            device_cache_experts: experts,
+            ..Default::default()
+        }
+    }
+
+    fn knobs(axes: Result<Vec<Axis>, String>) -> Vec<(u32, f32)> {
+        axes.unwrap()
+            .iter()
+            .flat_map(|a| a.variants(&Knobs::default()))
+            .map(|k| (k.prefill_ubatch, k.vram_experts_frac))
+            .collect()
+    }
+
+    #[test]
+    fn exl3_ubatches_are_distinct_chunks_no_longer_than_the_prompt() {
+        for ctx in [256, 1000, 1024] {
+            assert!(exl3_axes(None, &exl3(ctx, true, 8)).is_err(), "{ctx}");
+        }
+        assert_eq!(
+            knobs(exl3_axes(None, &exl3(4096, true, 8))),
+            [(512, 0.0), (1024, 0.0)]
+        );
+        assert_eq!(
+            knobs(exl3_axes(None, &exl3(16_384, true, 8))),
+            [(512, 0.0), (1024, 0.0), (0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn exl3_sweeps_only_what_the_engine_honours() {
+        assert_eq!(
+            knobs(exl3_axes(None, &exl3(16_384, false, 0))),
+            [(0, 1.0), (0, 0.75), (0, 0.5)]
+        );
+        let e = exl3_axes(None, &exl3(16_384, false, 8)).unwrap_err();
+        assert!(e.contains("nothing to sweep"), "{e}");
+        let asked = |s: &str, c| exl3_axes(Some(parse_axes(s).unwrap()), &c).unwrap_err();
+        for (axis, config) in [
+            ("threads=8", exl3(16_384, true, 0)),
+            ("vram_experts_frac=0.5", exl3(16_384, true, 8)),
+            ("prefill_ubatch=512,1024", exl3(16_384, false, 0)),
+        ] {
+            let name = axis.split('=').next().unwrap();
+            assert!(asked(axis, config).contains(name), "{axis}");
+        }
+    }
+
+    #[test]
+    fn a_pass_without_expert_reads_hits_everything() {
+        assert_eq!(exl3_hit_rate([5, 2, 1, 9], [5, 2, 1, 9]), 1.0);
+        assert_eq!(exl3_hit_rate([0; 4], [6, 2, 2, 5]), 0.8);
+    }
+
+    #[test]
+    fn replies_match_only_byte_for_byte() {
+        let m = |s: &str| Metrics {
+            greedy: vec![exl3_greedy(s)],
+            ..metrics(&[Pass {
+                ttft_ms: vec![1.0],
+                tok_s: 1.0,
+                hit_rate: 1.0,
+            }])
+        };
+        assert!(greedy_matches(&m("abc"), &m("abc")));
+        assert!(!greedy_matches(&m("abd"), &m("abc")));
+        assert!(!greedy_matches(&m("ab"), &m("abc")));
     }
 
     #[test]

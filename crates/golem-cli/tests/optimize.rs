@@ -543,6 +543,22 @@ fn fingerprint_changes_with_any_component() {
 }
 
 #[test]
+fn a_changed_exl3_shard_changes_the_fingerprint() {
+    let d = std::env::temp_dir().join(format!("golem-fp-exl3-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for name in ["b.safetensors", "a.safetensors", "config.json"] {
+        std::fs::write(d.join(name), [0; 4]).unwrap();
+    }
+    let i = profile::probe(&d).unwrap();
+    let names: Vec<_> = i.model_shards.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["a.safetensors", "b.safetensors"]);
+    assert!(i.engine.contains(" exl3="), "{}", i.engine);
+    let before = profile::fingerprint(&d).unwrap();
+    std::fs::write(d.join("a.safetensors"), [0; 8]).unwrap();
+    assert_ne!(profile::fingerprint(&d).unwrap(), before);
+}
+
+#[test]
 fn explicit_flag_beats_profile() {
     let knobs = Knobs {
         threads: 12,

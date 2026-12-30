@@ -15,8 +15,9 @@ use std::time::Duration;
 pub use app::{AppState, router};
 pub use metrics::MetricsSnapshot;
 pub use worker::{
-    Event, HealthSnapshot, HealthState, Job, ReasoningMode, Reserve, ServeState, ShutdownTimeout,
-    TurnSinks, WorkerHandle, check_sinks, spawn_exl3_worker, spawn_worker, spawn_worker_models,
+    EVENT_CAPACITY, Event, Exl3Plan, HealthSnapshot, HealthState, Job, ReasoningMode, Reserve,
+    ServeState, ShutdownTimeout, TurnSinks, WorkerHandle, check_sinks, exl3_plan,
+    spawn_exl3_worker, spawn_worker, spawn_worker_models,
 };
 
 /// Listener and API identity of one instance.
