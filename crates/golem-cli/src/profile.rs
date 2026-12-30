@@ -24,7 +24,7 @@ pub struct FingerprintInput {
     pub gpu: Vec<String>,
     /// Per shard: file name, size, mtime (Unix seconds).
     pub model_shards: Vec<(String, u64, u64)>,
-    /// `CARGO_PKG_VERSION` + vendor pin hash.
+    /// `CARGO_PKG_VERSION` + vendor pin hash, and the EXL3 fork's for a folder.
     pub engine: String,
 }
 
@@ -48,6 +48,34 @@ fn read(p: impl AsRef<Path>) -> String {
     std::fs::read_to_string(p)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// The `*.safetensors` of an EXL3 folder.
+pub fn safetensors(dir: &Path) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+        .filter_map(|e| Some((e.path(), std::fs::metadata(e.path()).ok()?)))
+}
+
+fn folder_stamps(dir: &Path) -> std::io::Result<Vec<(String, u64, u64)>> {
+    let mut out = safetensors(dir)
+        .map(|(p, m)| {
+            let mtime = m
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok((name, m.len(), mtime))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    out.sort();
+    Ok(out)
 }
 
 /// Reads the fingerprint inputs from sysfs, the model shards and the build.
@@ -100,17 +128,25 @@ pub fn probe(model: &Path) -> Result<FingerprintInput, Box<dyn Error>> {
             ));
         }
     }
-    let model_shards = golem_gguf::shard_stamps(model)?;
     const VENDOR_SHA: &str = include_str!("../../../vendor/VENDOR_SHA");
-    let pin = VENDOR_SHA
-        .lines()
-        .find_map(|l| l.strip_prefix("content_sha256 = "))
-        .unwrap_or("unknown");
+    const EXL3_LOCK: &str = include_str!("../../../engine/exllamav3.lock");
+    let sha = |lock: &'static str| {
+        lock.lines()
+            .find_map(|l| l.strip_prefix("content_sha256 = "))
+            .unwrap_or("unknown")
+    };
+    let mut engine = format!("{} pin={}", env!("CARGO_PKG_VERSION"), sha(VENDOR_SHA));
+    let model_shards = if model.is_dir() {
+        engine = format!("{engine} exl3={}", sha(EXL3_LOCK));
+        folder_stamps(model)?
+    } else {
+        golem_gguf::shard_stamps(model)?
+    };
     Ok(FingerprintInput {
         cpu,
         gpu,
         model_shards,
-        engine: format!("{} pin={pin}", env!("CARGO_PKG_VERSION")),
+        engine,
     })
 }
 
@@ -192,6 +228,22 @@ impl Axis {
             Axis::CpuExpertMath(v) => each(v, |k, x| k.cpu_expert_math = x, base),
             Axis::CpuExpertFrac(v) => each(v, |k, x| k.cpu_expert_frac = x, base),
             Axis::PrefillUbatch(v) => each(v, |k, x| k.prefill_ubatch = x, base),
+        }
+    }
+
+    /// The knob's name, as `--axes` spells it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Axis::Threads(_) => "threads",
+            Axis::NumaInterleave(_) => "numa_interleave",
+            Axis::ODirect(_) => "o_direct",
+            Axis::IoThreads(_) => "io_threads",
+            Axis::IoDepth(_) => "io_depth",
+            Axis::VramExpertsFrac(_) => "vram_experts_frac",
+            Axis::AsyncH2d(_) => "async_h2d",
+            Axis::CpuExpertMath(_) => "cpu_expert_math",
+            Axis::CpuExpertFrac(_) => "cpu_expert_frac",
+            Axis::PrefillUbatch(_) => "prefill_ubatch",
         }
     }
 

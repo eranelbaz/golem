@@ -272,6 +272,165 @@ fn exl3_mode_reports_a_broken_installation() {
     );
 }
 
+/// Without the relaunch PyTorch would load next to the system's ROCm.
+#[test]
+fn plan_and_serve_run_on_pytorchs_rocm_libraries() {
+    let rt = exl3_env(Some(
+        "import os\nraise ImportError(f\"path={os.environ['LD_LIBRARY_PATH']} \"\n    \
+         f\"relaunched={os.environ['GOLEM_EXL3_RELAUNCHED']}\")\n",
+    ));
+    let old = format!(
+        "{}:/old",
+        std::env::var("LD_LIBRARY_PATH").unwrap_or_default()
+    );
+    let first = rt.join("data/exl3-env/lib/python3.14/site-packages/_rocm_sdk_core/lib");
+    let model = rt.join("model");
+    let model = model.to_str().unwrap();
+    for args in [
+        &["plan", model][..],
+        &["serve", model, "--allow-overcommit"],
+    ] {
+        let out = common::golem_cmd(&rt)
+            .args(args)
+            .env("LD_LIBRARY_PATH", &old)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(&format!("path={}:", first.display())), "{err}");
+        assert!(err.contains(":/old relaunched=1"), "{err}");
+    }
+}
+
+/// `golem plan` in exl3 mode with `args`, and the message the engine got. The
+/// checkout's `golem_exl3` answers the socket; `plan` is the body of a fake
+/// `Engine.plan(message)`.
+fn exl3_plan(rt: &Path, plan: &str, args: &[&str]) -> (Output, serde_json::Value) {
+    fake_torch(
+        rt,
+        "class cuda:\n    empty_cache = is_initialized = staticmethod(lambda: False)\n",
+    );
+    let packages = rt.join("data/exl3-env/lib/python3.14/site-packages");
+    // The checkout's folders come first on the path. Python runs a `.pth` file
+    // of the packages before that, so its finder decides what `exllamav3` is.
+    std::fs::write(packages.join("fake.pth"), "import fake_finder\n").unwrap();
+    std::fs::write(
+        packages.join("fake_finder.py"),
+        "import importlib.util, os, sys\n\
+         class Finder:\n    \
+             @staticmethod\n    \
+             def find_spec(name, path = None, target = None):\n        \
+                 if name == 'exllamav3':\n            \
+                     return importlib.util.spec_from_file_location(\n                \
+                         name, os.path.join(os.path.dirname(__file__), 'fake_exllamav3.py'))\n\
+         sys.meta_path.insert(0, Finder)\n",
+    )
+    .unwrap();
+    let seen = rt.join("seen.json");
+    std::fs::write(
+        packages.join("fake_exllamav3.py"),
+        format!(
+            "import golem_exl3, json\n\
+             def plan(self, **message):\n    \
+                 with open({seen:?}, 'w') as f:\n        \
+                     json.dump(message, f)\n    \
+                 {plan}\n\
+             golem_exl3.Engine.plan = plan\n"
+        ),
+    )
+    .unwrap();
+    let model = rt.join("model");
+    let out = golem(rt, &[&["plan", model.to_str().unwrap()], args].concat());
+    let seen = std::fs::read(&seen).unwrap_or_else(|e| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        panic!("the engine got no plan: {e}\n{err}")
+    });
+    (out, serde_json::from_slice(&seen).unwrap())
+}
+
+const PLANNED: &str = "return dict(total = 24 << 30, others = message['others'][0], \
+    reserve = 2 << 30, driver = 3 << 29, work = 5 << 29, other_weights = 6 << 30, state = 1 << 30, \
+    experts_vram = 7 << 30, per_layer = 8, count = 288, pool = 50 << 30, snapshots = 3 << 30, \
+    host = 4 << 30, notes = ['a note'])";
+
+#[test]
+fn an_exl3_plan_that_fits_prints_its_tables() {
+    let rt = exl3_env(None);
+    let (out, sent) = exl3_plan(&rt, PLANNED, &["--ctx", "8192"]);
+    let (text, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}{err}");
+    let words: Vec<_> = text.split_whitespace().collect();
+    let words = words.join(" ");
+    for part in [
+        "VRAM others 0.00 GiB reserve 2.00 GiB",
+        "experts 7.00 GiB total 20.00 GiB of 24.00 GiB",
+        "RAM ram_pool 50.00 GiB state_snapshots 3.00 GiB host_overhead 4.00 GiB",
+        "experts per layer in VRAM: 8 of 288 note: a note verdict: fits",
+    ] {
+        assert!(words.contains(part), "{part}: {text}");
+    }
+    assert_eq!(sent["ctx"], 8192);
+    assert_eq!(sent["others"], serde_json::json!([0, 0]));
+    assert!(ids(&rt).is_empty(), "a plan registers nothing");
+}
+
+#[test]
+fn an_infeasible_exl3_plan_exits_2_with_the_engines_reason() {
+    let rt = exl3_env(None);
+    let no = "raise golem_exl3.Infeasible('9 GiB too big')";
+    let (out, _) = exl3_plan(&rt, no, &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let envelope = err.lines().find(|l| l.contains("golem_plan_infeasible"));
+    assert!(
+        envelope.is_some_and(|l| l.contains("9 GiB too big")),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn an_exl3_plan_beside_an_instance_that_fills_the_card_exits_2() {
+    let rt = exl3_env(None);
+    let others = (1 << 40, 3 << 30);
+    fake_serve(&rt, "full", std::process::id(), 0, others);
+    let (out, sent) = exl3_plan(&rt, PLANNED, &[]);
+    let (text, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(sent["others"], serde_json::json!([others.0, others.1]));
+    assert_eq!(out.status.code(), Some(2), "{text}{err}");
+    assert!(text.contains("verdict: infeasible"), "{text}");
+    let envelope = err.lines().find(|l| l.contains("golem_plan_infeasible"));
+    assert!(
+        envelope.is_some_and(|l| l.contains("1024.0 GiB running")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_asked_exl3_axis_that_is_dropped_is_named() {
+    let rt = exl3_env(Some(""));
+    let model = rt.join("model");
+    let out = common::golem_cmd(&rt)
+        .env("GOLEM_PREFILL_STREAM", "true")
+        .args(["optimize", "--ctx", "16384", "--axes", "prefill_ubatch=512"])
+        .args(["--model", model.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("--axes prefill_ubatch: dropped, fewer than two distinct usable values"),
+        "{err}"
+    );
+    assert!(err.contains("nothing to sweep"), "{err}");
+}
+
 #[test]
 fn sigterm_ends_a_server_whose_engine_is_still_starting() {
     let rt = exl3_env(Some("import time\ntime.sleep(60)\n"));
@@ -494,8 +653,9 @@ fn run_repl_answers_two_lines_piped_at_once() {
     assert!(status.success());
 }
 
-/// A registered `serve` entry for `pid` with no control socket.
-fn fake_serve(rt: &Path, id: &str, pid: u32, heartbeat_age: u64) {
+/// A registered `serve` entry for `pid` with no control socket, and its
+/// planned (VRAM, RAM).
+fn fake_serve(rt: &Path, id: &str, pid: u32, heartbeat_age: u64, planned: (u64, u64)) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -509,8 +669,8 @@ fn fake_serve(rt: &Path, id: &str, pid: u32, heartbeat_age: u64) {
         model: "m".into(),
         config_hash: "h".into(),
         started_at: now,
-        planned_vram: 0,
-        planned_ram: 0,
+        planned_vram: planned.0,
+        planned_ram: planned.1,
         health: "healthy".into(),
         heartbeat_at: now - heartbeat_age,
         children: vec![],
@@ -552,8 +712,8 @@ fn stop_kills_hung_instance_but_not_live_one() {
         .status()
         .unwrap();
     assert!(stopped.success());
-    fake_serve(&rt, "hung", hung.0.id(), 60);
-    fake_serve(&rt, "live", live.0.id(), 0);
+    fake_serve(&rt, "hung", hung.0.id(), 60, (0, 0));
+    fake_serve(&rt, "live", live.0.id(), 0, (0, 0));
     let st = golem(&rt, &["stop", "live"]);
     let live_alive = live.0.try_wait().unwrap().is_none();
     let sh = golem(&rt, &["stop", "hung"]);

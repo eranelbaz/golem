@@ -10,6 +10,9 @@ use golem_plan::Machine;
 use golem_server::{TurnSinks, WorkerHandle};
 
 use crate::config::{ConfigError, Layers};
+use crate::optimize::{Measured, OptimizeArgs, Sweep};
+use crate::plan::PlanArgs;
+use crate::profile::Knobs;
 use crate::serve::ServeArgs;
 
 /// The models to serve and how, for [`ModelFiles::spawn`].
@@ -57,6 +60,37 @@ pub trait ModelFiles {
 
     /// Starts the engine.
     fn spawn(&self, s: Spawn) -> Result<WorkerHandle, Box<dyn Error>>;
+
+    /// `golem plan`; returns the exit code (0 fits, 2 infeasible). `base`
+    /// still holds the `[models.*]` tables.
+    fn plan(&self, args: &PlanArgs, base: &Layers<'_>) -> Result<i32, Box<dyn Error>>;
+
+    /// What `golem optimize` sweeps for the model at `path`.
+    fn sweep(
+        &self,
+        args: &OptimizeArgs,
+        path: &Path,
+        l: &Layers<'_>,
+    ) -> Result<Sweep, Box<dyn Error>>;
+
+    /// Refuses, without loading it, a candidate that cannot fit.
+    fn check_candidate(
+        &self,
+        config: &EngineConfig,
+        mach: &Machine,
+        k: &Knobs,
+    ) -> Result<(), Box<dyn Error>>;
+
+    /// Loads the model with `k` and measures it, in the sweep's child process.
+    /// `parent` is the registry entry that reserves its memory.
+    fn measure(
+        &self,
+        args: &OptimizeArgs,
+        k: &Knobs,
+        path: &Path,
+        l: &Layers<'_>,
+        parent: &str,
+    ) -> Result<Measured, Box<dyn Error>>;
 }
 
 /// The one engine this process runs.
@@ -139,10 +173,18 @@ pub fn wrong_kind(path: &Path, mode: Mode) -> Option<&'static str> {
 /// Refuses an EXL3 folder for a command that knows only GGUF.
 pub fn gguf_only(command: &str, path: &Path) -> Result<(), String> {
     match wrong_kind(path, Mode::Gguf) {
-        Some(kind) => Err(format!(
-            "{} is {kind}; golem {command} supports GGUF models only",
-            path.display()
-        )),
+        Some(kind) => {
+            // `run` has no exl3 mode to set.
+            let hint = if command == "run" {
+                ""
+            } else {
+                "; set mode = \"exl3\" in golem.toml"
+            };
+            Err(format!(
+                "{} is {kind}; golem {command} supports GGUF models only{hint}",
+                path.display()
+            ))
+        }
         None => Ok(()),
     }
 }
@@ -186,6 +228,11 @@ mod tests {
         assert_eq!(wrong_kind(gguf, Mode::Exl3), Some("a GGUF model"));
         assert_eq!(wrong_kind(&awq, Mode::Exl3), None, "refused, not skipped");
         assert!(gguf_only("run", gguf).is_ok());
+        let e = gguf_only("plan", &exl3).unwrap_err();
+        assert!(
+            e.ends_with("golem plan supports GGUF models only; set mode = \"exl3\" in golem.toml"),
+            "{e}"
+        );
         let e = gguf_only("run", &exl3).unwrap_err();
         assert!(e.ends_with("golem run supports GGUF models only"), "{e}");
     }

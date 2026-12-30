@@ -1,11 +1,13 @@
-//! `golem plan` (tech design §10): the per-tier memory table, the three
-//! governing numbers and a fit verdict, from the GGUF header alone — no
-//! model load. Infeasible → exit 2 with a `golem_plan_infeasible` envelope.
+//! `golem plan` (tech design §10): the per-tier memory table and a fit
+//! verdict, without loading weights: from the GGUF header, or in `exl3` mode
+//! from the EXL3 engine, which needs the GPU. Infeasible → exit 2 with a
+//! `golem_plan_infeasible` envelope.
 
 use std::error::Error;
 use std::path::PathBuf;
 
-use crate::run::Gib;
+use crate::mode::Mode;
+use crate::run::{EngineArgs, Gib};
 use golem_api::{ErrorCode, ErrorEnvelope};
 use golem_plan::{Machine, ModelFacts, PlanInput, PlanReport, Term, WS_MEASURED, total};
 
@@ -14,9 +16,9 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// Arguments of the `plan` subcommand.
 #[derive(Debug, clap::Args)]
 pub struct PlanArgs {
-    /// Path to the GGUF model file (first shard of a split); else
-    /// `GOLEM_MODEL`, else `model` in `golem.toml`, else the `[models.*]`
-    /// entry named by `--model-name`.
+    /// Path to the GGUF model file (first shard of a split), or the EXL3
+    /// folder with `mode = "exl3"`; else `GOLEM_MODEL`, else `model` in
+    /// `golem.toml`, else the `[models.*]` entry named by `--model-name`.
     pub model: Option<PathBuf>,
     /// `[models.<NAME>]` entry of `golem.toml` to plan when no `model` is
     /// set; flag > `GOLEM_MODEL_NAME` > the first entry.
@@ -30,11 +32,12 @@ pub struct PlanArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub parallel: Option<u32>,
     /// Streamed prefill ubatch; prefill streaming (§7.6) is assumed on.
-    /// Resolved like `serve --prefill-ubatch` [default: 2048].
+    /// Resolved like `serve --prefill-ubatch` [default: 2048]. In exl3 mode
+    /// streaming is not assumed; refused without `prefill_stream`.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub prefill_ubatch: Option<u32>,
     /// Device expert-cache cap; omitted = `--device-cache-experts`, else what
-    /// the other VRAM terms leave.
+    /// the other VRAM terms leave. Refused in exl3 mode.
     #[arg(long, value_name = "GIB", conflicts_with = "device_cache_experts")]
     pub vram_experts_gib: Option<f64>,
     /// Pinned per-layer device expert-cache size, priced as `serve` clamps
@@ -59,6 +62,7 @@ pub struct PlanArgs {
     #[arg(long, value_name = "GIB", value_parser = crate::run::parse_gib)]
     pub snapshot_ram_gib: Option<f64>,
     /// Device VRAM; omitted = the HIP device's total (HIP builds), else 24.
+    /// Refused in exl3 mode.
     #[arg(long, value_name = "GIB")]
     pub vram_gib: Option<f64>,
     /// K cache element type the KV term is priced at; resolved like
@@ -69,7 +73,7 @@ pub struct PlanArgs {
     #[arg(long, value_name = "TYPE")]
     pub cache_type_v: Option<golem_plan::KvCacheType>,
     /// VRAM victim ring slots priced as a VRAM term (as `run --victim-ring`;
-    /// flag > golem.toml `victim_ring_slots` > 0 = off).
+    /// flag > golem.toml `victim_ring_slots` > 0 = off). Refused in exl3 mode.
     #[arg(long, value_name = "N")]
     pub victim_ring: Option<u32>,
     /// Ignore the saved `golem optimize` profile for this model (as `serve`).
@@ -157,16 +161,160 @@ pub fn machine(vram_gib: Option<f64>) -> Machine {
     }
 }
 
+fn engine_args(args: &PlanArgs) -> EngineArgs {
+    #[derive(clap::Parser)]
+    struct Defaults {
+        #[command(flatten)]
+        engine: EngineArgs,
+    }
+    let mut e = <Defaults as clap::Parser>::parse_from(["plan"]).engine;
+    e.ctx = args.ctx;
+    e.cache_type_k = args.cache_type_k;
+    e.cache_type_v = args.cache_type_v;
+    e.ram_experts_gib = args.ram_experts_gib;
+    e.device_cache_experts = args.device_cache_experts;
+    e.vram_experts_frac = args.vram_experts_frac;
+    e.vram_reserve_gib = args.vram_reserve_gib;
+    e.prefill_ubatch = args.prefill_ubatch;
+    e.snapshot_ram_gib = args.snapshot_ram_gib;
+    e.no_optimize_profile = args.no_optimize_profile;
+    e
+}
+
+fn refuse_flags(args: &PlanArgs) -> Result<(), String> {
+    let set = [
+        ("--vram-experts-gib", args.vram_experts_gib.is_some()),
+        ("--vram-gib", args.vram_gib.is_some()),
+        ("--victim-ring", args.victim_ring.is_some()),
+    ];
+    match set.iter().find(|(_, on)| *on) {
+        Some((flag, _)) => Err(format!("{flag}: not available in exl3 mode")),
+        None => Ok(()),
+    }
+}
+
+fn not_fitting(why: String) -> i32 {
+    eprintln!("{}", ErrorEnvelope::new(ErrorCode::PlanInfeasible, why));
+    2
+}
+
+/// Exit code of a failed sizing: 2 only when the model does not fit.
+fn refusal(e: Box<dyn Error>) -> Result<i32, Box<dyn Error>> {
+    use golem_engine::error::EngineError;
+    match e.downcast_ref::<EngineError>() {
+        Some(EngineError::Exl3Infeasible(why)) => Ok(not_fitting(why.clone())),
+        _ => Err(e),
+    }
+}
+
+/// The plan of an EXL3 folder, sized by the engine and admitted as `serve`
+/// admits it.
+pub(crate) fn plan_exl3(
+    args: &PlanArgs,
+    base: &crate::config::Layers<'_>,
+) -> Result<i32, Box<dyn Error>> {
+    refuse_flags(args)?;
+    let engine = engine_args(args);
+    let start = crate::serve::start_model(
+        base,
+        Mode::Exl3,
+        args.model.clone(),
+        args.model_name
+            .clone()
+            .or_else(|| (base.env)("GOLEM_MODEL_NAME")),
+        args.no_optimize_profile,
+        (args.cache_type_k, args.cache_type_v),
+    )?;
+    let files = Mode::Exl3.files();
+    let name = match start.name {
+        Some(n) => n,
+        None => files.default_name(&start.path)?,
+    };
+    let parallel = start.layers.get(args.parallel, "parallel", 1)?;
+    let (config, _) =
+        crate::exl3::command_config(&name, &start.path, &engine, &start.layers, base, parallel)?;
+    if args.prefill_ubatch.is_some() && !config.prefill_stream {
+        return Err(
+            "--prefill-ubatch: the exl3 engine ignores it without prefill_stream; set it in \
+             golem.toml or GOLEM_PREFILL_STREAM=true"
+                .into(),
+        );
+    }
+    let running = golem_registry::Registry::open()?.list_live()?;
+    let others = running
+        .iter()
+        .fold((0, 0), |(v, r), i| (v + i.planned_vram, r + i.planned_ram));
+    eprintln!(
+        "other instances: {:.2} GiB VRAM, {:.2} GiB RAM",
+        others.0 as f64 / GIB,
+        others.1 as f64 / GIB
+    );
+    // Before Python takes RAM in this process, as `serve` reads it.
+    let mach = files.machine();
+    let coresident = base.get(None, "coresident", false)?;
+    let p = match crate::exl3::plan_sizes(&config, others, coresident) {
+        Ok(p) => p,
+        Err(e) => return refusal(e),
+    };
+    let (vram, ram) = files.planned(&config, &mach)?;
+    let admitted = golem_registry::admit(&running, vram, ram, &mach, false);
+    if args.json {
+        println!("{}", serde_json::to_string(&p)?);
+    } else {
+        let term = |name, bytes| Term { name, bytes };
+        let vram = [
+            term("others", p.others),
+            term("reserve", p.reserve),
+            term("driver", p.driver),
+            term("work", p.work),
+            term("other_weights", p.other_weights),
+            term("state", p.state),
+            term("experts", p.experts_vram),
+        ];
+        let ram = [
+            term("ram_pool", p.pool),
+            term("state_snapshots", p.snapshots),
+            term("host_overhead", p.host),
+        ];
+        print!("{}", table("VRAM", &vram, p.total));
+        print!("{}", table("RAM", &ram, mach.ram_free));
+        println!("experts per layer in VRAM: {} of {}", p.per_layer, p.count);
+        for note in &p.notes {
+            println!("note: {note}");
+        }
+        println!(
+            "verdict: {}",
+            if admitted.is_ok() {
+                "fits"
+            } else {
+                "infeasible"
+            }
+        );
+    }
+    Ok(match admitted {
+        Ok(()) => 0,
+        Err(e) => not_fitting(e.error.message),
+    })
+}
+
 /// Runs `golem plan`; returns the process exit code (0 fits, 2 infeasible).
 pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
     let base = crate::config::Layers::from_process()?;
+    Mode::resolve(&base)?.files().plan(args, &base)
+}
+
+/// The §10 plan of a GGUF model, from its header.
+pub(crate) fn plan_gguf(
+    args: &PlanArgs,
+    base: &crate::config::Layers<'_>,
+) -> Result<i32, Box<dyn Error>> {
     if let Some(model) = &args.model {
         crate::mode::gguf_only("plan", model)?;
     }
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let start = crate::serve::start_model(
-        &base,
-        crate::mode::Mode::Gguf,
+        base,
+        Mode::Gguf,
         args.model.clone(),
         args.model_name
             .clone()
@@ -279,6 +427,85 @@ pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(a: &[&str]) -> PlanArgs {
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            a: PlanArgs,
+        }
+        <P as clap::Parser>::parse_from(a).a
+    }
+
+    #[test]
+    fn every_flag_reaches_the_exl3_config() {
+        let a = args(&[
+            "plan",
+            "--ctx",
+            "8192",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q4_0",
+            "--ram-experts-gib",
+            "40",
+            "--device-cache-experts",
+            "22",
+            "--vram-experts-frac",
+            "0.5",
+            "--vram-reserve-gib",
+            "4",
+            "--prefill-ubatch",
+            "1024",
+            "--snapshot-ram-gib",
+            "3",
+            "--no-optimize-profile",
+        ]);
+        let e = engine_args(&a);
+        assert!(e.no_optimize_profile);
+        let c = e
+            .to_config("/m".into(), &crate::config::Layers::none())
+            .unwrap();
+        assert_eq!(
+            (
+                c.n_ctx,
+                c.ram_experts_gib,
+                c.device_cache_experts,
+                c.vram_experts_frac
+            ),
+            (8192, 40, 22, 0.5)
+        );
+        assert_eq!(
+            (c.cache_type_k.to_string(), c.cache_type_v.to_string()),
+            ("q8_0".into(), "q4_0".into())
+        );
+        assert_eq!(
+            (c.vram_reserve_bytes, c.prefill_ubatch, c.snapshot_ram_bytes),
+            (Some(4 << 30), 1024, Some(3 << 30))
+        );
+        assert!(!c.prefill_stream, "plan must not force it on");
+    }
+
+    #[test]
+    fn flags_the_exl3_engine_cannot_honour_are_refused_by_name() {
+        for (flag, value) in [
+            ("--vram-experts-gib", "4"),
+            ("--vram-gib", "24"),
+            ("--victim-ring", "2"),
+        ] {
+            let e = refuse_flags(&args(&["plan", flag, value])).unwrap_err();
+            assert!(e.contains(flag), "{e}");
+        }
+        assert!(refuse_flags(&args(&["plan", "--ctx", "4096"])).is_ok());
+    }
+
+    #[test]
+    fn an_infeasible_exl3_plan_exits_2_and_other_errors_do_not() {
+        use golem_engine::error::EngineError;
+        let no = Box::new(EngineError::Exl3Infeasible("too big".into()));
+        assert_eq!(refusal(no).unwrap(), 2);
+        assert!(refusal(Box::new(EngineError::Exl3("broken".into()))).is_err());
+    }
 
     #[test]
     fn envelope_names_the_inequality_and_overrun() {
