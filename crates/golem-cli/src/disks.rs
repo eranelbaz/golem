@@ -67,14 +67,10 @@ pub fn read_copies(
 pub fn unsplit(file: &toml::Table, model: &Path) -> Option<String> {
     let name = model.file_name()?;
     let (table, _) = file.get("models")?.as_table()?.iter().find(|(_, t)| {
-        let Some(copies) = t.get("read_paths").and_then(toml::Value::as_table) else {
-            return false;
-        };
-        t.get("path")
-            .into_iter()
-            .chain(copies.values())
-            .filter_map(toml::Value::as_str)
-            .any(|p| Path::new(p).file_name() == Some(name))
+        t.get("read_paths").is_some()
+            && t.get("path")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|p| Path::new(p).file_name() == Some(name))
     })?;
     Some(format!(
         "{} is served without a split: read_paths of [models.{table}] apply only to requests naming it",

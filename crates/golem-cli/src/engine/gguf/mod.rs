@@ -34,11 +34,11 @@ impl Engine for GgufEngine {
         "a GGUF model"
     }
 
-    /// By name too: a missing or broken file is then named by the load.
     fn folder_models(&self) -> bool {
         false
     }
 
+    /// By name too: a missing or broken file is then named by the load.
     fn detects(&self, path: &Path) -> bool {
         let magic = || {
             let mut m = [0; 4];

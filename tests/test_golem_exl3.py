@@ -1212,6 +1212,21 @@ def test_reads_follow_the_ratios(monkeypatch, tmp_path):
 
 
 @exl3_env
+def test_the_share_of_a_lost_copy_is_read_from_the_other(monkeypatch, tmp_path):
+    stream, module, paths = two_copy_stream(monkeypatch, tmp_path, "m.safetensors", ratios = [2, 1])
+    stream.add_layer(module)
+    write_only = os.open(paths[0], os.O_WRONLY)           # reading it fails
+    os.dup2(write_only, stream.fds[paths[0]])
+    os.close(write_only)
+    for _ in range(3):
+        slot = stream._start_read(0, False)
+        stream.ram_read[slot].result()
+        assert stream.ram_view[slot * stream.ram_stride + 100] == 2
+    assert stream.lost.keys() == {paths[0]}
+    assert stream.read_bytes == [0, 3 * 5000]
+
+
+@exl3_env
 def test_every_copy_is_read_with_o_direct(monkeypatch, tmp_path):
     import fcntl
     stream, module, _ = two_copy_stream(monkeypatch, tmp_path, "m.safetensors", ratios = [2, 1])

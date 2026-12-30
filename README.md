@@ -114,9 +114,10 @@ Add `[models.<name>]` tables to `golem.toml`. Each one is listed in `/v1/models`
 Only one model is loaded at a time. A request for a different model waits, the loaded model is unloaded, and the requested one loads.
 
 ```toml
-model = "<path-to>/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf"
-model_name = "glm-5.3-flash"
 idle_unload_min = 30   # unload after 30 idle minutes; 0/unset keeps it loaded
+
+[models."glm-5.3-flash"]
+path = "<path-to>/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf"
 
 [models."deepseek-v4.1-flash"]
 path = "<path-to>/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00007.gguf"
@@ -164,7 +165,7 @@ Golem can split expert reads across copies of a model on several disks, by a rat
 **Copying.** Copy the model folder to each further disk yourself. Golem never copies or syncs.
 
 ```sh
-rsync -a --info=progress2 <model folder>/ /mnt/ssd1/golem/<model>/
+mkdir -p /mnt/ssd1/golem/<model> && cp -a ~/models/<model>/. /mnt/ssd1/golem/<model>/
 ```
 
 **Finding a disk.** `at` names the disk by its mount point or by a full `/dev/disk/by-id/` path.
@@ -174,7 +175,16 @@ findmnt -T <folder> -o TARGET,SOURCE   # the mount point
 ls -l /dev/disk/by-id/                 # the id
 ```
 
-**Configuring**, here 2:1. With `read_paths`, `path` is a file name that every listed folder holds:
+**Configuring**, here 2:1. `path` says what to load: the first `.gguf` shard, or the EXL3 folder. With one disk it is the full path. With `read_paths`, each disk names a root folder, `path` is relative to it, and every root holds the model at that same `path`.
+
+One disk:
+
+```toml
+[models."glm-5.3-flash"]
+path = "~/models/glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf"
+```
+
+Several disks, GGUF:
 
 ```toml
 [disks]
@@ -183,19 +193,20 @@ ssd2 = { at = "/mnt/ssd1", ratio = 1 }   # 990 PRO
 # `at` also takes a full /dev/disk/by-id/ path
 
 [models."glm-5.3-flash"]
-path = "GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf"
-read_paths.ssd1 = "~/models/glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS"
-read_paths.ssd2 = "/mnt/ssd1/golem/glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS"
+path = "glm-5.3-flash-ud-iq3-xxs/UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf"
+read_paths.ssd1 = "~/models"
+read_paths.ssd2 = "/mnt/ssd1/golem"
 ```
 
-In exl3 mode the folders are the model, so there is no `path`. `[disks]` is the same:
+Several disks, EXL3, with the same `[disks]`:
 
 ```toml
 mode = "exl3"
 
 [models."glm-5.3-flash-exl3"]
-read_paths.ssd1 = "~/models/glm-5.3-flash-exl3-2.5bpw"
-read_paths.ssd2 = "/mnt/ssd1/golem/glm-5.3-flash-exl3-2.5bpw"
+path = "glm-5.3-flash-exl3-2.5bpw"
+read_paths.ssd1 = "~/models"
+read_paths.ssd2 = "/mnt/ssd1/golem"
 ```
 
 **Choosing a ratio.** Run this once per disk, then use the speeds as whole numbers (about 13 and 7.5 give 2:1):
@@ -223,7 +234,7 @@ curl -s <endpoint>/metrics | rg golem_expert_read_bytes_total
 - Every copy must hold the same shard files, with the same sizes and sampled hashes, on the disk its alias names.
 - It needs the RAM expert pool. Golem sizes the pool when `ram_experts_gib` is unset or 0, and refuses the load if none fits. An EXL3 model that fits wholly in VRAM has no pool, so it is refused with `read_paths`.
 - It cannot be used with `coresident = true`.
-- Served models must all have a pool or all have none. If they disagree, set `ram_experts_gib`.
+- In GGUF mode, served models must all have a pool or all have none. If they disagree, set `ram_experts_gib`.
 - Disks are assumed to be healthy.
 
 ### EXL3 models

@@ -25,8 +25,9 @@ def main() -> None:
     path = m.get("path", "")
     if copies := m.get("read_paths"):
         primary = min(copies, key=lambda a: (-t["disks"][a]["ratio"], a))
-        path = os.path.join(copies[primary], path) if path else copies[primary]
-        dirs = "\n".join(map(os.path.expanduser, copies.values()))
+        folder = os.path.dirname(path) if path.endswith(".gguf") else path
+        dirs = "\n".join(os.path.expanduser(os.path.join(r, folder)) for r in copies.values())
+        path = os.path.join(copies[primary], path)
         print(f"GOLEM_READ_DIRS={shlex.quote(dirs)}")
     print(f"GOLEM_MODEL={shlex.quote(os.path.expanduser(path))}")
     if "ram_experts_gib" in m:                  # unset: the scripts that need it fail loudly
