@@ -26,7 +26,7 @@
 - Permitted modules (workspace `unsafe_code = "deny"`, `allow` only here): `golem-llama-sys`; engine FFI glue `golem-engine/src/{session,p3_glue,stream,chat}.rs`; `*/src/sys.rs` syscall wrappers (cli, registry, store); `golem-store/src/readers.rs` crew task hand-off; `golem-placement/src/pool/arena.rs`.
 - A safe `pub fn` cannot cause UB: aliasing is enforced by types (lease/claim tokens), never by doc comments. No `&self → &mut` accessors in public API.
 - `unsafe impl Send/Sync` only on the narrowest raw-pointer wrapper.
-- One implementation per concern: one GGUF reader, one expert-tensor name matcher shared by C and Rust, one expert index. Use workspace deps (`sha2`, `thiserror`) instead of hand-rolling.
+- One implementation per concern: one GGUF reader, one expert-tensor name matcher shared by C and Rust, one expert index. Engine-specific CLI code lives behind `Engine` (`golem-cli/src/engine`); outside tests and fixtures, code matches on architecture names only in `golem-model`. Use workspace deps (`sha2`, `thiserror`) instead of hand-rolling.
 - Libraries return `Result`. `panic!` and `process::exit` only in a binary's `main` or a documented FFI-abort path.
 - Comments state invariants and design § refs, never task or plan jargon.
 - Gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, plus the loom leg for pool concurrency changes.

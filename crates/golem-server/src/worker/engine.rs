@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
-use golem_engine::{EngineError, OutputParser, Rendered, SamplingParams, SlotEvent, TurnRequest};
+use golem_engine::{
+    EngineError, OutputParser, ParityStep, Rendered, SamplingParams, SlotEvent, TurnRequest,
+};
 
 use super::TurnSinks;
 use crate::metrics::MetricsSnapshot;
@@ -49,6 +51,8 @@ pub(super) struct Turn {
     pub stop: Vec<String>,
     /// Set by the client (disconnect) or drain.
     pub cancel: Arc<AtomicBool>,
+    /// `Job::parity`.
+    pub parity: Option<std::sync::mpsc::Sender<Vec<ParityStep>>>,
 }
 
 /// A loaded model with a fixed number of slots, one request in each.

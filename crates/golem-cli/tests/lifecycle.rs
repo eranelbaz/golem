@@ -256,25 +256,37 @@ fn fake_torch(rt: &Path, code: &str) {
 fn exl3_mode_reports_a_broken_installation() {
     let rt = exl3_env(None);
     let model = rt.join("model");
-    let fails = |args: &[&str], why: &str| {
-        let out = golem(&rt, &[&["serve", model.to_str().unwrap()], args].concat());
+    let fails = |command: &str, args: &[&str], why: &str| {
+        let out = golem(&rt, &[&[command, model.to_str().unwrap()], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{err}");
         assert!(err.contains(why), "{err}");
         assert!(ids(&rt).is_empty());
     };
-    fails(&[], "scripts/setup-exl3.sh");
+    fails("serve", &[], "scripts/setup-exl3.sh");
+    fails("run", &[], "scripts/setup-exl3.sh");
     fake_torch(&rt, "raise ImportError('broken')\n");
-    fails(&["--allow-overcommit"], "the engine did not start");
+    let broken = "the engine did not start";
+    fails("serve", &["--allow-overcommit"], broken);
+    fails("serve", &["--allow-overcommit", "--detach"], broken);
+    fails("run", &["--allow-overcommit", "--prompt", "hi"], broken);
+    fails("run", &["--allow-overcommit", "--keep"], broken);
+    // Refused before Python starts, or it would fail as above.
     fails(
-        &["--allow-overcommit", "--detach"],
-        "the engine did not start",
+        "run",
+        &["--nll-tokens", "f", "--nll-out", "g"],
+        "--nll-tokens, --nll-out: not available",
+    );
+    fails(
+        "run",
+        &["--parity-dump", "f"],
+        "--parity-dump requires --prompt",
     );
 }
 
 /// Without the relaunch PyTorch would load next to the system's ROCm.
 #[test]
-fn plan_and_serve_run_on_pytorchs_rocm_libraries() {
+fn the_engine_runs_on_pytorchs_rocm_libraries() {
     let rt = exl3_env(Some(
         "import os\nraise ImportError(f\"path={os.environ['LD_LIBRARY_PATH']} \"\n    \
          f\"relaunched={os.environ['GOLEM_EXL3_RELAUNCHED']}\")\n",
@@ -289,6 +301,7 @@ fn plan_and_serve_run_on_pytorchs_rocm_libraries() {
     for args in [
         &["plan", model][..],
         &["serve", model, "--allow-overcommit"],
+        &["run", model, "--allow-overcommit", "--prompt", "hi"],
     ] {
         let out = common::golem_cmd(&rt)
             .args(args)
@@ -417,7 +430,6 @@ fn an_asked_exl3_axis_that_is_dropped_is_named() {
     let rt = exl3_env(Some(""));
     let model = rt.join("model");
     let out = common::golem_cmd(&rt)
-        .env("GOLEM_PREFILL_STREAM", "true")
         .args(["optimize", "--ctx", "16384", "--axes", "prefill_ubatch=512"])
         .args(["--model", model.to_str().unwrap()])
         .output()
@@ -431,22 +443,159 @@ fn an_asked_exl3_axis_that_is_dropped_is_named() {
     assert!(err.contains("nothing to sweep"), "{err}");
 }
 
+/// `run`, `plan` and `optimize` on a model of the other mode.
 #[test]
-fn sigterm_ends_a_server_whose_engine_is_still_starting() {
-    let rt = exl3_env(Some("import time\ntime.sleep(60)\n"));
+fn a_model_of_the_other_mode_is_refused_by_name() {
+    refuses_the_other_mode(exl3_env(Some("raise ImportError('Python started')\n")));
+}
+
+/// The command's own mistake comes before the missing installation.
+#[test]
+fn a_missing_installation_does_not_hide_a_wrong_command() {
+    let rt = exl3_env(None);
+    let out = golem(&rt, &["run"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--parity-dump"));
+    let out = golem(&rt, &["plan", rt.join("model").to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("scripts/setup-exl3.sh"), "{err}");
+    refuses_the_other_mode(rt);
+}
+
+fn refuses_the_other_mode(rt: PathBuf) {
+    let (exl3, gguf) = (rt.join("model"), rt.join("m.gguf"));
+    std::fs::write(&gguf, "").unwrap();
+    let config = rt.join("config/golem/golem.toml");
+    for (mode, model, why) in [
+        (
+            "exl3",
+            &gguf,
+            "is a GGUF model, which exl3 mode cannot run; set mode = \\\"gguf\\\" in golem.toml",
+        ),
+        (
+            "gguf",
+            &exl3,
+            "is an EXL3 model, which gguf mode cannot run; set mode = \\\"exl3\\\" in golem.toml",
+        ),
+    ] {
+        std::fs::write(&config, format!("mode = \"{mode}\"\n")).unwrap();
+        let model = model.to_str().unwrap();
+        for command in [
+            &["run", model, "--prompt", "hi"][..],
+            &["run", model, "--keep"],
+            &["plan", model],
+            &["optimize", "--model", model],
+        ] {
+            let out = golem(&rt, command);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
+            assert!(
+                err.contains(&format!("{model} {why}")),
+                "{command:?}: {err}"
+            );
+            assert!(!err.contains("Python started"), "{command:?}: {err}");
+        }
+    }
+    std::fs::write(&config, "mode = \"both\"\n").unwrap();
+    let out = golem(&rt, &["run", gguf.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("mode") && err.contains("both"), "{err}");
+}
+
+#[test]
+fn sigterm_ends_an_instance_whose_engine_is_still_starting() {
+    for command in ["serve", "run"] {
+        let rt = exl3_env(Some("import time\ntime.sleep(60)\n"));
+        let mut child = common::golem_cmd(&rt)
+            .args([
+                command,
+                rt.join("model").to_str().unwrap(),
+                "--allow-overcommit",
+            ])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let t = std::time::Instant::now();
+        kill(&[], child.id());
+        assert_eq!(child.wait().unwrap().code(), Some(143), "{command}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        // `serve` leaves its entry to the next reader. `run` drops its own
+        // while the load goes on; `golem list` would reap one it left.
+        if command == "run" {
+            assert_eq!(entries(&rt), Vec::<PathBuf>::new());
+        }
+        assert!(ids(&rt).is_empty());
+    }
+}
+
+/// Registry files, read without reaping the entries of dead processes.
+fn entries(rt: &Path) -> Vec<PathBuf> {
+    let dirs = ["run/golem/instances", "state/golem/instances"].map(|d| rt.join(d));
+    assert!(dirs.iter().any(|d| d.is_dir()), "no registry in {dirs:?}");
+    dirs.iter()
+        .flat_map(std::fs::read_dir)
+        .flatten()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect()
+}
+
+/// Fails the first request and ends in the second.
+const DYING_ENGINE: &str = r#"
+import json, os, sys
+class Engine:
+    @staticmethod
+    def main(fd):
+        with os.fdopen(os.dup(fd), "r") as lines, os.fdopen(os.dup(fd), "w") as out:
+            def say(event, **rest):
+                print(json.dumps({"event": event, **rest}), file=out, flush=True)
+            say("ready")
+            asked = 0
+            for line in lines:
+                op = json.loads(line)["op"]
+                if op == "load":
+                    say("loaded", notes=[], locked=0)
+                elif op == "generate":
+                    asked += 1
+                    if asked == 2:
+                        return
+                    say("error", id=0, message="bad prompt", kind="request")
+sys.modules["golem_exl3"] = Engine
+"#;
+
+#[test]
+fn a_chat_ends_with_its_engine() {
+    let rt = exl3_env(Some(""));
+    let packages = rt.join("data/exl3-env/lib/python3.14/site-packages");
+    std::fs::write(packages.join("dying_engine.py"), DYING_ENGINE).unwrap();
+    // Python runs a `.pth` file's import lines when it adds the folder.
+    std::fs::write(packages.join("dying.pth"), "import dying_engine\n").unwrap();
+    std::fs::write(
+        rt.join("model/config.json"),
+        r#"{"model_type": "glm5_next"}"#,
+    )
+    .unwrap();
     let mut child = common::golem_cmd(&rt)
         .args([
-            "serve",
+            "run",
             rt.join("model").to_str().unwrap(),
             "--allow-overcommit",
         ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let t = std::time::Instant::now();
-    kill(&[], child.id());
-    assert_eq!(child.wait().unwrap().code(), Some(143));
-    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"one\ntwo\nthree\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("bad prompt"), "{err}");
+    assert!(err.contains("the exl3 engine is gone"), "{err}");
+    assert_eq!(err.matches("golem> ").count(), 2, "{err}");
+    assert_eq!(entries(&rt), Vec::<PathBuf>::new());
 }
 
 #[test]

@@ -9,18 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use golem_engine::config::EngineConfig;
-use golem_engine::gguf::read_metadata;
 use golem_engine::timing::TimingRecorder;
-use golem_llama_sys::{Backend, substrate_backend};
 use golem_registry::{EffectiveConfig, Guard, Instance, Registry};
-use golem_server::{
-    ReasoningMode, ServeError, ServerConfig, TurnSinks, WorkerHandle, check_sinks,
-    spawn_worker_models,
-};
+use golem_server::{ReasoningMode, ServeError, ServerConfig, TurnSinks, check_sinks};
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::mode::{Mode, ModelFiles, Spawn};
-use crate::run::{EngineArgs, engine_config, fork_commit, resolved_config_line};
+use crate::engine::{Mode, Spawn, engine_of};
+use crate::run::{EngineArgs, fork_commit, resolved_config_line};
 
 /// Arguments of the `serve` subcommand.
 #[derive(clap::Args)]
@@ -177,7 +172,7 @@ fn served_models<'a>(
             .and_then(toml::Value::as_str)
             .ok_or_else(|| invalid(format!("{key}.path"), t.to_string(), "missing model path"))?;
         let path = crate::config::expand_tilde(PathBuf::from(path), layers.env);
-        if crate::mode::skip(name, &path, mode) {
+        if crate::engine::skip(name, &path, mode) {
             continue;
         }
         if let Some(k) = ["model", "model_name"]
@@ -203,8 +198,8 @@ fn served_models<'a>(
             profile: toml::Table::new(),
             path: layers.path.clone(),
             env: layers.env,
-        }
-        .with_profile(&path, no_profile, cache_types)?;
+        };
+        let l = crate::engine::with_profile(l, &path, no_profile, cache_types)?;
         served.push((name.clone(), path, l));
     }
     Ok(served)
@@ -229,7 +224,8 @@ pub struct StartModel<'a> {
 /// (the caller's pick; in `golem.toml` it only names `model`); else the
 /// first entry, which `serve` only prices and never preloads (no default).
 /// Configured models of the other mode are skipped with a warning; one named
-/// on the command line is an error, or another model would answer for it.
+/// by `model` or `model_name` is an error, or another model would answer for
+/// it.
 pub fn start_model<'a>(
     base: &crate::config::Layers<'a>,
     mode: Mode,
@@ -238,15 +234,13 @@ pub fn start_model<'a>(
     no_profile: bool,
     cache_types: crate::config::CacheTypeFlags,
 ) -> Result<StartModel<'a>, Box<dyn Error>> {
-    if let Some(p) = &model
-        && let Some(kind) = crate::mode::wrong_kind(p, mode)
-    {
-        return Err(format!("{} is {kind}, which {mode} mode cannot run", p.display()).into());
+    if let Some(p) = &model {
+        crate::engine::check_kind(p, mode)?;
     }
     let mut extra = served_models(base, mode, no_profile, cache_types)?;
     let mut skipped = false;
     let model = base.model(model).and_then(|p| {
-        skipped = crate::mode::skip(&p.display().to_string(), &p, mode);
+        skipped = crate::engine::skip(&p.display().to_string(), &p, mode);
         if skipped {
             Err("skipped".into())
         } else {
@@ -262,8 +256,8 @@ pub fn start_model<'a>(
                 profile: toml::Table::new(),
                 path: base.path.clone(),
                 env: base.env,
-            }
-            .with_profile(&path, no_profile, cache_types)?;
+            };
+            let layers = crate::engine::with_profile(layers, &path, no_profile, cache_types)?;
             Ok(StartModel {
                 path,
                 name: None,
@@ -273,8 +267,17 @@ pub fn start_model<'a>(
             })
         }
         Err(e) => {
+            let models = base.file.get("models").and_then(toml::Value::as_table);
+            if let Some(path) = model_name
+                .as_ref()
+                .and_then(|n| models?.get(n)?.get("path")?.as_str())
+            {
+                crate::engine::check_kind(
+                    &crate::config::expand_tilde(path.into(), base.env),
+                    mode,
+                )?;
+            }
             if extra.is_empty() {
-                let models = base.file.get("models").and_then(toml::Value::as_table);
                 let configured = skipped || models.is_some_and(|m| !m.is_empty());
                 return Err(if configured {
                     format!("none of the configured models is {}", mode.model()).into()
@@ -316,7 +319,7 @@ pub fn effective(
     snapshot_ram_bytes: Option<u64>,
 ) -> Result<EffectiveConfig, Box<dyn Error>> {
     let path = std::fs::canonicalize(&config.model_path)?;
-    let (model_size, model_mtime) = Mode::of(&path).files().stamp(&path)?;
+    let (model_size, model_mtime) = engine_of(&path)?.stamp(&path)?;
     Ok(EffectiveConfig {
         model_size,
         model_mtime,
@@ -339,9 +342,30 @@ pub fn register(
     eff: &EffectiveConfig,
     allow_overcommit: bool,
 ) -> Result<Guard, Box<dyn Error>> {
-    let mach = Mode::of(&config.model_path).files().machine();
+    let mach = engine_of(&config.model_path)?.machine();
     let inst = instance(id, kind, model, config, eff, &mach)?;
     Ok(reg.admit_and_register(&inst, &mach, allow_overcommit)?)
+}
+
+/// Keeps `guard`'s entry at what the engine uses. Holds it weakly: a caller
+/// that gives up on a load still removes the entry.
+pub fn reserve(
+    reg: &Registry,
+    guard: &Arc<Guard>,
+    vram_total: u64,
+    overcommit: bool,
+) -> golem_server::Reserve {
+    let (reg, guard) = (reg.clone(), Arc::downgrade(guard));
+    Box::new(move |used| {
+        let Some(guard) = guard.upgrade() else {
+            return (0, 0);
+        };
+        let others = reg.reserve(&guard, used, vram_total).unwrap_or_else(|e| {
+            tracing::warn!("registry: {e}");
+            (0, 0)
+        });
+        if overcommit { (0, 0) } else { others }
+    })
 }
 
 /// The `loading` registry entry [`register`] admits, priced on `mach`.
@@ -353,7 +377,7 @@ pub fn instance(
     eff: &EffectiveConfig,
     mach: &golem_plan::Machine,
 ) -> Result<Instance, Box<dyn Error>> {
-    let (planned_vram, planned_ram) = Mode::of(&config.model_path).files().planned(config, mach)?;
+    let (planned_vram, planned_ram) = engine_of(&config.model_path)?.planned(config, mach)?;
     let pid = std::process::id();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -376,33 +400,6 @@ pub fn instance(
     })
 }
 
-/// `vram_experts` for the K the engine will run, by the engine's own
-/// [`golem_plan::clamp_device_cache_k`]; 0 (derived) when unset. Admission
-/// plans against the whole card (`mach`), the engine against free VRAM, so
-/// the engine's K is never larger. A K the engine will refuse (max below
-/// top-k) prices the top-k floor, never the derived whole card.
-pub fn explicit_cache_bytes(
-    config: &EngineConfig,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-    input: &golem_plan::PlanInput,
-) -> u64 {
-    device_cache_k_bytes(config.device_cache_experts, facts, mach, input)
-}
-
-/// [`explicit_cache_bytes`] for a bare device cache K.
-pub fn device_cache_k_bytes(
-    k: u32,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-    input: &golem_plan::PlanInput,
-) -> u64 {
-    let k = u64::from(k);
-    let k =
-        golem_plan::clamp_device_cache_k(facts, mach, input, k).unwrap_or(u64::from(facts.top_k));
-    facts.device_cache_bytes(k)
-}
-
 /// Fresh instance id.
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
@@ -419,153 +416,6 @@ pub(crate) fn check_parallel(parallel: u32, allowed: bool) -> Result<(), String>
         ));
     }
     Ok(())
-}
-
-/// GGUF files, run by llama.cpp.
-pub struct Gguf;
-
-impl ModelFiles for Gguf {
-    fn default_name(&self, path: &Path) -> Result<String, Box<dyn Error>> {
-        Ok(read_metadata(path)?
-            .kv_str("general.name")
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            }))
-    }
-
-    fn stamp(&self, path: &Path) -> Result<(u64, u64), Box<dyn Error>> {
-        let meta = std::fs::metadata(path)?;
-        Ok((meta.len(), mtime(&meta)?))
-    }
-
-    /// Every setting is one of this engine's.
-    fn refused(
-        &self,
-        _: &ServeArgs,
-        _: &crate::config::Layers<'_>,
-    ) -> Result<Vec<String>, crate::config::ConfigError> {
-        Ok(Vec::new())
-    }
-
-    fn config(
-        &self,
-        _: &str,
-        path: &Path,
-        args: &ServeArgs,
-        l: &crate::config::Layers<'_>,
-        parallel: u32,
-        ram_free: u64,
-    ) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
-        check_parallel(
-            parallel,
-            std::env::var("GOLEM_ALLOW_PARALLEL").as_deref() == Ok("1"),
-        )?;
-        let (mut config, requested_snapshot) =
-            engine_config(&args.engine, path, parallel, l, ram_free)?;
-        if !args.no_warm_start {
-            config.warm_state_dir = golem_placement::scores::journal_dir_from(
-                data_root().as_deref().and_then(Path::to_str),
-                std::env::var("GOLEM_INSTANCE").ok().as_deref(),
-            );
-        }
-        Ok((config, requested_snapshot))
-    }
-
-    fn machine(&self) -> golem_plan::Machine {
-        crate::plan::machine(None)
-    }
-
-    /// VRAM is the §10 device total when layers are offloaded to a GPU, RAM
-    /// the pool + snapshots + staging ring + host overhead.
-    /// Target: pool 63 + snapshots 4 + staging 3.7 + host 2 = 72.7 GiB RAM, and
-    /// the whole 24 GiB device (the expert cache takes what the rest leaves).
-    fn planned(
-        &self,
-        config: &EngineConfig,
-        mach: &golem_plan::Machine,
-    ) -> Result<(u64, u64), Box<dyn Error>> {
-        let facts = config.model_facts.ok_or("model facts unresolved")?;
-        let mut input = golem_plan::PlanInput {
-            ctx: config.n_ctx,
-            parallel: config.parallel,
-            prefill_ubatch: config.prefill_ubatch.min(config.n_ctx),
-            prefill_stream: config.prefill_stream,
-            vram_experts: 0,
-            experts: golem_plan::ExpertResidency::Pooled {
-                ram_experts: config.ram_experts_gib << 30,
-            },
-            snapshot_ram: config.snapshot_ram_bytes.unwrap_or(0),
-            vram_reserve: config
-                .vram_reserve_bytes
-                .unwrap_or_else(|| golem_plan::default_vram_reserve(mach.vram_total)),
-            victim_ring_slots: config.victim_ring_slots,
-            ws: golem_plan::WS_MEASURED,
-        };
-        input.vram_experts = explicit_cache_bytes(config, &facts, mach, &input);
-        let planned_vram = if config.n_gpu_layers > 0 && substrate_backend() == Backend::Hip {
-            golem_plan::total(&golem_plan::vram_terms(&facts, mach, &input))
-        } else {
-            0
-        };
-        // `ram_terms` substitutes the default pool for 0; no pool means 0 here.
-        let planned_ram = golem_plan::ram_terms(&facts, mach, &input)
-            .iter()
-            .filter(|t| t.name != "ram_pool" || config.ram_experts_gib > 0)
-            .map(|t| t.bytes)
-            .sum();
-        Ok((planned_vram, planned_ram))
-    }
-
-    fn spawn(&self, s: Spawn) -> Result<WorkerHandle, Box<dyn Error>> {
-        Ok(spawn_worker_models(
-            s.models,
-            s.idle_unload,
-            s.snapshot_release,
-            s.preload,
-            s.coresident,
-            s.sinks,
-        )?)
-    }
-
-    fn plan(
-        &self,
-        args: &crate::plan::PlanArgs,
-        base: &crate::config::Layers<'_>,
-    ) -> Result<i32, Box<dyn Error>> {
-        crate::plan::plan_gguf(args, base)
-    }
-
-    fn sweep(
-        &self,
-        args: &crate::optimize::OptimizeArgs,
-        path: &Path,
-        l: &crate::config::Layers<'_>,
-    ) -> Result<crate::optimize::Sweep, Box<dyn Error>> {
-        crate::optimize::sweep_gguf(args, path, l)
-    }
-
-    fn check_candidate(
-        &self,
-        config: &EngineConfig,
-        mach: &golem_plan::Machine,
-        k: &crate::profile::Knobs,
-    ) -> Result<(), Box<dyn Error>> {
-        crate::optimize::check_gguf(config, mach, k)
-    }
-
-    fn measure(
-        &self,
-        args: &crate::optimize::OptimizeArgs,
-        k: &crate::profile::Knobs,
-        path: &Path,
-        l: &crate::config::Layers<'_>,
-        _: &str,
-    ) -> Result<crate::optimize::Measured, Box<dyn Error>> {
-        crate::optimize::measure_gguf(args, k, path, l)
-    }
 }
 
 /// What to serve.
@@ -587,7 +437,7 @@ pub fn resolve<'a>(
     base: &crate::config::Layers<'a>,
     mode: Mode,
 ) -> Result<Plan<'a>, Box<dyn Error>> {
-    let files = mode.files();
+    let engine = mode.engine();
     // `--model-name` names the `model` path; it never picks a [models.*]
     // entry, so with only those every request names its model.
     let start = start_model(
@@ -608,7 +458,7 @@ pub fn resolve<'a>(
         sys.available_memory()
     };
     let config = |name: &str, path: &Path, layers: &crate::config::Layers<'_>| {
-        let refused = files.refused(args, layers)?;
+        let refused = engine.refused(args, layers)?;
         if !refused.is_empty() {
             return Err(format!(
                 "model `{name}`: not available in {mode} mode, remove: {}",
@@ -616,7 +466,7 @@ pub fn resolve<'a>(
             )
             .into());
         }
-        files.config(name, path, args, layers, l.parallel, ram_free)
+        engine.config(name, path, args, layers, l.parallel, ram_free)
     };
     let preload = start.name.is_none();
     let model_name = match (start.name, l.model_name.clone().filter(|_| !start.skipped)) {
@@ -629,7 +479,7 @@ pub fn resolve<'a>(
             .into());
         }
         (Some(n), None) | (None, Some(n)) => n,
-        (None, None) => files.default_name(&model)?,
+        (None, None) => engine.default_name(&model)?,
     };
     let (first, snapshot_ram) = config(&model_name, &model, &layers)?;
     let mut paths = vec![model.canonicalize().unwrap_or_else(|_| model.clone())];
@@ -743,20 +593,9 @@ pub fn serve(
     let model_limits: Vec<(u32, u32)> =
         models.iter().map(|(_, c)| (c.n_ctx, c.n_predict)).collect();
     let names = models.iter().map(|(n, _)| n.clone()).collect();
-    let (r, g, total) = (
-        reg.clone(),
-        guard.clone(),
-        mode.files().machine().vram_total,
-    );
     let overcommit = args.allow_overcommit;
-    let reserve: golem_server::Reserve = Box::new(move |used| {
-        let others = r.reserve(&g, used, total).unwrap_or_else(|e| {
-            tracing::warn!("registry: {e}");
-            (0, 0)
-        });
-        if overcommit { (0, 0) } else { others }
-    });
-    let worker = mode.files().spawn(Spawn {
+    let reserve = reserve(reg, &guard, mode.engine().machine().vram_total, overcommit);
+    let worker = mode.engine().spawn(Spawn {
         models,
         idle_unload,
         snapshot_release,
@@ -846,97 +685,13 @@ pub fn log_path(id: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use crate::mode::Mode;
-
-    /// Real target, 24 GiB, ctx 4096: unset K → 0 (derived); K = 8 → 9 ×
-    /// 644,022,272 B; K = 512 → clamped to the plan's max, never 513 slots.
-    #[test]
-    fn explicit_cache_bytes_clamps_to_what_fits() {
-        let facts = golem_plan::ModelFacts {
-            t_ne: 8_966_188_280,
-            shexp: 1_123_024_896,
-            n_expert: 288,
-            top_k: 8,
-            expert_layers: 42,
-            first_expert_block: 0,
-            max_plane_stride: 6_881_280,
-            expert_bytes_total: 185_478_414_336,
-            kv_per_token: 19_712,
-            rs_bytes: 152_633_344,
-            sparse_attn_layers: 11,
-            dense_below_ctx: 2_052,
-            exl3_k_max: 0,
-        };
-        let mach = golem_plan::Machine {
-            vram_total: 24 << 30,
-            ram_total: 93 << 30,
-            ram_free: 88 << 30,
-            rocm_overhead: golem_plan::ROCM_OVERHEAD,
-        };
-        let input = golem_plan::PlanInput {
-            ctx: 4096,
-            parallel: 1,
-            ws: golem_plan::WS_MEASURED,
-            ..Default::default()
-        };
-        let bytes = |k| {
-            let config = golem_engine::config::EngineConfig {
-                device_cache_experts: k,
-                ..Default::default()
-            };
-            super::explicit_cache_bytes(&config, &facts, &mach, &input)
-        };
-        assert_eq!(bytes(0), 0);
-        assert_eq!(bytes(8), 9 * 644_022_272);
-        let max = golem_plan::max_device_cache_k(&facts, &mach, &input);
-        assert!(max < 511);
-        assert_eq!(bytes(512), (max + 1) * 644_022_272);
-        let fits = golem_plan::PlanInput {
-            vram_experts: bytes(512),
-            ..input
-        };
-        assert!(golem_plan::plan(&facts, &mach, &fits).feasible);
-        // ctx 1M: KV alone (19.7 GB) leaves max < top_k → top-k floor.
-        let long = golem_plan::PlanInput {
-            ctx: 1 << 20,
-            ..input
-        };
-        assert!(golem_plan::max_device_cache_k(&facts, &mach, &long) < 8);
-        let config = golem_engine::config::EngineConfig {
-            device_cache_experts: 512,
-            ..Default::default()
-        };
-        assert_eq!(
-            super::explicit_cache_bytes(&config, &facts, &mach, &long),
-            9 * 644_022_272
-        );
-    }
+    use crate::engine::Mode;
 
     #[test]
     fn parallel_above_one_needs_the_override() {
         assert!(super::check_parallel(1, false).is_ok());
         assert!(super::check_parallel(4, false).is_err());
         assert!(super::check_parallel(4, true).is_ok());
-    }
-
-    #[test]
-    fn gguf_config_checks_parallel() {
-        use crate::mode::ModelFiles as _;
-        #[derive(clap::Parser)]
-        struct P {
-            #[command(flatten)]
-            a: super::ServeArgs,
-        }
-        assert!(
-            std::env::var_os("GOLEM_ALLOW_PARALLEL").is_none(),
-            "unset GOLEM_ALLOW_PARALLEL"
-        );
-        let a = <P as clap::Parser>::parse_from(["serve"]).a;
-        let l = crate::config::Layers::none();
-        let e = super::Gguf
-            .config("m", "/m.gguf".as_ref(), &a, &l, 2, 0)
-            .unwrap_err();
-        assert!(e.to_string().contains("GOLEM_ALLOW_PARALLEL"), "{e}");
     }
 
     /// §9.4: `GOLEM_PORT` beats the file and the default; the flag beats it.
@@ -1057,7 +812,9 @@ mod tests {
         let e = super::start_model(&l, Mode::Gguf, named, None, true, (None, None));
         assert_eq!(
             e.err().unwrap().to_string(),
-            format!("{d} is an EXL3 model, which gguf mode cannot run")
+            format!(
+                "{d} is an EXL3 model, which gguf mode cannot run; set mode = \"exl3\" in golem.toml"
+            )
         );
         // A top-level `model` is skipped too.
         let top = format!("model = \"{d}\"\n{both}");

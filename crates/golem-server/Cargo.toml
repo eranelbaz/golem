@@ -22,6 +22,7 @@ golem-api = { path = "../golem-api" }
 golem-engine = { path = "../golem-engine" }
 golem-llama-sys = { path = "../golem-llama-sys" }
 golem-gguf = { path = "../golem-gguf" }
+golem-model = { path = "../golem-model" }
 golem-registry = { path = "../golem-registry" }
 serde = { workspace = true }
 serde_json = { workspace = true }

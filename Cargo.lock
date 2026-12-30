@@ -505,6 +505,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "golem-model"
+version = "0.1.0"
+dependencies = [
+ "golem-gguf",
+ "thiserror",
+]
+
+[[package]]
 name = "golem-placement"
 version = "0.1.0"
 dependencies = [
@@ -525,6 +533,7 @@ name = "golem-plan"
 version = "0.1.0"
 dependencies = [
  "golem-gguf",
+ "golem-model",
  "serde",
  "thiserror",
  "xtask",
@@ -553,6 +562,7 @@ dependencies = [
  "golem-engine",
  "golem-gguf",
  "golem-llama-sys",
+ "golem-model",
  "golem-registry",
  "golem-server",
  "golem-store",

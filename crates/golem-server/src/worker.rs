@@ -15,7 +15,8 @@ use golem_api::{ChatCompletionRequest, ErrorCode, ErrorEnvelope, MessageContent}
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
 use golem_engine::{
-    ChatTurn, EngineError, FinishReason, OutputParser, SamplingParams, SlotEvent, TurnOutcome,
+    ChatTurn, EngineError, FinishReason, OutputParser, ParityStep, SamplingParams, SlotEvent,
+    TurnOutcome,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
 
@@ -28,7 +29,7 @@ mod exl3;
 mod llama;
 
 use engine::{Engine, LoadedModel, Turn};
-pub use exl3::{Exl3Plan, Reserve, exl3_plan, spawn_exl3_worker};
+pub use exl3::{Exl3Card, Exl3Plan, Reserve, exl3_chunk, exl3_plan, spawn_exl3_worker};
 use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
@@ -45,6 +46,8 @@ pub struct Job {
     pub events: tokio::sync::mpsc::Sender<Event>,
     /// How reasoning-marker text is delivered.
     pub reasoning: ReasoningMode,
+    /// Gets every sample of the turn, once, before [`Event::Done`]. EXL3 only.
+    pub parity: Option<Sender<Vec<ParityStep>>>,
 }
 
 /// `--reasoning`: where text between the template's reasoning markers goes.
@@ -1231,6 +1234,7 @@ fn admit(
             max_tokens: req.max_tokens,
             stop,
             cancel: job.cancel.clone(),
+            parity: job.parity.clone(),
         })
     });
     let id = match admitted {
@@ -1663,6 +1667,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             events: tx,
             reasoning: ReasoningMode::Inline,
+            parity: None,
         };
         (job, rx)
     }

@@ -746,11 +746,13 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "lockable_ram", lambda: sys.maxsize)
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
-    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}, op = "load"):
-        return getattr(engine, op)("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib, device_cache_experts = 0,
-                                   vram_experts_frac = 1.0, vram_reserve = 2 * GIB, cache_types = "f16/f16",
-                                   prefill_ubatch = 2048, snapshot_ram = None, coresident = False, overcommit = False,
-                                   parallel = parallel, others = others, replicas = replicas)
+    def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}, op = "load",
+             device_cache_experts = 0, vram_experts_frac = 1.0, prefill_ubatch = 2048, **card):
+        return getattr(engine, op)("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib,
+                                   device_cache_experts = device_cache_experts, vram_experts_frac = vram_experts_frac,
+                                   vram_reserve = 2 * GIB, cache_types = "f16/f16",
+                                   prefill_ubatch = prefill_ubatch, snapshot_ram = None, coresident = False,
+                                   overcommit = False, parallel = parallel, others = others, replicas = replicas, **card)
     return made, config, load
 
 
@@ -769,8 +771,45 @@ def test_a_plan_sizes_the_model_without_loading_it(fake_fork):
     assert made["closed"] and engine.models == {} and "generator" not in made
 
 
-def test_plan_takes_what_load_takes():
-    assert inspect.signature(golem_exl3.Engine.plan) == inspect.signature(golem_exl3.Engine.load)
+def test_plan_takes_what_load_takes_and_another_card():
+    load, plan = (inspect.signature(f).parameters for f in (golem_exl3.Engine.load, golem_exl3.Engine.plan))
+    assert {name: p for name, p in plan.items() if name in load} == dict(load)
+    assert {name: p.default for name, p in plan.items() if name not in load} == dict(vram_total = None, vram_experts = None)
+
+
+def test_a_plan_for_another_card_ignores_the_desktop_but_not_other_instances(fake_fork, monkeypatch):
+    _, _, load = fake_fork
+    monkeypatch.setattr(golem_exl3, "card_memory", lambda *_: (CARD, 5 * GIB))
+    plan = lambda **card: load(golem_exl3.Engine(), 1, op = "plan", **card)
+    here, small = plan(), plan(vram_total = 16 * GIB)
+    assert (here["total"], here["others"]) == (CARD, 5 * GIB)
+    assert (small["total"], small["others"]) == (16 * GIB, 0)
+    assert small["per_layer"] < here["per_layer"]
+    assert plan(vram_total = 16 * GIB, others = (GIB, 0))["others"] == GIB
+    with pytest.raises(golem_exl3.Infeasible):
+        plan(vram_total = 0)
+
+
+def test_a_plan_caps_the_bytes_of_the_experts(fake_fork):
+    _, _, load = fake_fork
+    plan = lambda cap, **more: load(golem_exl3.Engine(), 1, op = "plan", vram_experts = cap, **more)
+    layer = GLM.layers * golem_exl3.slot_size(GLM)
+    assert plan(4 * GIB)["per_layer"] == 4 * GIB // layer
+    assert plan(4 * GIB, device_cache_experts = 20)["per_layer"] == 4 * GIB // layer     # as for GGUF, the cap wins
+    assert plan(4 * GIB, vram_experts_frac = 0.5)["per_layer"] == 4 * GIB // layer
+    assert plan(0) == plan(None)                                                       # as for GGUF, 0 is no cap
+    with pytest.raises(golem_exl3.Infeasible, match = "left for experts"):
+        plan(20 * GIB)
+    with pytest.raises(golem_exl3.Infeasible, match = "this model needs 7"):
+        plan(GIB)
+    assert golem_exl3.capped_room(16 * GIB, QWEN4, 20 * GIB) == 16 * GIB               # every expert fits below the cap
+
+
+def test_a_chunk_below_2048_plans_the_same_bytes(fake_fork):
+    _, _, load = fake_fork
+    plan = lambda chunk: load(golem_exl3.Engine(), op = "plan", prefill_ubatch = chunk)
+    assert plan(512) == plan(2048)
+    assert plan(4096)["work"] > plan(2048)["work"]
 
 
 def test_a_model_that_does_not_fit_is_infeasible(fake_fork):
@@ -858,10 +897,26 @@ def test_a_request_becomes_a_job_with_its_own_id(monkeypatch):
     assert (job["identifier"], job["max_new_tokens"], job["seed"]) == (3, 10, 11)       # what is left of ctx
     assert job["stop_conditions"] == [7, "x"] and job["filters"] == [grammar]
     assert (running.grammar, running.model, running.prompt_tokens, len(running.penalties)) == (grammar, "m", 90, 1)
+    assert job["min_new_tokens"] == 0 and running.steps is None
+    seen = []
+    monkeypatch.setattr(golem_exl3, "recorded", lambda sampler, skip, steps: seen.append((skip, steps)) or "recorded")
+    for rid, asked, skip in ((5, {}, []), (6, dict(ignore_eos = True), [7])):
+        engine.start({**request, "id": rid, "parity": True, **asked})
+        assert made[-1]["min_new_tokens"] == (10 if asked else 0)       # the fork samples no end token before that
+        assert made[-1]["sampler"] == "recorded" and seen[-1] == (skip, []) and engine.running.pop(rid).steps == []
     engine.models["m"].ctx = 90
     with pytest.raises(Overflow):
         engine.start({**request, "id": 4})
     assert list(engine.running) == [3]
+
+
+def test_only_a_request_that_asked_gets_its_steps():
+    ended = [dict(text(rid), eos = True, eos_reason = "max_new_tokens", new_tokens = 1) for rid in (0, 1)]
+    engine, out = running_engine(Generator(ended)), []
+    engine.running[0].steps = [(4, 2.5, 1.0)]
+    engine.advance(lambda **event: out.append(event))
+    ends = [event for event in out if event["event"] == "done"]
+    assert ends[0]["steps"] == [(4, 2.5, 1.0)] and "steps" not in ends[1]
 
 
 def test_an_unload_frees_the_model(monkeypatch):
@@ -941,6 +996,24 @@ def test_slots_and_the_whole_pool_fit_the_largest_expert():
 
 exl3_env = pytest.mark.skipif(os.environ.get("GOLEM_EXL3_TESTS") != "1",
                               reason = "set GOLEM_EXL3_TESTS=1 and run in the exl3 environment")
+
+
+@exl3_env
+def test_every_sample_is_recorded_with_its_two_largest_logits():
+    import torch
+    nan, steps = math.nan, []
+    sampler = golem_exl3.recorded(SimpleNamespace(forward = lambda logits: logits.argmax(-1)), [], steps)
+    for row in ([1.0, 7.5, 3.0], [-1.0, -5.0, -9.0], [5.0, 5.0, 3.0]):
+        assert sampler.forward(torch.tensor([[row]])).item() == steps[-1][0]
+    assert steps == [(1, 7.5, 3.0), (0, -1.0, -5.0), (0, 5.0, 5.0)]
+    skipping = SimpleNamespace(forward = lambda logits, **_: torch.tensor([[2]]))
+    logits = torch.tensor([[[1.0, 9.0, 3.0, nan]]])
+    golem_exl3.recorded(skipping, [1], steps).forward(logits)
+    assert steps[-1] == (2, 3.0, 1.0) and logits[0, 0, 1] == 9
+    skipping = SimpleNamespace(forward = lambda logits, **_: torch.tensor([[2]]))
+    golem_exl3.recorded(skipping, [], steps).forward(torch.full((1, 1, 4), nan), logit_mask = None)
+    assert steps[-1] == (2, None, None)
+    json.loads(json.dumps(steps), parse_constant = pytest.fail)     # golem's end reads no NaN or Infinity
 
 
 def stream_over(paths, lost = ()):

@@ -107,6 +107,7 @@ fn send(
         cancel: cancel.clone(),
         events,
         reasoning: ReasoningMode::Inline,
+        parity: None,
     };
     assert!(w.jobs.send(job).is_ok());
     (cancel, rx)

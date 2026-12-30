@@ -15,8 +15,8 @@ use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
 use golem_engine::verify::verify_shards;
 use golem_engine::{
-    ChatTemplates, EngineError, FinishReason, OutputParser, Rendered, SlotEvent, TurnOutcome,
-    TurnRequest,
+    ChatTemplates, EngineError, FinishReason, OutputParser, ParityStep, Rendered, SlotEvent,
+    TurnOutcome, TurnRequest,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
 use golem_store::{ReplicaRegistry, load_manifest};
@@ -38,16 +38,6 @@ const POLL: Duration = Duration::from_millis(100);
 /// broken. Repeats of one prompt count once: clients retry.
 const MEMORY_FAILURES: usize = 3;
 
-/// Templates llama.cpp's jinja can run, for folders whose own it cannot. GLM's
-/// needs a filter it lacks, which breaks tool calls; GLM's and Qwen4's here
-/// are those their GGUF files carry. Qwen4's folder has a Python encoder
-/// instead, which renders the same prompts. DeepSeek-V4.1's folder template
-/// uses `**`; the one here is release 1214's, as the EXL3 weights.
-const GLM: &str = include_str!("../../../golem-engine/tests/fixtures/glm-5.3-flash.jinja");
-const QWEN4: &str = include_str!("../../../golem-engine/tests/fixtures/qwen4-35b-a3b.jinja");
-const DEEPSEEK41: &str =
-    include_str!("../../../golem-engine/tests/fixtures/deepseek-v4.1-flash-1214.jinja");
-
 fn template(dir: &Path) -> Result<String, String> {
     let json = |name: &str| {
         std::fs::read(dir.join(name))
@@ -55,11 +45,12 @@ fn template(dir: &Path) -> Result<String, String> {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_default()
     };
-    match json("config.json")["model_type"].as_str() {
-        Some("glm5_next") => return Ok(GLM.into()),
-        Some("qwen4_moe") => return Ok(QWEN4.into()),
-        Some("deepseek_v41") => return Ok(DEEPSEEK41.into()),
-        _ => {}
+    if let Some(src) = json("config.json")["model_type"]
+        .as_str()
+        .and_then(golem_model::by_exl3_type)
+        .and_then(|m| m.exl3_template())
+    {
+        return Ok(src.into());
     }
     let path = dir.join("chat_template.jinja");
     let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -155,6 +146,10 @@ enum Reply {
         completion_tokens: u32,
         stop_index: Option<u32>,
         tiers: Option<Tiers>,
+        /// Only for a request with `parity`: token, largest and second largest
+        /// logit of each sample; `None` for a logit that is not finite.
+        #[serde(default)]
+        steps: Vec<(i32, Option<f32>, Option<f32>)>,
     },
     Overflow {
         id: usize,
@@ -308,18 +303,21 @@ impl Link {
     }
 }
 
+/// Tokens of a prompt the engine processes at once. It always works in chunks,
+/// so `prefill_stream` does not matter.
+pub fn exl3_chunk(cfg: &EngineConfig) -> u32 {
+    match cfg.prefill_ubatch {
+        0 => 2048,
+        n => n,
+    }
+}
+
 fn load_message(
     cfg: &EngineConfig,
     name: &str,
     others: (u64, u64),
     coresident: bool,
 ) -> Result<Value, EngineError> {
-    // The prompt chunk of the GGUF engine (`Session`'s `n_ubatch`).
-    let chunk = match (cfg.prefill_stream, cfg.prefill_ubatch) {
-        (false, _) => cfg.batch_tokens,
-        (true, 0) => 2048,
-        (true, n) => n,
-    };
     Ok(json!({
         "op": "load",
         "model": name,
@@ -331,7 +329,7 @@ fn load_message(
         "vram_experts_frac": cfg.vram_experts_frac,
         "vram_reserve": cfg.vram_reserve_bytes,
         "cache_types": format!("{}/{}", cfg.cache_type_k, cfg.cache_type_v),
-        "prefill_ubatch": chunk,
+        "prefill_ubatch": exl3_chunk(cfg),
         "snapshot_ram": cfg.snapshot_ram_bytes,
         "parallel": cfg.parallel,
         "coresident": coresident,
@@ -353,12 +351,22 @@ fn check_coresident<'a>(
     Ok(())
 }
 
+/// What [`exl3_plan`] assumes instead of this machine's card, in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Exl3Card {
+    /// Size of a card that only Golem instances use.
+    pub vram_total: Option<u64>,
+    /// The most VRAM the experts may take.
+    pub vram_experts: Option<u64>,
+}
+
 /// What a load of `cfg` would use, asked of the engine behind `link`; loads
 /// no weights. `others` is what other instances have planned.
 pub fn exl3_plan(
     cfg: &EngineConfig,
     others: (u64, u64),
     coresident: bool,
+    card: Exl3Card,
     link: UnixStream,
 ) -> Result<Exl3Plan, EngineError> {
     let mut link = Link::new(link, Arc::new(HealthState::new()))
@@ -375,6 +383,14 @@ pub fn exl3_plan(
     check_coresident(coresident, std::iter::once(cfg))?;
     let mut message = load_message(cfg, "", others, coresident)?;
     message["op"] = "plan".into();
+    for (key, bytes) in [
+        ("vram_total", card.vram_total),
+        ("vram_experts", card.vram_experts),
+    ] {
+        if let Some(b) = bytes {
+            message[key] = b.into();
+        }
+    }
     link.send(&message)?;
     match link.wait()? {
         Reply::Planned(plan) => Ok(plan),
@@ -462,6 +478,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             name: name.clone(),
             chat,
             n_predict: cfg.n_predict,
+            ignore_eos: cfg.ignore_eos,
             locked,
             all_locked: self.locked.clone(),
             experts: self.experts.clone(),
@@ -510,6 +527,7 @@ struct Running {
     prompt: String,
     /// It has sent text.
     spoke: bool,
+    parity: Option<std::sync::mpsc::Sender<Vec<ParityStep>>>,
 }
 
 /// A model of the Python engine. A slot's index is its request's `id`.
@@ -518,6 +536,7 @@ struct Exl3Model {
     name: String,
     chat: ChatTemplates,
     n_predict: u32,
+    ignore_eos: bool,
     /// Bytes of the expert pool and the saved K/V pages.
     locked: u64,
     all_locked: Rc<Cell<u64>>,
@@ -551,7 +570,7 @@ impl LoadedModel for Exl3Model {
             .ok_or_else(|| EngineError::Exl3("no free slot".into()))?;
         let tools = turn.rendered.tool_grammar()?;
         let s = &turn.sampling;
-        let request = json!({
+        let mut request = json!({
             "op": "generate",
             "id": id,
             "model": self.name,
@@ -571,6 +590,14 @@ impl LoadedModel for Exl3Model {
                 "prefix": t.prefix,
             })),
         });
+        for (key, on) in [
+            ("ignore_eos", self.ignore_eos),
+            ("parity", turn.parity.is_some()),
+        ] {
+            if on {
+                request[key] = true.into();
+            }
+        }
         // A lost engine is not the request's fault: `step` reports it.
         let _ = self.link.borrow_mut().send(&request);
         self.parsers[id] = turn.parsed.then_some(turn.rendered.parser);
@@ -579,6 +606,7 @@ impl LoadedModel for Exl3Model {
             cancel_sent: false,
             prompt: turn.rendered.prompt,
             spoke: false,
+            parity: turn.parity,
         });
         Ok(id)
     }
@@ -633,8 +661,23 @@ impl LoadedModel for Exl3Model {
                 completion_tokens,
                 stop_index,
                 tiers,
+                steps,
                 ..
             } => {
+                if let Some(parity) = &turn.parity {
+                    let logit = |l: Option<f32>| l.unwrap_or(f32::NEG_INFINITY);
+                    let steps = (0..).zip(steps).map(|(position, (token, top1, top2))| {
+                        let (top1, top2) = (logit(top1), logit(top2));
+                        ParityStep {
+                            position,
+                            token,
+                            top1,
+                            top2,
+                        }
+                    });
+                    // Before `Done`, which says they are there.
+                    let _ = parity.send(steps.collect());
+                }
                 self.tiers = tiers;
                 if let Some(e) = tiers.and_then(|t| t.experts) {
                     let waited = e.needed.saturating_sub(e.vram_hits + e.ram_hits);
@@ -957,6 +1000,7 @@ pub(super) mod tests {
                 cancel: cancel.clone(),
                 events,
                 reasoning: ReasoningMode::Separate,
+                parity: None,
             })
             .unwrap();
         (cancel, rx)
@@ -1052,16 +1096,69 @@ pub(super) mod tests {
         stop(w);
         let seen = t.join().unwrap();
         assert_eq!(ops(&seen), ["load a", "generate a"]);
-        // Without `prefill_stream` the chunk is GGUF's batch size.
         assert_eq!(
             (&seen[0]["ctx"], &seen[0]["prefill_ubatch"]),
-            (&json!(4096), &json!(512))
+            (&json!(4096), &json!(2048))
         );
         assert!(seen[1]["prompt"].as_str().unwrap().contains("weather?"));
         assert_eq!(
             (&seen[1]["max_tokens"], &seen[1]["seed"]),
             (&json!(64), &Value::Null)
         );
+    }
+
+    #[test]
+    fn the_chunk_is_prefill_ubatch_with_and_without_streaming() {
+        for prefill_stream in [false, true] {
+            for (prefill_ubatch, chunk) in [(0, 2048), (1024, 1024)] {
+                let config = EngineConfig {
+                    prefill_stream,
+                    prefill_ubatch,
+                    ..model("a").1
+                };
+                let m = load_message(&config, "", (0, 0), false).unwrap();
+                assert_eq!(m["prefill_ubatch"], chunk, "{prefill_stream}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_turn_that_asks_gets_steps_and_no_end_token() {
+        let (link, t) = engine(|m| {
+            let mut r = usual(m);
+            if m["parity"] == true {
+                r.last_mut().unwrap()["steps"] = json!([[7, 2.5, 1.25], [-3, 0.5, null]]);
+            }
+            r
+        });
+        let (name, mut config) = model("a");
+        config.ignore_eos = true;
+        let w = start(vec![(name, config)], link);
+        let (tx, steps) = std::sync::mpsc::channel();
+        let (events, rx) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
+        assert!(w.submit(Job {
+            req: serde_json::from_value(ask("a")).unwrap(),
+            cancel: Arc::default(),
+            events,
+            reasoning: ReasoningMode::Inline,
+            parity: Some(tx),
+        }));
+        assert!(matches!(collect(rx).3, Some(Event::Done(_))));
+        let got: Vec<_> = steps
+            .try_recv()
+            .unwrap()
+            .iter()
+            .map(|s| (s.position, s.token, s.top1, s.top2))
+            .collect();
+        assert_eq!(got, [(0, 7, 2.5, 1.25), (1, -3, 0.5, f32::NEG_INFINITY)]);
+        finished(&w, ask("a"));
+        stop(w);
+        let seen = t.join().unwrap();
+        assert_eq!(
+            (&seen[1]["parity"], &seen[1]["ignore_eos"]),
+            (&json!(true), &json!(true))
+        );
+        assert!(seen[2].get("parity").is_none());
     }
 
     fn planned() -> Value {
@@ -1074,14 +1171,23 @@ pub(super) mod tests {
     fn a_plan_sends_the_load_settings_and_reads_the_sizes() {
         let (link, t) = engine(|_| vec![planned()]);
         let (_, config) = model("a");
-        let plan = exl3_plan(&config, (5, 6), true, link).unwrap();
+        let plan = exl3_plan(&config, (5, 6), true, Exl3Card::default(), link).unwrap();
         let mut want = planned();
         want.as_object_mut().unwrap().remove("event");
         assert_eq!(serde_json::to_value(&plan).unwrap(), want);
         let seen = t.join().unwrap();
         let mut load = load_message(&config, "", (5, 6), true).unwrap();
         load["op"] = "plan".into();
-        assert_eq!(seen, [load]);
+        assert_eq!(seen, [load.clone()]);
+        let (link, t) = engine(|_| vec![planned()]);
+        let card = Exl3Card {
+            vram_total: Some(16),
+            vram_experts: Some(4),
+        };
+        exl3_plan(&config, (5, 6), true, card, link).unwrap();
+        load["vram_total"] = 16.into();
+        load["vram_experts"] = 4.into();
+        assert_eq!(t.join().unwrap(), [load]);
     }
 
     #[test]
@@ -1089,7 +1195,7 @@ pub(super) mod tests {
         let (link, t) = engine(|_| vec![planned()]);
         let (_, mut config) = model("a");
         config.ram_experts_gib = 40;
-        let e = exl3_plan(&config, (0, 0), true, link).unwrap_err();
+        let e = exl3_plan(&config, (0, 0), true, Exl3Card::default(), link).unwrap_err();
         assert!(e.to_string().contains("coresident"), "{e}");
         assert!(t.join().unwrap().is_empty());
     }
@@ -1098,7 +1204,7 @@ pub(super) mod tests {
     fn only_an_infeasible_plan_reads_as_not_fitting() {
         for (kind, infeasible) in [("infeasible", true), ("request", false), ("fatal", false)] {
             let (link, t) = engine(move |_| error("no", kind));
-            let e = exl3_plan(&model("a").1, (0, 0), false, link).unwrap_err();
+            let e = exl3_plan(&model("a").1, (0, 0), false, Exl3Card::default(), link).unwrap_err();
             assert_eq!(
                 matches!(e, EngineError::Exl3Infeasible(_)),
                 infeasible,
@@ -1119,6 +1225,7 @@ pub(super) mod tests {
             cancel: Arc::default(),
             events,
             reasoning: ReasoningMode::Inline,
+            parity: None,
         }));
         std::thread::sleep(Duration::from_millis(200));
         while let Ok(e) = rx.try_recv() {
@@ -1851,6 +1958,8 @@ pub(super) mod tests {
 
     #[test]
     fn deepseek_v41_gets_a_template_that_parses() {
+        const DEEPSEEK41: &str =
+            include_str!("../../../golem-engine/tests/fixtures/deepseek-v4.1-flash-1214.jinja");
         let (_, config) = folder(
             "ds41",
             json!({"model_type": "deepseek_v41"}),

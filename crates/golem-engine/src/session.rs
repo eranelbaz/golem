@@ -237,7 +237,7 @@ pub(crate) fn load_with_hooks(
     params.n_seq_max = config.parallel.max(1);
     params.kv_unified = false;
     // llama defaults to a ctx-sized SWA cache; the plan prices
-    // pad256(n_swa + ubatch) rows (dsv41_state_terms), and the engine only
+    // pad256(n_swa + ubatch) rows (golem-model's deepseek41.rs), and the engine only
     // drops whole sequences, never rolls back inside the window. Target,
     // DeepSeek-V4.1 q8_0 at ctx 262144: 40 × 262144 × 544 B = 5.3 GiB full
     // vs 40 × 2304 × 544 B = 50 MB windowed.
