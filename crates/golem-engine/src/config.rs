@@ -161,7 +161,8 @@ pub struct EngineConfig {
     /// fit both the stream slabs and a K ≥ top-k (a warning, never an error).
     pub prefill_stream: bool,
     /// Streamed prefill ubatch (`--prefill-ubatch`); `n_ubatch` of the
-    /// context when `prefill_stream` is on. 0 = 2048 (the §7.6 default).
+    /// context when `prefill_stream` is on. In exl3 mode the prompt chunk,
+    /// with or without `prefill_stream`. 0 = 2048 (the §7.6 default).
     pub prefill_ubatch: u32,
     /// Minimum prompt-tail length that still streams (`--prefill-stream-min`):
     /// below it the chunk takes the per-token path (streaming a whole-plane

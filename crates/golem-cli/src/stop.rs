@@ -22,8 +22,9 @@ pub struct StopArgs {
 /// Grace between SIGTERM and SIGKILL for instances without a socket.
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// `run` grace after SIGTERM: teardown (munlock + unregister of the pool,
-/// snapshot arena, staging ring) is short, but a SIGTERM during model load is
-/// honoured only after it, so the bound covers the load, not the teardown.
+/// snapshot arena, staging ring) is short, but in gguf mode a SIGTERM during
+/// model load is honoured only after it, so the bound covers the load, not the
+/// teardown.
 const TEARDOWN: Duration = Duration::from_secs(60);
 /// Exit wait after a socket stop: 30 s drain + 60 s worker join + teardown
 /// + 30 s margin.

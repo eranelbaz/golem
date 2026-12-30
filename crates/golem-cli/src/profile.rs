@@ -24,7 +24,7 @@ pub struct FingerprintInput {
     pub gpu: Vec<String>,
     /// Per shard: file name, size, mtime (Unix seconds).
     pub model_shards: Vec<(String, u64, u64)>,
-    /// `CARGO_PKG_VERSION` + vendor pin hash, and the EXL3 fork's for a folder.
+    /// `CARGO_PKG_VERSION` and the engine's pin.
     pub engine: String,
 }
 
@@ -39,9 +39,17 @@ pub fn fingerprint_of(i: &FingerprintInput) -> Result<Fingerprint, serde_json::E
     ))
 }
 
-/// Fingerprint of this machine + `model` + this build.
-pub fn fingerprint(model: &Path) -> Result<Fingerprint, Box<dyn Error>> {
-    Ok(fingerprint_of(&probe(model)?)?)
+/// Fingerprint of this machine + a model's weight files + this build, `pin`
+/// being the engine's part of it.
+pub fn fingerprint(weights: &[PathBuf], pin: &str) -> Result<Fingerprint, Box<dyn Error>> {
+    Ok(fingerprint_of(&probe(weights, pin)?)?)
+}
+
+/// The content hash a vendoring lock file pins.
+pub fn content_sha(lock: &'static str) -> &'static str {
+    lock.lines()
+        .find_map(|l| l.strip_prefix("content_sha256 = "))
+        .unwrap_or("unknown")
 }
 
 fn read(p: impl AsRef<Path>) -> String {
@@ -50,19 +58,12 @@ fn read(p: impl AsRef<Path>) -> String {
         .unwrap_or_default()
 }
 
-/// The `*.safetensors` of an EXL3 folder.
-pub fn safetensors(dir: &Path) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-        .filter_map(|e| Some((e.path(), std::fs::metadata(e.path()).ok()?)))
-}
-
-fn folder_stamps(dir: &Path) -> std::io::Result<Vec<(String, u64, u64)>> {
-    let mut out = safetensors(dir)
-        .map(|(p, m)| {
+/// Per file: name, size and mtime (Unix seconds).
+fn stamps(files: &[PathBuf]) -> std::io::Result<Vec<(String, u64, u64)>> {
+    files
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p)?;
             let mtime = m
                 .modified()?
                 .duration_since(std::time::UNIX_EPOCH)
@@ -73,13 +74,11 @@ fn folder_stamps(dir: &Path) -> std::io::Result<Vec<(String, u64, u64)>> {
                 .unwrap_or_default();
             Ok((name, m.len(), mtime))
         })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    out.sort();
-    Ok(out)
+        .collect()
 }
 
-/// Reads the fingerprint inputs from sysfs, the model shards and the build.
-pub fn probe(model: &Path) -> Result<FingerprintInput, Box<dyn Error>> {
+/// Reads the fingerprint inputs from sysfs, the weight files and the build.
+pub fn probe(weights: &[PathBuf], pin: &str) -> Result<FingerprintInput, Box<dyn Error>> {
     let sys = sysinfo::System::new_all();
     let phys = sys.physical_core_count().unwrap_or(0);
     let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
@@ -128,25 +127,11 @@ pub fn probe(model: &Path) -> Result<FingerprintInput, Box<dyn Error>> {
             ));
         }
     }
-    const VENDOR_SHA: &str = include_str!("../../../vendor/VENDOR_SHA");
-    const EXL3_LOCK: &str = include_str!("../../../engine/exllamav3.lock");
-    let sha = |lock: &'static str| {
-        lock.lines()
-            .find_map(|l| l.strip_prefix("content_sha256 = "))
-            .unwrap_or("unknown")
-    };
-    let mut engine = format!("{} pin={}", env!("CARGO_PKG_VERSION"), sha(VENDOR_SHA));
-    let model_shards = if model.is_dir() {
-        engine = format!("{engine} exl3={}", sha(EXL3_LOCK));
-        folder_stamps(model)?
-    } else {
-        golem_gguf::shard_stamps(model)?
-    };
     Ok(FingerprintInput {
         cpu,
         gpu,
-        model_shards,
-        engine,
+        model_shards: stamps(weights)?,
+        engine: format!("{} {pin}", env!("CARGO_PKG_VERSION")),
     })
 }
 

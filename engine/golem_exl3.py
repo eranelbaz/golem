@@ -6,6 +6,7 @@ import contextlib
 import gc
 import glob
 import json
+import math
 import os
 import re
 import resource
@@ -177,11 +178,27 @@ def slot_size(weights):
     return (weights.largest + 511) // 256 * 256
 
 
+def least_experts(weights):
+    """The fork's minimum per layer: one layer of experts, over all layers"""
+    return min(weights.count, -(-weights.count // weights.layers))
+
+
+def capped_room(room, weights, cap):
+    """The part of `room` that `golem plan --vram-experts-gib` leaves. As for GGUF, a cap that does not fit is an error"""
+    layer = weights.layers * slot_size(weights)
+    if min(cap, weights.count * layer) > room:
+        raise Infeasible(f"--vram-experts-gib {cap / GIB:g} is more than the {max(0, room) / GIB:.2f} GiB left for experts")
+    if cap // layer < least_experts(weights):
+        raise Infeasible(f"--vram-experts-gib {cap / GIB:g} holds {cap // layer} experts per layer, "
+                         f"this model needs {least_experts(weights)}")
+    return min(cap, room)
+
+
 def experts_per_layer(room, weights, wanted, frac):
     """(device_cache_experts to run with, why it is not the wanted number)"""
     size = weights.layers * slot_size(weights)
     fits = max(0, min(weights.count, room // size))
-    least = min(weights.count, -(-weights.count // weights.layers))     # the fork's minimum, over all layers
+    least = least_experts(weights)
     share = fits if wanted else max(0, min(weights.count, int(room * frac) // size))
     if share < least:
         raise Infeasible(f"at most {share} experts per layer fit in the free VRAM less vram_reserve_gib, "
@@ -210,7 +227,7 @@ def least_pool(weights):
 
 def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
     """(expert pool, saved state, notes) in bytes, by golem's rules for GGUF: `fit_ram`, `suggest_pool_gib` and
-    `preflight_mlock` in golem-cli's run.rs. `experts` is 0 for a model that is on the card whole"""
+    `preflight_mlock` in golem-cli's engine/gguf/config.rs. `experts` is 0 for a model that is on the card whole"""
     snapshots = max(2 * GIB, 2 * state) if snapshot_ram is None else snapshot_ram
     if 0 < snapshots < state:
         raise Infeasible(f"snapshot_ram_gib is below one full conversation per parallel request ({state / GIB:.2f} GiB); "
@@ -282,6 +299,22 @@ def add_engram(stc, extra):
             stc.tensor_file_map[key] = filename
             stc.file_headers[filename] = extra.file_headers[filename]
             stc.handles[filename] = None
+
+
+def recorded(sampler, skip, steps):
+    """`sampler`, which now adds (token, largest logit, second largest) to `steps` with every sample. As for GGUF, the
+    tokens in `skip` and NaN never rank; a logit that is not finite is None, which JSON can hold"""
+    sample = sampler.forward
+
+    def forward(logits, *args, **kwargs):
+        token = sample(logits, *args, **kwargs)     # it masks the padding behind the vocabulary, in place
+        ranked = logits.float().flatten().nan_to_num(nan = -math.inf, posinf = math.inf, neginf = -math.inf)
+        ranked[skip] = -math.inf
+        steps.append((token.item(), *(v if math.isfinite(v) else None for v in ranked.topk(2).values.tolist())))
+        return token
+
+    sampler.forward = forward
+    return sampler
 
 
 def finish(result, stop):
@@ -562,6 +595,7 @@ class Running:
     penalties: list
     grammar: object
     model: str = None
+    steps: list = None              # of `recorded`, for a request with `parity`
 
 
 class Engine:
@@ -610,10 +644,13 @@ class Engine:
                     ram = HOST + sum(loaded.ram for loaded in self.models.values()))
 
     def plan(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas):
-        """What `load` would use, in bytes; loads no weights"""
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+             vram_total = None, vram_experts = None):
+        """What `load` would use, in bytes; loads no weights. `vram_total`: on a card of that size, which only other golem
+        instances use. `vram_experts`: with at most that much for experts, instead of the settings for it"""
         s = self.size(path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas)
+                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+                      vram_total, vram_experts)
         s.config.stc.close()
         weights = s.weights
         return dict(total = s.total, others = s.others, reserve = s.reserve, driver = DRIVER,
@@ -624,7 +661,8 @@ class Engine:
                     host = HOST, notes = s.notes)
 
     def size(self, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas):
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+             vram_total = None, vram_experts = None):
         """What a load of this model takes, without its weights"""
         import torch
         from exllamav3 import Cache, Config, Model
@@ -651,6 +689,8 @@ class Engine:
 
         place = torch.cuda.get_device_properties(0)
         total, used = card_memory(place.pci_domain_id, place.pci_bus_id, place.pci_device_id)
+        if vram_total is not None:
+            total, used = vram_total, 0
         others, free = left_by_others(used, kilobytes("/proc/meminfo", "MemAvailable"),
                                       kilobytes("/proc/meminfo", "MemTotal"), others)
         reserve = default_reserve(total) if vram_reserve is None else vram_reserve
@@ -658,6 +698,8 @@ class Engine:
         notes = []
         per_layer = weights.count
         if weights.count:
+            if vram_experts:
+                room, device_cache_experts, vram_experts_frac = capped_room(room, weights, vram_experts), 0, 1.0
             per_layer, why = experts_per_layer(room, weights, device_cache_experts, vram_experts_frac)
             if why:
                 notes.append(f"device_cache_experts {device_cache_experts} -> {per_layer}: {why}")
@@ -742,16 +784,22 @@ class Engine:
             rep_sustain_range = PENALTY_TOKENS,
             temp_last = True)                           # the order golem's GGUF sampler uses
         penalties = [step for step in sampler.steps if isinstance(step, SS_PresFreqP)]
+        ignore_eos, steps = request.get("ignore_eos", False), [] if request.get("parity") else None
+        if steps is not None:
+            sampler = recorded(sampler, loaded.eos if ignore_eos else [], steps)
+        max_new_tokens = min(request["max_tokens"], loaded.ctx - prompt_tokens)
         job = Job(
             input_ids = ids,
-            max_new_tokens = min(request["max_tokens"], loaded.ctx - prompt_tokens),
+            max_new_tokens = max_new_tokens,
+            min_new_tokens = max_new_tokens if ignore_eos else 0,       # the fork samples no end token before that
             seed = request["seed"],
             stop_conditions = [*loaded.eos, *filter(None, stop)],
             decode_special_tokens = True,
             filters = [] if grammar is None else [grammar],
             sampler = sampler,
             identifier = request["id"])
-        self.enqueue(generator, request["id"], Running(job, stop, prompt_tokens, penalties, grammar, request["model"]))
+        self.enqueue(generator, request["id"],
+                     Running(job, stop, prompt_tokens, penalties, grammar, request["model"], steps))
 
     def enqueue(self, generator, rid, running):
         self.generator = generator
@@ -835,8 +883,10 @@ class Engine:
 
     def done(self, rid, how, tokens, index):
         running = self.running.pop(rid)
-        tiers = dict(tiers = self.tiers(running.model)) if running.model else {}
-        return dict(tiers, event = "done", id = rid, finish = how, prompt_tokens = running.prompt_tokens,
+        extra = dict(tiers = self.tiers(running.model)) if running.model else {}
+        if running.steps is not None:
+            extra["steps"] = running.steps
+        return dict(extra, event = "done", id = rid, finish = how, prompt_tokens = running.prompt_tokens,
                     completion_tokens = tokens, stop_index = index)
 
     def withdraw(self, rid, emit):

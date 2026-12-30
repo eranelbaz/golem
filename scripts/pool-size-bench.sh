@@ -39,7 +39,7 @@ fi
   echo "host=$(hostname) date=$(date -Is) memlock=$(ulimit -l) avail_kib_before=$(awk '/MemAvailable/{print $2}' /proc/meminfo)"
 } > "$LEG/meta.txt"
 
-# Preflight mirrors run.rs: refuse pool > 75% of available; 63 GiB needs available >= 84 GiB.
+# Preflight mirrors golem-cli's engine/gguf/config.rs: refuse pool > 75% of available; 63 GiB needs available >= 84 GiB.
 AVAIL_GIB=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
 NEED_GIB=$(( (GIB * 4 + 2) / 3 ))
 if (( GIB * 4 > AVAIL_GIB * 3 )); then

@@ -280,6 +280,7 @@ pub(crate) async fn submit(
         cancel,
         events: tx,
         reasoning,
+        parity: None,
     };
     // Idle time is no stall.
     if !st.health.pending() {

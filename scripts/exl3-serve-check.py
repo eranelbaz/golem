@@ -415,7 +415,7 @@ def main():
         passed()
         say("== two requests at once")
         os.environ["GOLEM_ALLOW_PARALLEL"] = "1"
-        for chunk, setting in ((1024, "prefill_stream = true"), (256, "")):     # half of 2,048, and of the default 512
+        for chunk, setting in ((1024, ""), (256, "prefill_ubatch = 512")):     # half of the default 2,048, and of 512
             with Golem(program, float(reserve), log, {"glm": glm},
                        f"ctx = 32768\nram_experts_gib = 40\nparallel = 2\n{setting}", runtime = 7200) as golem:
                 for run in ("cold", "warm"):                # another first line, so no page is reused

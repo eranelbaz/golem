@@ -139,7 +139,7 @@ GLM-5.3-Flash (`glm5next`) is a **hybrid**:
 
 Every "MLA" reference below means the 11 sparse-attention layers only.
 
-**DeepSeek-V4.1-Flash (`deepseek41`).** A second supported architecture: 40 blocks, n_embd 5120, 64 heads MLA (kv 512, q_lora 1280), 384 routed experts top-6 + 1 shared (expert FFN 2304, sqrt-softplus gating), SWA 128 with per-layer compressed attention plus a 32-head indexer (top_k 512), 4-way hyper-connections, and an engram table (`per_layer_token_embd`, ≈ 126 GiB) read lazily from disk and never placed in VRAM. Its KV is priced per cache by `golem-plan` (`dsv41_state_terms`): raw SWA rows `pad256(n_swa + n_ubatch)` plus compressed rows `n_ctx / ratio` per layer; target at q8_0 ≈ 1,700 B/token. Expert planes mix quant types; the stream slabs carry one stride of slack for HIP's 512-element row padding (expert ne0 2304 → 2560). P5 prediction nodes mirror its router (sqrt-softplus + `exp_probs_b`). The `ws` compute-buffer fit is fitted on GLM only; snapshot restore diverges on hybrids at this pin, so serve with snapshots off.
+**DeepSeek-V4.1-Flash (`deepseek41`).** A second supported architecture: 40 blocks, n_embd 5120, 64 heads MLA (kv 512, q_lora 1280), 384 routed experts top-6 + 1 shared (expert FFN 2304, sqrt-softplus gating), SWA 128 with per-layer compressed attention plus a 32-head indexer (top_k 512), 4-way hyper-connections, and an engram table (`per_layer_token_embd`, ≈ 126 GiB) read lazily from disk and never placed in VRAM. Its KV is priced per cache by `golem-model` (`DeepSeek41::state`): raw SWA rows `pad256(n_swa + n_ubatch)` plus compressed rows `n_ctx / ratio` per layer; target at q8_0 ≈ 1,700 B/token. Expert planes mix quant types; the stream slabs carry one stride of slack for HIP's 512-element row padding (expert ne0 2304 → 2560). P5 prediction nodes mirror its router (sqrt-softplus + `exp_probs_b`). The `ws` compute-buffer fit is fitted on GLM only; snapshot restore diverges on hybrids at this pin, so serve with snapshots off.
 
 ---
 
@@ -402,7 +402,7 @@ One dedicated decode thread (HIP kernels own the GPU). The **CPU backend threadp
 4. Advance the step counter. Scores need no per-step tick (§6.2 decays on read), and accesses were already booked by the `routing` hook during `llama_decode`.
 5. Loop; preempt on stop/preemption signals from the async side (slot cancel = sequence removal, or restore from the last snapshot; recurrent state cannot be partially rewound). Preemption mid-`llama_decode` uses `llama_set_abort_callback`.
 
-Prefill and decode are the same loop; a long prompt is processed as chunked prefill batches (chunk = 512 tokens default) so a cold joiner doesn't starve generating slots beyond one chunk. Per §2.4, a naive 512-token ubatch copies nearly the whole expert set over PCIe, and per-token prefill repeats transfers for every token. Chunks above the §7.6 streaming threshold go through layer streaming at `n_ubatch` up to 2048. Below the threshold, the per-token cap `max(1, K/top_k)` stays.
+Prefill and decode are the same loop; a long prompt is processed as chunked prefill batches (chunk = 512 tokens default; in exl3 mode always `prefill_ubatch`, default 2048, with or without `prefill_stream`) so a cold joiner doesn't starve generating slots beyond one chunk. Per §2.4, a naive 512-token ubatch copies nearly the whole expert set over PCIe, and per-token prefill repeats transfers for every token. Chunks above the §7.6 streaming threshold go through layer streaming at `n_ubatch` up to 2048. Below the threshold, the per-token cap `max(1, K/top_k)` stays.
 
 
 ### 7.3 Chat template and reasoning content
@@ -544,12 +544,12 @@ Binds `127.0.0.1` by default (port: auto-select, recorded in the registry; `--ho
 
 | Command | Behavior (pinned) |
 |---------|-------------------|
-| `golem run [model]` | If a compatible instance (§9.4 config hash) is running, attach an interactive chat client (stdin REPL over the HTTP API, streaming). Otherwise load the model **in-process, in the foreground**, and run the REPL directly over the engine. Exit (EOF / Ctrl-C) unloads and exits: no daemon is left holding the GPU and locked RAM. `--keep` instead starts a detached `serve` and attaches to it. Flags map onto instance config. Ctrl-C mid-reply cancels that turn and keeps the REPL; Ctrl-C at the prompt, SIGTERM, or a signal during `--prompt` exits `128 + signal` (130 / 143) with `golem: interrupted` and no error envelope; a second signal before the first is handled kills the process |
+| `golem run [model]` | If a compatible instance (§9.4 config hash) is running, attach an interactive chat client (stdin REPL over the HTTP API, streaming). Otherwise load the model **in-process, in the foreground**, and run the REPL directly over the engine. Exit (EOF / Ctrl-C) unloads and exits: no daemon is left holding the GPU and locked RAM. `--keep` instead starts a detached `serve` and attaches to it. Flags map onto instance config. Ctrl-C mid-reply cancels that turn and keeps the REPL; Ctrl-C at the prompt, SIGTERM, or a signal during `--prompt` exits `128 + signal` (130 / 143) with `golem: interrupted` and no error envelope; a second signal before the first is handled kills the process. A closed stdout cancels the turn, unloads and exits `128 + SIGPIPE` (141), also without an envelope. `mode` picks the engine (§13.1); a model of the other kind is an error. `--parity-dump` writes the same format in both modes; an EXL3 folder is identified by its `.safetensors` files in name order, hashed as one, and its `backend` is always `hip`. In exl3 mode `--nll-tokens`, `--nll-out` and every setting `serve` refuses are refused by name |
 | `golem serve [model]` | Foreground instance (§8.5). `--detach` supported (`--load-timeout`, default 600 s: the parent kills the instance and reaps its entry if it is not serving by then). Serves the start model plus any `[models.<name>]` tables (§8.1). `--no-warm-start` neither restores nor saves warm-start scores (§11) |
 | `golem list` | Default: running instances from the registry (id, model, kind, health, device-cache hit % as `TIER%`, `degraded` flag; `serve` health comes live over the control socket), plus `golem` processes with no entry as `unregistered`. `--models`: manifests under `$GOLEM_DATA_DIR` (name, quant, size, replicas). Both, never conflated |
 | `golem stop <id\|name>` | `name` is the served model name; one served by several instances needs an id. Graceful: stop accepting, drain in-flight requests (grace period 30 s), unload, exit. `--force`: SIGKILL. `--now`: skip drain. Stopping a nonexistent/dead instance is a typed error, not a shrug. Socketless kinds get SIGTERM then SIGKILL after a per-kind grace — `run` 60 s (teardown; the SIGKILL may land mid-load), others 5 s |
-| `golem plan [model] --ctx N --vram-experts-gib N --ram-experts-gib N ...` | §10. In GGUF mode no GPU is required; reads manifest + flags, prints per-tier byte table and a fit verdict with exact overages. Prices the §8.1 start model; `--model-name` picks a `[models.*]` entry. In exl3 mode the engine sizes the folder, which needs the GPU; admission is checked as `serve` checks it |
-| `golem optimize [--model M]` | Sweeps the profile knobs (`threads`, `numa_interleave`, `o_direct`, `io_threads`, `io_depth`, `async_h2d`, `vram_experts_frac`, `cpu_expert_math`, `cpu_expert_frac`, `prefill_ubatch`; `--axes` overrides) by bounded coordinate descent (≤ 2 passes, `--max-minutes` default 120), one child process per measurement, each candidate paired with the incumbent in random order. A decode win needs +3% tok/s, hit rate within 0.5 pp, TTFT p50/p99 within 1.2× of baseline and matching greedy output; a prefill axis needs ≥ 10% faster long-prompt prefill with decode within 3%. The winner is confirmed by a reverse-order rerun and saved as the profile layer (§9.4). In exl3 mode only `vram_experts_frac` and `prefill_ubatch` are swept, and greedy output, including a 32-token reply to a long prompt, must match byte for byte |
+| `golem plan [model] --ctx N --vram-experts-gib N --ram-experts-gib N ...` | §10. In GGUF mode no GPU is required; reads manifest + flags, prints per-tier byte table and a fit verdict with exact overages. Prices the §8.1 start model; `--model-name` picks a `[models.*]` entry. In exl3 mode the engine sizes the folder, which needs the GPU; admission is checked as `serve` checks it. With `--vram-gib` both use a card of that size, on which only live Golem instances hold VRAM; `--victim-ring` is refused |
+| `golem optimize [--model M]` | Sweeps the profile knobs (`threads`, `numa_interleave`, `o_direct`, `io_threads`, `io_depth`, `async_h2d`, `vram_experts_frac`, `cpu_expert_math`, `cpu_expert_frac`, `prefill_ubatch`; `--axes` overrides) by bounded coordinate descent (≤ 2 passes, `--max-minutes` default 120), one child process per measurement, each candidate paired with the incumbent in random order. A decode win needs +3% tok/s, hit rate within 0.5 pp, TTFT p50/p99 within 1.2× of baseline and matching greedy output; a prefill axis needs ≥ 10% faster long-prompt prefill with decode within 3%. The winner is confirmed by a reverse-order rerun and saved as the profile layer (§9.4). In exl3 mode only `vram_experts_frac` and `prefill_ubatch` are swept, and the greedy output compared includes a 32-token reply to a long prompt |
 
 Engine flags that change I/O, residency or state (each also `GOLEM_<FLAG>` / `golem.toml`, §9.4):
 
@@ -681,6 +681,7 @@ golem/
 │   ├── golem-placement/           # scores, tiers, caps, prefetch; policy consumed by P2/P3
 │   ├── golem-store/               # replicas, striping, checksums, pool
 │   ├── golem-plan/                # §10 arithmetic (shared by CLI and runtime feasibility check)
+│   ├── golem-model/               # one `Model` per LLM family: names, state size, EXL3 template (§13.1)
 │   ├── golem-gguf/                # GGUF reader
 │   ├── golem-api/                 # OpenAI types, SSE, error envelope, field-policy table
 │   └── golem-registry/            # instance registry, UDS control, heartbeat
@@ -688,6 +689,27 @@ golem/
 ```
 
 Toolchain and standards: Rust stable (currently 1.99, `rust-toolchain.toml` pins; edition 2024). `cargo clippy -D warnings`, `cargo fmt` check, `cargo nextest` in CI; deny.toml for license/advisory audit; `unsafe_code` is denied workspace-wide and allowed only in `golem-llama-sys`, the engine FFI glue (`golem-engine/src/{session,p3_glue,stream,chat}.rs`), the syscall wrappers `golem-{cli,registry,store}/src/sys.rs`, the store's crew task hand-off `golem-store/src/readers.rs`, and the pool arena `golem-placement/src/pool/arena.rs`. Safe public APIs cannot permit UB: slot access goes through lease/claim tokens, each with a `// SAFETY:` contract comment and reviewed in T6. Key crates: tokio, axum 0.8 + tower-http, serde/serde_json, clap derive, thiserror/anyhow (thiserror in libraries, anyhow at binaries), tracing, bindgen, cmake, sha2, crc32c, libc, sysinfo, uuid.
+
+### 13.1 Engines and models
+
+Two traits hold what differs. Neither has default method bodies, so a new type must answer every question to compile.
+
+- `Engine` (`golem-cli/src/engine/mod.rs`): how one kind of model on disk runs, for `serve`, `run`, `plan` and `optimize`. `GgufEngine` (`engine/gguf/`) runs llama.cpp, `Exl3Engine` (`engine/exl3/`) runs ExLlamaV3. `ENGINES` lists them; the `mode` setting names one, and its name, message text and detection come from the engine.
+- `Model` (`golem-model/src/lib.rs`): what Golem knows about one LLM family in both formats: its GGUF and EXL3 names, its conversation-state size from the GGUF header, and a chat template when llama.cpp cannot run the EXL3 folder's. `golem-plan` finds it in `MODELS` with `by_arch`, the EXL3 worker with `by_exl3_type`.
+
+Adding an engine:
+
+1. Implement `Engine` for one type in `golem-cli/src/engine/<name>/`, where `<name>` is the value of `mode`, and declare the module.
+2. Add the type to `ENGINES`.
+
+`spawn` returns the `WorkerHandle` of a worker in `golem-server/src/worker/`. `detects` must recognise only the engine's own models, because the first engine that says yes gets the model. `weight_files` and `pin` go into the fingerprint that `optimize` profiles are saved under, so changing either loses the engine's saved profiles.
+
+Adding a model: llama.cpp (GGUF) or ExLlamaV3 (EXL3) must support the architecture first; `golem-model` does not make a model run. A GGUF architecture with no family uses `Generic`, and an EXL3 folder with none uses its own template, so a family is needed only where those are wrong.
+
+1. Implement `Model` for one type in `golem-model/src/<name>.rs`, and declare the module. `hybrid.rs` has the shared state arithmetic; GGUF names are written without `-`.
+2. Add the type to `MODELS`.
+
+Both traits have a test-only `sample` method: a small model on disk for an engine, a header with its expected state size for a model. The shared tests run over `ENGINES` and `MODELS`, so a new type needs no tests of its own to be covered. A type left out of its list fails as dead code, and a file left undeclared fails a test.
 
 ---
 
@@ -697,7 +719,7 @@ What exists in the repo; the design sections define behavior.
 
 - Substrate: pinned fork under `vendor/llama.cpp/` with P1–P5 patches and `golem-hooks.h`, locked in `engine/llama-cpp.lock`; `golem-llama-sys` and `golem-engine` (load, greedy and sampled decode, per-slot state snapshot/restore, start-time verify, CCD pinning).
 - Placement and storage: `golem-placement` (scores, CLOCK eviction, caps, slabs, pool, pinned arena) and `golem-store` (replicas, shared-queue striping, checksums, `O_DIRECT` reads), wired into P2/P3 with predictive prefetch and prefill layer streaming (§7.6).
-- Product surface: `golem-api`, `golem-server` (axum API, slots), `golem-registry`, `golem-plan` with T8 calibration, and the `golem` CLI (run/serve/list/stop/plan; no import, §5.5).
+- Product surface: `golem-api`, `golem-server` (axum API, slots), `golem-registry`, `golem-plan` with T8 calibration, `golem-model` (§13.1), and the `golem` CLI (run/serve/list/stop/plan; no import, §5.5).
 
 
 ---

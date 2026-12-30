@@ -1,35 +1,27 @@
-//! `golem run` (tech design §9): greedy decode of a local GGUF model, either
+//! `golem run` (tech design §9): greedy decode of a local model, either
 //! one-shot via `--prompt` or as a stdin multi-turn chat REPL.
 
 use std::error::Error;
-use std::io::{BufRead, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sys::{Input, memlock_limit};
+use crate::engine::Mode;
+use crate::sys::Input;
 use golem_engine::FinishReason;
-use golem_engine::ParityStep;
-use golem_engine::TurnRequest;
-use golem_engine::atomic::write_atomic;
 use golem_engine::config::{
     DeviceWait, EngineConfig, PrefetchMode, PrefillGate, Residency, VramOrder,
 };
-use golem_engine::gguf::read_metadata;
-use golem_engine::session::{ChatTurn, Session};
-use golem_engine::timing::TimingRecorder;
-use golem_llama_sys::{Backend, substrate_backend};
-use golem_placement::pool::{GgufPreadSource, StoreExpertSource};
-use golem_store::ChunkQueue;
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 /// Arguments of the `run` subcommand (tech design §9). Engine flags resolve
 /// through §9.4 precedence ([`crate::config`]).
 #[derive(Debug, clap::Args)]
 pub struct RunArgs {
-    /// Path to the GGUF model file (first shard of a split); else
-    /// `GOLEM_MODEL`, else `model` in `golem.toml`. When none is set,
-    /// `golem run` prints the full flag list and exits.
+    /// Path to the GGUF model file (first shard of a split), or to the EXL3
+    /// folder with `mode = "exl3"` in `golem.toml`; else `GOLEM_MODEL`, else
+    /// `model` in `golem.toml`. When none is set, `golem run` prints the full
+    /// flag list and exits.
     pub model: Option<PathBuf>,
     /// One-shot prompt text; when omitted, the stdin chat REPL runs instead.
     #[arg(long)]
@@ -265,7 +257,7 @@ pub struct EngineArgs {
     pub prefill_stream: bool,
     /// Streamed prefill ubatch (`EngineConfig::prefill_ubatch`); the
     /// context's n_ubatch (and compute buffer) when `--prefill-stream` is
-    /// on. Default 2048 (§7.6).
+    /// on; in exl3 mode the prompt chunk, always. Default 2048 (§7.6).
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
     pub prefill_ubatch: Option<u32>,
     /// Minimum prompt-tail length that still streams (`EngineConfig::
@@ -430,169 +422,6 @@ impl std::fmt::Display for PlanInfeasible {
 
 impl Error for PlanInfeasible {}
 
-/// Resolves the engine flags for `model`: §9.4 precedence, §9 inference
-/// (printed), flag cross-checks, the §10 RAM fit and the mlock preflight —
-/// shared by `run` and `serve` (`parallel` = decode slots, sizing the
-/// snapshot floor). Also returns the requested (pre-fit) snapshot bytes,
-/// the registry's config identity.
-pub fn engine_config(
-    engine: &EngineArgs,
-    model: &Path,
-    parallel: u32,
-    layers: &crate::config::Layers<'_>,
-    ram_free: u64,
-) -> Result<(EngineConfig, Option<u64>), Box<dyn Error>> {
-    let mut config = engine.to_config(model.to_path_buf(), layers)?;
-    let requested_snapshot = config.snapshot_ram_bytes;
-    config.parallel = parallel;
-    // §9 inference: explicit flags already won in `to_config`; fill the rest
-    // from the model folder and the compiled backend.
-    let inferred = infer_defaults(&mut config, engine.n_gpu_layers);
-    if !inferred.is_empty() {
-        eprintln!(
-            "golem: inferred {}",
-            inferred
-                .iter()
-                .map(|name| match *name {
-                    "manifest" => format!(
-                        "manifest={}",
-                        config
-                            .manifest_path
-                            .as_deref()
-                            .unwrap_or(Path::new(""))
-                            .display()
-                    ),
-                    "n-gpu-layers" => format!("n-gpu-layers={}", config.n_gpu_layers),
-                    _ => format!("ram-experts-gib={}", config.ram_experts_gib),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    // §3.4 P3: the store path only exists behind the RAM expert pool; a
-    // --manifest without the pool would silently decode off the plain GGUF
-    // path while the user believes replicas are serving experts.
-    if config.prefetch != PrefetchMode::Off && config.ram_experts_gib == 0 {
-        return Err(
-            "--prefetch requires --ram-experts-gib > 0: predictions steer the expert pool".into(),
-        );
-    }
-    // Prefill stream (§7.6) drives the pool's byte sources and the device
-    // slabs; without the pool there is nothing to stream from.
-    if config.prefill_stream && config.ram_experts_gib == 0 {
-        return Err(
-            "--prefill-stream requires --ram-experts-gib > 0: streamed planes lease \
-             pool slots and stage misses in the pool's store-backed reader"
-                .into(),
-        );
-    }
-    if config.manifest_path.is_some() && config.ram_experts_gib == 0 {
-        return Err(
-            "--manifest requires --ram-experts-gib > 0: the expert pool \
-             is the only consumer of the store-backed source"
-                .into(),
-        );
-    }
-    let facts =
-        golem_plan::ModelFacts::from_gguf_kv(model, config.cache_type_k, config.cache_type_v)?;
-    if config.prefill_stream && facts.exl3_k_max > 0 {
-        eprintln!("golem: prefill streaming does not support EXL3 experts yet: off");
-        config.prefill_stream = false;
-    }
-    let (snap, pool) = fit_ram(&facts, ram_free, &config)?;
-    if pool != config.ram_experts_gib {
-        eprintln!(
-            "golem: RAM short: expert pool shrunk {} -> {pool} GiB to keep {snap} B of state snapshots",
-            config.ram_experts_gib
-        );
-        config.ram_experts_gib = pool;
-    }
-    config.snapshot_ram_bytes = Some(snap);
-    config.model_facts = Some(facts);
-    preflight_mlock(
-        model,
-        config.manifest_path.as_deref(),
-        config.ram_experts_gib,
-        snap,
-    )?;
-    Ok((config, requested_snapshot))
-}
-
-/// §10 RAM admission, one rule: `ram_pool + snapshots + host_overhead +
-/// staging_ring ≤ ram_free − 4 GiB`. Returns `(snapshot bytes, pool GiB)`.
-/// Default snapshots `max(2 GiB, 2 × floor)` shrink to the floor first, then
-/// the pool shrinks; below the floor the plan is infeasible (never clamped).
-/// Target: 83 − 4 = 79 GiB; pool 63 + host 2 = 65 → 14 GiB left ≥ default
-/// 4.0 GiB (floor 2.0 GiB at 100k ctx, parallel 1); `--prefill-stream` adds
-/// an 11.09 GiB staging ring, leaving 2.9 GiB ≥ the floor, so snapshots take it.
-fn fit_ram(
-    facts: &golem_plan::ModelFacts,
-    ram_free: u64,
-    config: &EngineConfig,
-) -> Result<(u64, u64), PlanInfeasible> {
-    const GIB: u64 = 1 << 30;
-    let budget = ram_free.saturating_sub(4 * GIB);
-    let input = golem_plan::PlanInput {
-        ctx: config.n_ctx,
-        parallel: config.parallel,
-        prefill_stream: config.prefill_stream,
-        experts: golem_plan::ExpertResidency::Pooled {
-            ram_experts: config.ram_experts_gib * GIB,
-        },
-        ..Default::default()
-    };
-    let mach = golem_plan::Machine {
-        vram_total: 0,
-        ram_total: 0,
-        ram_free,
-        rocm_overhead: 0,
-    };
-    // Everything but the pool and snapshots (host overhead, staging ring).
-    let fixed: u64 = golem_plan::ram_terms(facts, &mach, &input)
-        .iter()
-        .filter(|t| t.name != "ram_pool" && t.name != "state_snapshots")
-        .map(|t| t.bytes)
-        .sum();
-    let pool = config.ram_experts_gib * GIB;
-    let (floor, default) = golem_plan::snapshot_arena(facts, config.parallel, config.n_ctx);
-    let fits = |snap: u64, pool: u64| fixed + pool + snap <= budget;
-    let want = match config.snapshot_ram_bytes {
-        Some(n) if n > 0 && n < floor => {
-            return Err(PlanInfeasible(format!(
-                "--snapshot-ram-gib is {n} B, below the floor {floor} B (parallel {} × one \
-                 {}-token snapshot); raise it or pass 0 to disable snapshots",
-                config.parallel, config.n_ctx
-            )));
-        }
-        Some(n) => n,
-        None => default,
-    };
-    if fits(want, pool) {
-        return Ok((want, config.ram_experts_gib));
-    }
-    // Only the planner default shrinks (toward the floor); an explicit size
-    // is the user's call. Then the pool gives way.
-    let snap = if config.snapshot_ram_bytes.is_none() {
-        if fits(floor, pool) {
-            return Ok((budget - fixed - pool, config.ram_experts_gib));
-        }
-        floor
-    } else {
-        want
-    };
-    let pool_room = budget.saturating_sub(fixed + snap) / GIB;
-    if config.ram_experts_gib > 0 && pool_room >= 1 {
-        return Ok((snap, pool_room.min(config.ram_experts_gib)));
-    }
-    let per_slot = budget.saturating_sub(fixed + pool) / u64::from(config.parallel.max(1));
-    let max_ctx = per_slot.saturating_sub(facts.rs_bytes) / facts.kv_per_token.max(1);
-    Err(PlanInfeasible(format!(
-        "RAM: {snap} B of state snapshots + {pool} B expert pool + {fixed} B host/staging \
-         exceed {budget} B (available {ram_free} B − 4 GiB headroom); largest --ctx that \
-         fits: {max_ctx} (or shrink --ram-experts-gib)"
-    )))
-}
-
 /// A [`parse_gib`]-checked GiB value, so env and `golem.toml` layers are
 /// held to the same rule as the flag.
 #[derive(Clone, Copy)]
@@ -620,334 +449,221 @@ pub(crate) fn parse_gib(s: &str) -> Result<f64, String> {
 /// loop continues.
 pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
     let layers = crate::config::Layers::from_process()?;
-    let model = layers.model(args.model.clone())?;
-    crate::mode::gguf_only("run", &model)?;
-    let layers = layers.with_profile(
+    let mode = Mode::resolve(&layers)?;
+    let model = the_model(args.model.clone(), &layers, mode)?;
+    let layers = crate::engine::with_profile(
+        layers,
         &model,
         args.engine.no_optimize_profile,
         (args.engine.cache_type_k, args.engine.cache_type_v),
     )?;
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let ram_free = if args.allow_overcommit {
-        u64::MAX
-    } else {
-        sys.available_memory()
-    };
-    let (mut config, requested_snapshot) =
-        engine_config(&args.engine, &model, 1, &layers, ram_free)?;
-    config.ignore_eos = args.ignore_eos;
-    if args.nll_tokens.is_some() && config.kld_force.is_some() {
-        return Err("--nll-tokens and --kld-force both choose the next token".into());
-    }
-    let eff = crate::serve::effective(&config, requested_snapshot)?;
+    mode.engine().run(args, &model, layers)
+}
+
+/// The one model of `run` and `optimize`; refused when `mode` cannot run it.
+pub(crate) fn the_model(
+    flag: Option<PathBuf>,
+    layers: &crate::config::Layers<'_>,
+    mode: Mode,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let model = layers.model(flag)?;
+    crate::engine::check_kind(&model, mode)?;
+    Ok(model)
+}
+
+/// What `run` holds while its model is in this process.
+pub(crate) struct Admitted {
+    pub(crate) reg: golem_registry::Registry,
+    pub(crate) guard: golem_registry::Guard,
+    pub(crate) shutdown: crate::sys::Shutdown,
+}
+
+/// Chats through a running instance if `may_attach` and one fits, and then
+/// returns `None`; else registers this process, which must load the model.
+pub(crate) fn attach_or_admit(
+    args: &RunArgs,
+    name: String,
+    config: &EngineConfig,
+    requested_snapshot: Option<u64>,
+    may_attach: bool,
+    layers: &crate::config::Layers<'_>,
+) -> Result<Option<Admitted>, Box<dyn Error>> {
+    let eff = crate::serve::effective(config, requested_snapshot)?;
     let reg = golem_registry::Registry::open()?;
-    // A served instance samples with its own chain and was loaded with its
-    // own page-in mode: an EOG-suppressed or role-major run must load
-    // in-process.
-    let needs_in_process =
-        config.ignore_eos || config.role_major_pagein || args.nll_tokens.is_some();
-    if !args.new && args.parity_dump.is_none() && !needs_in_process {
-        // Same layers as `serve`: the key a `--keep` server was started
-        // with, or the operator's configured key for an existing one.
-        let api_key: Option<String> = layers.opt(None, "api_key")?;
-        if let Some(i) = attachable(&reg, &eff)? {
-            eprintln!("golem: attached to instance {} ({})", i.id, i.endpoint);
-            return attach(
-                &i,
-                args.prompt.as_deref(),
-                config.n_predict,
-                api_key.as_deref(),
-            );
-        }
-        if args.keep {
-            let (id, endpoint) = start_detached()?;
-            eprintln!("golem: started instance {id} ({endpoint})");
-            let i = reg.find(&id)?;
-            return attach(
-                &i,
-                args.prompt.as_deref(),
-                config.n_predict,
-                api_key.as_deref(),
-            );
-        }
+    if !args.new && may_attach && run_attached(args, &reg, &eff, config.n_predict, layers)? {
+        return Ok(None);
     }
-    let model_name = model
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
     // Before the entry exists: a SIGTERM from `golem stop` always returns
     // through the normal §3.4 drops, and a second signal still kills a
-    // wedged load. Session::new doesn't poll the flag, so a signal during
-    // model load is honoured once it finishes; `stop` SIGKILLs after TEARDOWN.
+    // wedged load.
     let shutdown = crate::sys::install_shutdown()?;
     let guard = crate::serve::register(
         &reg,
         crate::serve::new_id(),
         "run",
-        model_name,
-        &config,
+        name,
+        config,
         &eff,
         args.allow_overcommit,
     )?;
-    // §11 CSV lifecycle: truncate before the load (fail fast), header once
-    // the session reports its starting K, rows appended per turn end. A
-    // failed load leaves the CSV empty.
-    let mut timing_out = config
-        .timing_csv
-        .as_ref()
-        .map(std::fs::File::create)
-        .transpose()?;
-    // Routing trace (§2.3 step 4): same turn-end flush lifecycle as the CSV.
-    let mut trace_out = match &config.routing_trace {
-        Some(path) => Some(std::fs::File::create(path)?),
-        None => None,
-    };
-    let mut session = Session::new(&config)?;
-    guard.update(|i| i.health = "healthy".into());
-    if let Some(k) = session.device_cache_experts() {
-        eprintln!("golem: device cache {k} expert slots per layer");
-    }
-    if let Some(f) = timing_out.as_mut() {
-        TimingRecorder::header(
-            f,
-            env!("CARGO_PKG_VERSION"),
-            &fork_commit(),
-            &resolved_config_line(&EngineConfig {
-                device_cache_experts: session
-                    .device_cache_experts()
-                    .unwrap_or(config.device_cache_experts),
-                ..config.clone()
-            }),
-        )?;
-        f.flush()?;
-    }
-
-    let result = if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
-        let mut sch = golem_engine::Scheduler::new(session)?;
-        let scored = score_documents(
-            &mut sch,
-            &model,
-            (input, out),
-            &shutdown,
-            &mut timing_out,
-            &mut trace_out,
-        );
-        session = sch.into_session();
-        scored
-    } else {
-        match (&args.prompt, &args.parity_dump) {
-            (Some(prompt), Some(dump)) => {
-                one_shot_parity(&mut session, &model, prompt, dump, config.n_predict)
-            }
-            (Some(prompt), None) => one_shot(
-                &mut session,
-                prompt,
-                &shutdown,
-                &mut timing_out,
-                &mut trace_out,
-            ),
-            // The dump records exactly one prompt (header `prompt_tokens`), so a
-            // multi-turn REPL dump would be ill-defined — refuse it up front.
-            (None, Some(_)) => Err("--parity-dump requires --prompt".into()),
-            (None, None) => repl(&mut session, &shutdown, &mut timing_out, &mut trace_out),
-        }
-    };
-    if let Err(e) = session.finish_kld() {
-        eprintln!("error: kld dump: {e}");
-        return Err(e.into());
-    }
-    if let Some((layers, replaced, skipped)) = session.miss_policy_stats()
-        && config.miss_policy != golem_engine::config::MissPolicy::Off
-    {
-        eprintln!("golem: miss_policy layers={layers} replaced={replaced} skipped={skipped}");
-    }
-    // §6.5 metrics for the whole run: stderr, and the timing CSV's trailer.
-    if let Some(stats) = session
-        .prefetch_stats()
-        .filter(|s| s.mode != PrefetchMode::Off)
-    {
-        eprintln!("golem: {stats}");
-        // A trailer write failure must not mask the run's own result.
-        if let Some(Err(e)) = timing_out
-            .as_mut()
-            .map(|f| writeln!(f, "# {stats}").and_then(|()| f.flush()))
-        {
-            eprintln!("golem: timing CSV trailer: {e}");
-        }
-    }
-    if let Some([head, len, align]) = session.p3_hooks().and_then(|h| h.scratch_by_reason()) {
-        let n = head + len + align;
-        let line = format!("store scratch_planes={n} head={head} len={len} align={align}");
-        eprintln!("golem: {line}");
-        if let Some(Err(e)) = timing_out
-            .as_mut()
-            .map(|f| writeln!(f, "# {line}").and_then(|()| f.flush()))
-        {
-            eprintln!("golem: timing CSV trailer: {e}");
-        }
-    }
-    if let Some(dc) = session.device_cache_stats() {
-        let line = format!(
-            "device_cache bytes_copied={} bytes_skipped={} evictions={} early_h2d_units={} \
-             victim_ring_units={} victim_ring_full={}",
-            dc.bytes_copied,
-            dc.bytes_skipped,
-            dc.evictions,
-            dc.early_h2d_units,
-            dc.victim_ring_units,
-            dc.victim_ring_full
-        );
-        eprintln!("golem: {line}");
-        if let Some(Err(e)) = timing_out
-            .as_mut()
-            .map(|f| writeln!(f, "# {line}").and_then(|()| f.flush()))
-        {
-            eprintln!("golem: timing CSV trailer: {e}");
-        }
-    }
-    if let (Some(p), Some(h)) = (session.p3_stats(), session.p3_hooks()) {
-        let line = pool_stats_line(
-            p.split_units.load(std::sync::atomic::Ordering::Relaxed),
-            h.ensure_calls(),
-        );
-        eprintln!("golem: {line}");
-        if let Some(Err(e)) = timing_out
-            .as_mut()
-            .map(|f| writeln!(f, "# {line}").and_then(|()| f.flush()))
-        {
-            eprintln!("golem: timing CSV trailer: {e}");
-        }
-    }
-    result
+    Ok(Some(Admitted {
+        reg,
+        guard,
+        shutdown,
+    }))
 }
 
-/// End-of-run RAM pool line (stderr and `# pool …` CSV trailer, §11).
-fn pool_stats_line(split_units: u64, ensure_calls: usize) -> String {
-    format!("pool split_units={split_units} ensure_calls={ensure_calls}")
+/// A loaded model to chat with.
+pub(crate) trait Talk {
+    /// One reply to `history` (role, text), streamed to `out`.
+    fn turn(
+        &mut self,
+        history: &[(&'static str, String)],
+        cancel: &Arc<AtomicBool>,
+        out: &mut dyn FnMut(&str),
+    ) -> Result<FinishReason, Box<dyn Error>>;
+
+    /// After a finished turn: writes its records.
+    fn finished(&mut self);
+
+    /// After a failed turn: no later one can succeed.
+    fn lost(&self) -> bool;
 }
 
-/// §9 defaults: infer what the model folder and the compiled backend already
-/// decide — explicit flags always win (`to_config` ran first). Order matters:
-/// the manifest is located before the pool is sized, so the size can derive
-/// from the manifest's expert bytes. Returns the names of what was inferred.
-fn infer_defaults(
-    config: &mut EngineConfig,
-    explicit_gpu_layers: Option<u32>,
-) -> Vec<&'static str> {
-    let mut inferred = Vec::new();
-    if config.manifest_path.is_none()
-        && let Some(dir) = config.model_path.parent()
-    {
-        let m = dir.join("manifest.json");
-        if m.is_file() {
-            config.manifest_path = Some(m);
-            inferred.push("manifest");
-        }
-    }
-    if explicit_gpu_layers.is_none()
-        && config.n_gpu_layers == 0
-        && substrate_backend() == Backend::Hip
-    {
-        config.n_gpu_layers = 99;
-        inferred.push("n-gpu-layers");
-    }
-    if config.ram_experts_gib == 0 && config.manifest_path.is_some() {
-        match suggest_pool_gib(&config.model_path, config.manifest_path.as_deref()) {
-            Some(gib) => {
-                config.ram_experts_gib = gib;
-                inferred.push("ram-experts-gib");
-            }
-            // No workable pool size → the manifest would hard-error against
-            // the pool requirement while the plain GGUF path would have
-            // worked: drop the inferred manifest, keep the run going.
-            None => {
-                config.manifest_path = None;
-                inferred.retain(|&name| name != "manifest");
-            }
-        }
-    }
-    inferred
+/// Stdout cannot be written any more: its reader is gone, or the disk is full.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("golem: cannot write to stdout: {0}")]
+pub struct StdoutClosed(pub std::io::ErrorKind);
+
+/// Where replies go. A failed write cancels the turn and fails all later ones.
+struct Reply<'a> {
+    cancel: &'a AtomicBool,
+    closed: Option<StdoutClosed>,
 }
 
-/// Workable pool size for a manifest-bearing run: the preflight's own cap,
-/// min(RLIMIT_MEMLOCK, 75% available RAM, expert bytes), floored to GiB.
-/// `None` → no workable pool; the caller proceeds without one (the manifest
-/// then stays unused and the run decodes off the plain GGUF path).
-fn suggest_pool_gib(model: &Path, manifest: Option<&Path>) -> Option<u64> {
-    let expert_bytes = match expert_plane_bytes(model, manifest) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("warning: cannot pre-scan expert tensors from {model:?}: {e}");
-            return None;
+impl<'a> Reply<'a> {
+    fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            closed: None,
         }
-    };
-    if expert_bytes == 0 {
-        return None;
     }
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let mut cap = sys.available_memory() * 3 / 4;
-    if let Some(limit) = memlock_limit() {
-        cap = cap.min(limit);
+
+    fn print(&mut self, text: &str) -> Result<(), StdoutClosed> {
+        self.check()?;
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| {
+                self.cancel.store(true, Ordering::SeqCst);
+                *self.closed.insert(StdoutClosed(e.kind()))
+            })
     }
-    let gib = cap.min(expert_bytes) / (1 << 30);
-    (gib > 0).then_some(gib)
+
+    /// Ask before [`crate::sys::Shutdown::signal`], which takes any cancel for
+    /// a signal.
+    fn check(&self) -> Result<(), StdoutClosed> {
+        self.closed.map_or(Ok(()), Err)
+    }
 }
 
-/// mlock preflight, before any weights load: refuse to start when the expert
-/// pool plus the snapshot arena cannot be locked (`RLIMIT_MEMLOCK` too low),
-/// with an actionable suggestion (§5.4: mlock is a correctness feature —
-/// never fall back). RAM fit is `fit_ram`'s single rule.
-fn preflight_mlock(
-    model: &Path,
-    manifest: Option<&Path>,
-    gib: u64,
-    snapshot_bytes: u64,
+pub(crate) fn one_shot(
+    talk: &mut dyn Talk,
+    prompt: &str,
+    shutdown: &crate::sys::Shutdown,
 ) -> Result<(), Box<dyn Error>> {
-    let want_bytes = gib
-        .checked_mul(1 << 30)
-        .and_then(|b| b.checked_add(snapshot_bytes))
-        .ok_or("--ram-experts-gib overflows")?;
-    if let Some(limit) = memlock_limit()
-        && want_bytes > limit
-    {
-        // .max(1): a sub-GiB suggestion would print `--ram-experts-gib 0`,
-        // which disables the pool — suggest the smallest workable pool.
-        let suggest_gib = suggest_pool_gib(model, manifest).unwrap_or(1).max(1);
-        return Err(format!(
-            "--ram-experts-gib {gib} + {snapshot_bytes} B of state snapshots need \
-                 {want_bytes} B locked but RLIMIT_MEMLOCK is {limit} B.\nRaise it: \
-                 `ulimit -l unlimited` (or systemd `LimitMEMLOCK=infinity`), or size down, \
-                 e.g. --ram-experts-gib {suggest_gib} / --snapshot-ram-gib 0"
-        )
-        .into());
+    let t0 = std::time::Instant::now();
+    let mut ttft = None;
+    let mut reply = Reply::new(&shutdown.cancel);
+    let finish = talk.turn(
+        &[("user", prompt.to_owned())],
+        &shutdown.cancel,
+        &mut |piece| {
+            ttft.get_or_insert_with(|| t0.elapsed());
+            let _ = reply.print(piece);
+        },
+    )?;
+    if let Some(ttft) = ttft {
+        eprintln!("golem: ttft_ms={:.0}", ttft.as_secs_f64() * 1e3);
+    }
+    talk.finished();
+    reply.print("\n")?;
+    // A signal cut the turn short: the reply is truncated, so exit non-zero.
+    if finish == FinishReason::Cancelled {
+        shutdown.check()?;
     }
     Ok(())
 }
 
-/// Total pageable expert bytes: sum of `stride × n_experts` over the model's
-/// expert planes (dense lead excluded), via the same GGUF walk the pool uses.
-fn expert_plane_bytes(model: &Path, manifest: Option<&Path>) -> Result<u64, Box<dyn Error>> {
-    // Store-backed run: the manifest's expert_index is the source of truth
-    // (already cross-checked against the replica tensor tables at open).
-    if let Some(mpath) = manifest {
-        let queue = Arc::new(ChunkQueue::new(0, None));
-        let src = StoreExpertSource::open(mpath, queue)?;
-        return Ok(src.expert_bytes());
+/// Chat REPL over the lines of `next_line`. Each turn re-sends the whole
+/// conversation; the engine restores the previous prompt's state snapshot
+/// (§7.1) and prefills only the delta. `/reset` drops it, `/exit` ends the
+/// session.
+pub(crate) fn repl(
+    talk: &mut dyn Talk,
+    shutdown: &crate::sys::Shutdown,
+    mut next_line: impl FnMut() -> std::io::Result<Input>,
+) -> Result<(), Box<dyn Error>> {
+    // (role, content) in send order.
+    let mut history: Vec<(&'static str, String)> = Vec::new();
+    let mut stdout = Reply::new(&shutdown.cancel);
+    eprintln!("golem: multi-turn chat; /reset clears history, /exit quits");
+    loop {
+        eprint!("golem> ");
+        let _ = std::io::stderr().flush();
+        let line = match next_line()? {
+            Input::Line(l) => l,
+            Input::Eof => return Ok(()),
+            Input::Signal(sig) => return Err(crate::sys::Interrupted(sig).into()),
+        };
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => return Ok(()),
+            "/reset" => {
+                history.clear();
+                eprintln!("golem: history cleared");
+                continue;
+            }
+            _ => {}
+        }
+        history.push(("user", line));
+        let mut reply = String::new();
+        let res = talk.turn(&history, &shutdown.cancel, &mut |piece| {
+            reply.push_str(piece);
+            let _ = stdout.print(piece);
+        });
+        // Before the signal: cancelling a turn does not bring the engine back.
+        if res.is_err() && talk.lost() {
+            let _ = stdout.print("\n");
+            return res.map(drop);
+        }
+        stdout.check()?;
+        // A completed turn is kept; a signal that landed after it is seen
+        // at the next prompt.
+        let cut = !matches!(res, Ok(finish) if finish != FinishReason::Cancelled);
+        if cut && turn_interrupted(shutdown, &mut stdout)? {
+            // The partial reply never enters the history.
+            history.pop();
+            continue;
+        }
+        match res {
+            Ok(_) => {
+                history.push(("assistant", reply));
+                talk.finished();
+                stdout.print("\n")?;
+            }
+            Err(e) => {
+                // Drop the failed turn: replaying a prompt that already
+                // overran the context would fail the same way every turn.
+                history.pop();
+                stdout.print("\n")?;
+                match e.downcast_ref::<golem_api::ErrorEnvelope>() {
+                    Some(env) => eprintln!("error: {}", env.error.message),
+                    None => eprintln!("error: {e}"),
+                }
+            }
+        }
     }
-    let metadata = read_metadata(model)?;
-    let arch = metadata
-        .kv_str("general.architecture")
-        .unwrap_or_default()
-        .to_owned();
-    let dense_lead = u32::try_from(
-        metadata
-            .kv_u64(&format!("{arch}.leading_dense_block_count"))
-            .unwrap_or(0),
-    )?;
-    let src = GgufPreadSource::open(model, dense_lead)?;
-    Ok(src.geometry()?.map(|g| g.expert_bytes).unwrap_or(0))
 }
 
 /// Vendored llama.cpp fork commit for the CSV header comment: read from the
@@ -967,202 +683,22 @@ pub(crate) fn fork_commit() -> String {
         .to_owned()
 }
 
-/// One `--nll-tokens` line.
-#[derive(serde::Deserialize)]
-struct NllDoc {
-    id: String,
-    domain: String,
-    tokens: Vec<i32>,
-}
-
-/// One `--nll-out` line. `model` and `tokens` tie the values to what was
-/// scored.
-#[derive(Serialize, serde::Deserialize)]
-struct NllRow {
-    id: String,
-    domain: String,
-    model: String,
-    tokens: Vec<i32>,
-    nll: Vec<f64>,
-}
-
-/// Whether `text`, which has no line end, is the start of an [`NllRow`] cut
-/// short by an interrupted write: neither a whole row nor another file's
-/// content.
-fn is_cut_row(text: &str) -> bool {
-    const START: &str = "{\"id\":";
-    START.starts_with(text)
-        || text.starts_with(START)
-            && serde_json::from_str::<NllRow>(text).is_err_and(|e| e.is_eof())
-}
-
-/// Scores the documents of `input` that `out` does not hold yet, one flushed
-/// line each. A partial last line (interrupted write) is dropped first.
-fn score_documents(
-    sch: &mut golem_engine::Scheduler,
-    model: &Path,
-    (input, out): (&Path, &Path),
-    shutdown: &crate::sys::Shutdown,
-    timing_out: &mut Option<std::fs::File>,
-    trace_out: &mut Option<std::fs::File>,
-) -> Result<(), Box<dyn Error>> {
-    let docs = std::fs::read_to_string(input)?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<Vec<NllDoc>, _>>()?;
-    let mut ids = std::collections::HashSet::new();
-    for d in &docs {
-        if !ids.insert(&d.id) {
-            return Err(format!("{}: appears twice in {}", d.id, input.display()).into());
-        }
-        golem_engine::nll::check_document(sch, &d.tokens).map_err(|e| format!("{}: {e}", d.id))?;
-    }
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(out)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let last = text.rfind('\n').map_or(0, |i| i + 1);
-    if is_cut_row(&text[last..]) {
-        text.truncate(last);
-    }
-    let done = text
-        .lines()
-        .map(|l| serde_json::from_str::<NllRow>(l).map(|r| (r.id.clone(), r)))
-        .collect::<Result<std::collections::HashMap<_, _>, _>>()
-        .map_err(|e| format!("{}: not an --nll-out file: {e}", out.display()))?;
-    file.set_len(text.len() as u64)?;
-    file.seek(std::io::SeekFrom::Start(text.len() as u64))?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        writeln!(file)?;
-    }
-
-    let model = model.to_string_lossy();
-    let total = docs.len();
-    for (i, doc) in docs.into_iter().enumerate() {
-        if let Some(row) = done.get(&doc.id) {
-            if row.model != model || row.tokens != doc.tokens {
-                return Err(format!(
-                    "{}: {} holds it for another model or text",
-                    doc.id,
-                    out.display()
-                )
-                .into());
-            }
-            continue;
-        }
-        let t0 = std::time::Instant::now();
-        let scored = golem_engine::nll::score_document(sch, &doc.tokens, &shutdown.cancel);
-        if let Err(e) = flush_timing(sch.session(), timing_out) {
-            eprintln!("error: timing csv: {e}");
-        }
-        if let Err(e) = flush_trace(sch.session(), trace_out) {
-            eprintln!("error: routing trace: {e}");
-        }
-        shutdown.check()?;
-        let nll = scored.map_err(|e| format!("{}: {e}", doc.id))?;
-        eprintln!(
-            "golem: scored {}/{total} {} mean_nll={:.4} s={:.0}",
-            i + 1,
-            doc.id,
-            nll.iter().sum::<f64>() / nll.len() as f64,
-            t0.elapsed().as_secs_f64()
-        );
-        let row = NllRow {
-            id: doc.id,
-            domain: doc.domain,
-            model: model.to_string(),
-            tokens: doc.tokens,
-            nll,
-        };
-        writeln!(file, "{}", serde_json::to_string(&row)?)?;
-        file.flush()?;
-    }
-    Ok(())
-}
-
-fn one_shot(
-    session: &mut Session,
-    prompt: &str,
-    shutdown: &crate::sys::Shutdown,
-    timing_out: &mut Option<std::fs::File>,
-    trace_out: &mut Option<std::fs::File>,
-) -> Result<(), Box<dyn Error>> {
-    let t0 = std::time::Instant::now();
-    let mut ttft = None;
-    let out = session.turn(
-        &TurnRequest::new(&[ChatTurn {
-            role: "user",
-            content: prompt,
-        }])
-        .cancel(Some(shutdown.cancel.clone())),
-        &mut |piece| {
-            ttft.get_or_insert_with(|| t0.elapsed());
-            emit_stdout(piece);
-        },
-    )?;
-    if let Some(ttft) = ttft {
-        eprintln!("golem: ttft_ms={:.0}", ttft.as_secs_f64() * 1e3);
-    }
-    // Timing CSV is best-effort post-streaming: log, don't fail the run
-    // (matches the REPL path).
-    if let Err(e) = flush_timing(session, timing_out) {
-        eprintln!("error: timing csv: {e}");
-    }
-    if let Err(e) = flush_trace(session, trace_out) {
-        eprintln!("error: routing trace: {e}");
-    }
-    println!();
-    // A signal cut the turn short: the reply is truncated, so exit non-zero.
-    if out.finish == FinishReason::Cancelled {
-        shutdown.check()?;
-    }
-    Ok(())
-}
-
 /// After a signal-cancelled REPL turn: SIGINT drops the turn and re-arms
 /// the handler so the REPL keeps going; any other signal ends the run.
-fn turn_interrupted(shutdown: &crate::sys::Shutdown) -> Result<bool, crate::sys::Interrupted> {
+fn turn_interrupted(
+    shutdown: &crate::sys::Shutdown,
+    stdout: &mut Reply<'_>,
+) -> Result<bool, Box<dyn Error>> {
     match shutdown.signal() {
         None => Ok(false),
         Some(libc::SIGINT) => {
-            println!();
+            stdout.print("\n")?;
             eprintln!("golem: turn cancelled");
             shutdown.rearm();
             Ok(true)
         }
-        Some(sig) => Err(crate::sys::Interrupted(sig)),
+        Some(sig) => Err(crate::sys::Interrupted(sig).into()),
     }
-}
-
-/// §11: appends the turn's recorded rows to the CSV file (the recorder
-/// survives the flush; it is reset by the engine at the next turn start).
-fn flush_timing(
-    session: &mut Session,
-    timing_out: &mut Option<std::fs::File>,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(f) = timing_out.as_mut() {
-        session.write_timing(f)?;
-        f.flush()?;
-    }
-    Ok(())
-}
-
-/// Flushes the turn's buffered routing-trace records (ring resets for the
-/// next turn). Best-effort like the CSV.
-fn flush_trace(
-    session: &mut Session,
-    trace_out: &mut Option<std::fs::File>,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(f) = trace_out.as_mut() {
-        session.write_routing_trace(f)?;
-        f.flush()?;
-    }
-    Ok(())
 }
 
 /// One-line resolved-config string for the CSV header comment (§11).
@@ -1197,183 +733,6 @@ pub(crate) fn resolved_config_line(config: &EngineConfig) -> String {
     )
 }
 
-/// `--prompt --parity-dump <FILE>`: one parity turn (same greedy decode as
-/// `chat_turn`, per-step token + top-2 logits recorded, no text streamed),
-/// then the JSONL dump written atomically.
-fn one_shot_parity(
-    session: &mut Session,
-    model_path: &Path,
-    prompt: &str,
-    dump_path: &Path,
-    n_predict: u32,
-) -> Result<(), Box<dyn Error>> {
-    let messages = [ChatTurn {
-        role: "user",
-        content: prompt,
-    }];
-    let mut steps = Vec::new();
-    session.chat_turn_parity(&messages, &mut steps)?;
-    let prompt_tokens = u64::try_from(session.last_prompt_tokens().len()).unwrap_or(u64::MAX);
-    let offloaded = session.offloaded();
-
-    // Hash the model file after the turn: the engine has already proven the
-    // file loads, and multi-GiB hashing is worth skipping on failed runs.
-    let (model_sha256, model_bytes) = model_identity(model_path)?;
-    let header = ParityDumpHeader {
-        format: "golem-parity-dump",
-        version: 1,
-        model_sha256: &model_sha256,
-        model_bytes,
-        backend: substrate_backend().as_str(),
-        offload: offloaded,
-        prompt_tokens,
-        n_predict,
-    };
-    write_atomic(dump_path, &render_parity_dump(&header, &steps))?;
-    eprintln!(
-        "parity dump: {} steps, {prompt_tokens} prompt tokens -> {}",
-        steps.len(),
-        dump_path.display()
-    );
-    Ok(())
-}
-
-/// Line 1 of a parity dump. Field order is the serialization order and part of
-/// the frozen dump contract (the header is deliberately not key-sorted).
-/// `offload` records the session's offload intent (`n_gpu_layers > 0`) so a
-/// "hip"-labeled leg that never asked for device execution is detectable
-/// alongside the substrate `backend` field.
-#[derive(Serialize)]
-struct ParityDumpHeader<'a> {
-    format: &'static str,
-    version: u32,
-    model_sha256: &'a str,
-    model_bytes: u64,
-    backend: &'a str,
-    offload: bool,
-    prompt_tokens: u64,
-    n_predict: u32,
-}
-
-/// Renders the dump body: line-1 header, then one record per step, each a
-/// compact single-line JSON object in the frozen field order (the record
-/// type is `golem_engine::parity::ParityStep`, serialized in place — no
-/// per-writer copy struct).
-fn render_parity_dump(header: &ParityDumpHeader<'_>, steps: &[ParityStep]) -> String {
-    let mut out = String::with_capacity(96 + 96 * steps.len());
-    // Plain string/number fields — serialization cannot fail.
-    out.push_str(&serde_json::to_string(header).expect("header serialization cannot fail"));
-    out.push('\n');
-    for step in steps {
-        out.push_str(&serde_json::to_string(step).expect("step serialization cannot fail"));
-        out.push('\n');
-    }
-    out
-}
-
-/// Chunk size for streaming the model file through sha256 (models are
-/// multi-GiB; never hold one in memory).
-const HASH_CHUNK_BYTES: usize = 1024 * 1024;
-
-/// Streams `path` through sha256 in chunks; returns the lowercase hex digest
-/// and byte size — the only model identity a dump carries (path-scrub policy).
-fn model_identity(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
-    let mut total: u64 = 0;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok((hex, total))
-}
-
-/// Stdin chat REPL. Each turn re-sends the whole conversation; the engine
-/// restores the previous prompt's state snapshot (§7.1) and prefills only
-/// the delta. `/reset` drops it, `/exit` ends the session.
-fn repl(
-    session: &mut Session,
-    shutdown: &crate::sys::Shutdown,
-    timing_out: &mut Option<std::fs::File>,
-    trace_out: &mut Option<std::fs::File>,
-) -> Result<(), Box<dyn Error>> {
-    let mut lines = shutdown.stdin_lines();
-    // (role, content) in send order; owned because each turn borrows it all.
-    let mut history: Vec<(&'static str, String)> = Vec::new();
-    eprintln!("golem: multi-turn chat; /reset clears history, /exit quits");
-    loop {
-        eprint!("golem> ");
-        let _ = std::io::stderr().flush();
-        let line = match lines.next_line()? {
-            Input::Line(l) => l,
-            Input::Eof => return Ok(()),
-            Input::Signal(sig) => return Err(crate::sys::Interrupted(sig).into()),
-        };
-        match line.trim() {
-            "" => continue,
-            "/exit" | "/quit" => return Ok(()),
-            "/reset" => {
-                history.clear();
-                eprintln!("golem: history cleared");
-                continue;
-            }
-            _ => {}
-        }
-        history.push(("user", line));
-        let turns: Vec<ChatTurn<'_>> = history
-            .iter()
-            .map(|(role, content)| ChatTurn {
-                role,
-                content: content.as_str(),
-            })
-            .collect();
-        let mut reply = String::new();
-        let mut emit = |piece: &str| {
-            reply.push_str(piece);
-            emit_stdout(piece);
-        };
-        let req = TurnRequest::new(&turns).cancel(Some(shutdown.cancel.clone()));
-        let res = session.turn(&req, &mut emit);
-        // A completed turn is kept; a signal that landed after it is seen
-        // at the next prompt.
-        let cut = !matches!(res, Ok(o) if o.finish != FinishReason::Cancelled);
-        if cut && turn_interrupted(shutdown)? {
-            // The partial reply never enters the history.
-            history.pop();
-            continue;
-        }
-        match res {
-            Ok(_) => {
-                history.push(("assistant", reply));
-                if let Err(e) = flush_timing(session, timing_out) {
-                    eprintln!("error: timing csv: {e}");
-                }
-                if let Err(e) = flush_trace(session, trace_out) {
-                    eprintln!("error: routing trace: {e}");
-                }
-                println!()
-            }
-            Err(e) => {
-                // Drop the failed turn: replaying a prompt that already
-                // overran the context would fail the same way every turn.
-                history.pop();
-                println!();
-                eprintln!("error: {e}");
-            }
-        }
-    }
-}
-
 /// A live serving instance this run can attach to (§9.4): `config_hash`
 /// fast path, else the [`golem_registry::compatible`] check; a same-model
 /// conflict is printed with the `--new` hint.
@@ -1400,6 +759,32 @@ fn attachable(
         }
     }
     Ok(None)
+}
+
+/// Chats through a compatible running instance, or with `--keep` through a new
+/// detached one. `false`: there is none.
+fn run_attached(
+    args: &RunArgs,
+    reg: &golem_registry::Registry,
+    want: &golem_registry::EffectiveConfig,
+    n_predict: u32,
+    layers: &crate::config::Layers<'_>,
+) -> Result<bool, Box<dyn Error>> {
+    // Same layers as `serve`: the key a `--keep` server was started
+    // with, or the operator's configured key for an existing one.
+    let api_key: Option<String> = layers.opt(None, "api_key")?;
+    let i = if let Some(i) = attachable(reg, want)? {
+        eprintln!("golem: attached to instance {} ({})", i.id, i.endpoint);
+        i
+    } else if args.keep {
+        let (id, endpoint) = start_detached()?;
+        eprintln!("golem: started instance {id} ({endpoint})");
+        reg.find(&id)?
+    } else {
+        return Ok(false);
+    };
+    attach(&i, args.prompt.as_deref(), n_predict, api_key.as_deref())?;
+    Ok(true)
 }
 
 /// `golem serve --detach` with this run's model and engine flags (run-only
@@ -1451,29 +836,23 @@ fn attach(
         .ok_or_else(|| format!("instance {} has no HTTP endpoint", i.id))?;
     let shutdown = crate::sys::install_shutdown()?;
     let mut history: Vec<serde_json::Value> = Vec::new();
-    let turn = |history: &mut Vec<serde_json::Value>, text: String| {
+    let mut stdout = Reply::new(&shutdown.cancel);
+    let turn = |history: &mut Vec<serde_json::Value>, text: String, stdout: &mut Reply<'_>| {
         history.push(serde_json::json!({"role": "user", "content": text}));
-        let reply = match stream_chat(
-            addr,
-            &i.id,
-            &i.model,
-            history,
-            n_predict,
-            api_key,
-            &shutdown.cancel,
-        ) {
+        let reply = match stream_chat(addr, &i.id, &i.model, history, n_predict, api_key, stdout) {
             Ok(r) => r,
             Err(e) => {
+                stdout.check()?;
                 shutdown.check()?;
                 return Err(e);
             }
         };
         history.push(serde_json::json!({"role": "assistant", "content": reply}));
-        println!();
+        stdout.print("\n")?;
         Ok::<_, Box<dyn Error>>(())
     };
     if let Some(p) = prompt {
-        return turn(&mut history, p.to_owned());
+        return turn(&mut history, p.to_owned(), &mut stdout);
     }
     let mut lines = shutdown.stdin_lines();
     eprintln!("golem: multi-turn chat; /reset clears history, /exit quits");
@@ -1491,9 +870,10 @@ fn attach(
                 eprintln!("golem: history cleared");
             }
             _ => {
-                if let Err(e) = turn(&mut history, line) {
+                if let Err(e) = turn(&mut history, line, &mut stdout) {
+                    stdout.check()?;
                     history.pop();
-                    if !turn_interrupted(&shutdown)? {
+                    if !turn_interrupted(&shutdown, &mut stdout)? {
                         eprintln!("error: {e}");
                     }
                 }
@@ -1504,7 +884,7 @@ fn attach(
 
 /// One streamed chat completion; prints content deltas as they arrive and
 /// returns the full reply. HTTP/1.0 keeps the body un-chunked and
-/// close-delimited, so SSE lines arrive intact. `cancel` is re-checked at
+/// close-delimited, so SSE lines arrive intact. `stdout.cancel` is re-checked at
 /// least every [`CANCEL_POLL`]; once set the connection is dropped with an
 /// error (the server cancels on disconnect).
 fn stream_chat(
@@ -1514,7 +894,7 @@ fn stream_chat(
     messages: &[serde_json::Value],
     n_predict: u32,
     api_key: Option<&str>,
-    cancel: &std::sync::atomic::AtomicBool,
+    stdout: &mut Reply<'_>,
 ) -> Result<String, Box<dyn Error>> {
     // `run` is greedy; the server's OpenAI default is temperature 1.
     let body = serde_json::json!({
@@ -1533,11 +913,12 @@ fn stream_chat(
     )?;
     let mut r = std::io::BufReader::new(s);
     let mut buf = Vec::new();
+    let cancel = stdout.cancel;
     // Next line without its terminator, `None` at EOF. `read_until` keeps
     // the bytes read before a timeout, so a timeout never splits a line.
     let mut next_line = || -> Result<Option<String>, Box<dyn Error>> {
         loop {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err("cancelled".into());
             }
             match r.read_until(b'\n', &mut buf) {
@@ -1591,7 +972,7 @@ fn stream_chat(
         }
         if let Some(piece) = v["choices"][0]["delta"]["content"].as_str() {
             reply.push_str(piece);
-            emit_stdout(piece);
+            stdout.print(piece)?;
         }
     }
     Ok(reply)
@@ -1601,68 +982,113 @@ fn stream_chat(
 /// silent (e.g. prefilling).
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-fn emit_stdout(piece: &str) {
-    print!("{piece}");
-    let _ = std::io::stdout().flush();
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use clap::{Args as _, FromArgMatches as _};
-    use golem_engine::ParityStep;
+    use std::io::Read as _;
 
-    const GIB: u64 = 1 << 30;
+    /// Answers each turn with the next reply; `Err(true)` is cancelled by a
+    /// real SIGINT, `Err(false)` fails.
+    struct Scripted {
+        replies: std::vec::IntoIter<Result<&'static str, bool>>,
+        seen: Vec<String>,
+        finished: usize,
+        lost: bool,
+    }
 
+    impl Talk for Scripted {
+        fn turn(
+            &mut self,
+            history: &[(&'static str, String)],
+            cancel: &Arc<AtomicBool>,
+            out: &mut dyn FnMut(&str),
+        ) -> Result<FinishReason, Box<dyn Error>> {
+            let texts: Vec<_> = history.iter().map(|(r, t)| format!("{r}:{t}")).collect();
+            self.seen.push(texts.join(" "));
+            match self.replies.next().unwrap() {
+                Ok(text) => {
+                    out(text);
+                    Ok(FinishReason::Stop)
+                }
+                Err(true) => {
+                    out("half");
+                    let pid = std::process::id().to_string();
+                    let kill = std::process::Command::new("kill")
+                        .args(["-INT", &pid])
+                        .status();
+                    assert!(kill.unwrap().success());
+                    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    Ok(FinishReason::Cancelled)
+                }
+                Err(false) => Err("failed".into()),
+            }
+        }
+
+        fn finished(&mut self) {
+            self.finished += 1;
+        }
+
+        fn lost(&self) -> bool {
+            self.lost
+        }
+    }
+
+    /// One test: the signal handlers are installed once per process.
     #[test]
-    fn only_a_cut_row_is_dropped_from_the_nll_file() {
-        let row = r#"{"id":"a","domain":"d","model":"m","tokens":[1],"nll":[0.5]}"#;
-        for n in 0..row.len() {
-            assert!(is_cut_row(&row[..n]), "{}", &row[..n]);
-        }
-        for other in [
-            row,
-            &format!("{row}{row}"),
-            r#"{"id":"a","domain":"d","tokens":[1]}"#,
-            r#"{"model_type":"glm5_next"}"#,
-            "text",
-        ] {
-            assert!(!is_cut_row(other), "{other}");
-        }
-    }
+    fn the_chat_loop_keeps_finished_turns_only() {
+        let shutdown = crate::sys::install_shutdown().unwrap();
+        let mut talk = Scripted {
+            replies: vec![
+                Ok("think</think>1"),
+                Err(false),
+                Err(true),
+                Ok("2"),
+                Ok("3"),
+            ]
+            .into_iter(),
+            seen: Vec::new(),
+            finished: 0,
+            lost: false,
+        };
+        let mut lines = ["a", "", "b", "c", "d", "/reset", "e"].into_iter();
+        repl(&mut talk, &shutdown, || {
+            Ok(lines
+                .next()
+                .map_or(Input::Eof, |l| Input::Line(l.to_owned())))
+        })
+        .unwrap();
+        let kept = "user:a assistant:think</think>1";
+        assert_eq!(
+            talk.seen,
+            [
+                "user:a".to_owned(),
+                format!("{kept} user:b"),
+                format!("{kept} user:c"),
+                format!("{kept} user:d"),
+                "user:e".to_owned(),
+            ]
+        );
+        assert_eq!(talk.finished, 3);
+        let e = repl(&mut talk, &shutdown, || Ok(Input::Signal(libc::SIGTERM))).unwrap_err();
+        let sig = |e: Box<dyn Error>| e.downcast::<crate::sys::Interrupted>().unwrap().0;
+        assert_eq!(sig(e), libc::SIGTERM);
 
-    #[test]
-    fn pool_stats_line_names_split_units_and_ensure_calls() {
-        assert_eq!(pool_stats_line(3, 17), "pool split_units=3 ensure_calls=17");
-    }
+        talk.replies = vec![Ok("x"), Err(false), Err(true)].into_iter();
+        one_shot(&mut talk, "p", &shutdown).unwrap();
+        assert_eq!(talk.finished, 4);
+        let e = one_shot(&mut talk, "p", &shutdown).unwrap_err();
+        assert_eq!(e.to_string(), "failed");
+        let e = one_shot(&mut talk, "p", &shutdown).unwrap_err();
+        assert_eq!(sig(e), libc::SIGINT);
 
-    /// Real target facts (golem-plan's GLM-5.3-Flash fixture numbers).
-    fn glm() -> golem_plan::ModelFacts {
-        golem_plan::ModelFacts {
-            t_ne: 8 << 30,
-            shexp: 1 << 30,
-            n_expert: 288,
-            top_k: 8,
-            expert_layers: 42,
-            first_expert_block: 0,
-            max_plane_stride: 6_881_280,
-            expert_bytes_total: 42 * 288 * 3 * 4_718_592,
-            kv_per_token: 19_712,
-            rs_bytes: 152_630_000,
-            sparse_attn_layers: 11,
-            dense_below_ctx: 2_052,
-            exl3_k_max: 0,
-        }
-    }
-
-    fn cfg(ctx: u32, pool_gib: u64, snap: Option<u64>) -> EngineConfig {
-        EngineConfig {
-            n_ctx: ctx,
-            ram_experts_gib: pool_gib,
-            prefill_stream: true,
-            snapshot_ram_bytes: snap,
-            ..EngineConfig::default()
-        }
+        // The signal does not hide a lost engine, and no prompt follows.
+        talk.replies = vec![Err(false)].into_iter();
+        talk.lost = true;
+        let e = repl(&mut talk, &shutdown, || Ok(Input::Line("f".into()))).unwrap_err();
+        assert_eq!(e.to_string(), "failed");
     }
 
     /// Serves one canned HTTP response; returns its address.
@@ -1690,7 +1116,16 @@ mod tests {
              data: {\"error\":{\"code\":\"golem_busy\",\"message\":\"server draining\"}}\n\n\
              data: [DONE]\n\n",
         );
-        let e = stream_chat(&addr, "i1", "m", &[], 2, None, &Default::default()).unwrap_err();
+        let e = stream_chat(
+            &addr,
+            "i1",
+            "m",
+            &[],
+            2,
+            None,
+            &mut Reply::new(&Default::default()),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("server draining"), "{e}");
     }
 
@@ -1716,7 +1151,7 @@ mod tests {
             c.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let t = std::time::Instant::now();
-        assert!(stream_chat(&addr, "i1", "m", &[], 2, None, &cancel).is_err());
+        assert!(stream_chat(&addr, "i1", "m", &[], 2, None, &mut Reply::new(&cancel)).is_err());
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
@@ -1727,8 +1162,16 @@ mod tests {
     #[test]
     fn stream_chat_401_names_the_key_settings() {
         let resp = "HTTP/1.0 401 Unauthorized\r\n\r\n{\"error\":{}}";
-        let e =
-            stream_chat(&canned(resp), "i1", "m", &[], 2, None, &Default::default()).unwrap_err();
+        let e = stream_chat(
+            &canned(resp),
+            "i1",
+            "m",
+            &[],
+            2,
+            None,
+            &mut Reply::new(&Default::default()),
+        )
+        .unwrap_err();
         assert_eq!(
             e.to_string(),
             "instance i1 requires an API key; set GOLEM_API_KEY or api_key in golem.toml"
@@ -1740,7 +1183,7 @@ mod tests {
             &[],
             2,
             Some("k"),
-            &Default::default(),
+            &mut Reply::new(&Default::default()),
         )
         .unwrap_err();
         assert!(
@@ -1750,305 +1193,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fit_ram_real_target_keeps_default_snapshots() {
-        // 83 GiB free − 4 = 79; pool 63 + host 2 = 65 → 14 left ≥ default.
-        let floor = golem_plan::snapshot_bytes(152_630_000, 19_712, 100_000);
-        let off = EngineConfig {
-            prefill_stream: false,
-            ..cfg(100_000, 63, None)
-        };
-        let (snap, pool) = fit_ram(&glm(), 83 * GIB, &off).unwrap();
-        assert_eq!((snap, pool), ((2 * GIB).max(2 * floor), 63));
-        // + 11.09 GiB staging ring → 2.91 GiB left: snapshots shrink into it.
-        let (snap, pool) = fit_ram(&glm(), 83 * GIB, &cfg(100_000, 63, None)).unwrap();
-        assert_eq!(pool, 63);
-        assert!(floor <= snap && snap < (2 * GIB).max(2 * floor), "{snap}");
-    }
-
-    #[test]
-    fn fit_ram_shrinks_snapshots_then_pool_and_refuses_below_floor() {
-        let floor = golem_plan::snapshot_bytes(152_630_000, 19_712, 100_000);
-        // 70 GiB free: 66 budget − 76.09 fixed+pool → default can't fit; pool gives way.
-        let (snap, pool) = fit_ram(&glm(), 70 * GIB, &cfg(100_000, 63, None)).unwrap();
-        assert_eq!(snap, floor);
-        assert!((1..63).contains(&pool));
-        // Explicit size below the floor: refused, never clamped.
-        assert!(fit_ram(&glm(), 83 * GIB, &cfg(100_000, 63, Some(floor - 1))).is_err());
-        // No pool to shrink and no room for the floor: infeasible, suggests a ctx.
-        let e = fit_ram(&glm(), 8 * GIB, &cfg(100_000, 0, None)).unwrap_err();
-        assert!(e.0.contains("largest --ctx"), "{}", e.0);
-        // Disabled snapshots need no floor.
-        assert_eq!(
-            fit_ram(&glm(), 83 * GIB, &cfg(100_000, 63, Some(0))).unwrap(),
-            (0, 63)
-        );
-    }
-
-    /// Known digest of `b"hello parity\n"` (computed with python3 hashlib).
-    const SHA_SMALL: &str = "aec52f3eb3180f83512a00206ccd475a49683fc37607961437ae5cdf9f0dd985";
-    /// Known digest of 2.5 MiB (2621440 bytes) of 0xA5 — crosses the 1 MiB
-    /// chunk boundary twice, pinning the streamed-read behavior.
-    const SHA_CHUNKED: &str = "15012bb905af98147b23c43561f60131e7d820a874008fc5454ca85df7d7a067";
-
-    fn test_header<'a>(
-        sha: &'a str,
-        bytes: u64,
-        backend: &'a str,
-        offload: bool,
-    ) -> ParityDumpHeader<'a> {
-        ParityDumpHeader {
-            format: "golem-parity-dump",
-            version: 1,
-            model_sha256: sha,
-            model_bytes: bytes,
-            backend,
-            offload,
-            prompt_tokens: 7,
-            n_predict: 64,
-        }
-    }
-
-    fn test_steps() -> Vec<ParityStep> {
-        vec![
-            ParityStep {
-                position: 0,
-                token: 11,
-                top1: 5.5,
-                top2: 1.25,
-            },
-            ParityStep {
-                position: 1,
-                token: -3,
-                top1: 0.0,
-                top2: 0.0,
-            },
-            ParityStep {
-                position: 2,
-                token: 42,
-                top1: -7.75,
-                top2: -9.5,
-            },
-        ]
-    }
-
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "golem-cli-{}-{}-{tag}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("t")
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn parity_dump_is_valid_jsonl() {
-        let body = render_parity_dump(&test_header(SHA_SMALL, 1234, "cpu", false), &test_steps());
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 4, "1 header + 1 line per step");
-
-        let h: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(h["format"], "golem-parity-dump");
-        assert_eq!(h["version"], 1);
-        assert_eq!(h["model_sha256"], SHA_SMALL);
-        assert_eq!(h["model_bytes"], 1234);
-        assert_eq!(h["backend"], "cpu");
-        assert_eq!(h["offload"], false);
-        assert_eq!(h["prompt_tokens"], 7);
-        assert_eq!(h["n_predict"], 64);
-
-        let expected = [
-            (0u64, 11i64, 5.5f64, 1.25f64),
-            (1, -3, 0.0, 0.0),
-            (2, 42, -7.75, -9.5),
-        ];
-        for (line, &(position, token, top1, top2)) in lines[1..].iter().zip(&expected) {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert_eq!(v["position"], position);
-            assert_eq!(v["token"], token);
-            assert_eq!(v["top1"], top1);
-            assert_eq!(v["top2"], top2);
-        }
-    }
-
-    #[test]
-    fn parity_dump_field_order_is_frozen() {
-        // The dump contract fixes byte-level field order (diffable legs,
-        // deterministic artifacts); serde struct order = serialization order.
-        let body = render_parity_dump(&test_header(SHA_SMALL, 1234, "cpu", false), &test_steps());
-
-        let header = body.lines().next().unwrap();
-        assert!(header.starts_with("{\"format\":\"golem-parity-dump\",\"version\":1,"));
-        let idx = |key: &str, line: &str| line.find(key).unwrap();
-        let (sha, bytes) = (
-            idx("\"model_sha256\"", header),
-            idx("\"model_bytes\"", header),
-        );
-        let (backend, offload, prompt, npredict) = (
-            idx("\"backend\"", header),
-            idx("\"offload\"", header),
-            idx("\"prompt_tokens\"", header),
-            idx("\"n_predict\"", header),
-        );
-        assert!(
-            sha < bytes
-                && bytes < backend
-                && backend < offload
-                && offload < prompt
-                && prompt < npredict
-        );
-
-        // Step records are also key-sorted: position < token < top1 < top2.
-        let step = body.lines().nth(1).unwrap();
-        assert!(step.starts_with("{\"position\":"));
-        let (p, t, t1, t2) = (
-            idx("\"position\"", step),
-            idx("\"token\"", step),
-            idx("\"top1\"", step),
-            idx("\"top2\"", step),
-        );
-        assert!(p < t && t < t1 && t1 < t2);
-    }
-
-    #[test]
-    fn parity_dump_header_records_backend() {
-        for backend in ["cpu", "hip"] {
-            let body = render_parity_dump(&test_header(SHA_SMALL, 1, backend, false), &[]);
-            let header = body.lines().next().unwrap();
-            assert!(header.contains(&format!("\"backend\":\"{backend}\"")));
-        }
-    }
-
-    #[test]
-    fn parity_dump_header_records_offload_flag() {
-        for offload in [false, true] {
-            let body = render_parity_dump(&test_header(SHA_SMALL, 1, "cpu", offload), &[]);
-            let header = body.lines().next().unwrap();
-            assert!(header.contains(&format!("\"offload\":{offload}")));
-        }
-    }
-
-    #[test]
-    fn parity_dump_records_hash_and_bytes_never_paths() {
-        // Path-scrub policy (session-8): model identity is sha256 + byte size,
-        // never a machine-local path.
-        let dir = scratch_dir("scrub");
-        let model = dir.join("secret-model-name.gguf");
-        std::fs::write(&model, b"weights").unwrap();
-
-        let (sha, bytes) = model_identity(&model).unwrap();
-        let body = render_parity_dump(&test_header(&sha, bytes, "cpu", false), &test_steps());
-        assert!(!body.contains("secret-model-name"));
-        assert!(!body.contains(".gguf"));
-        assert!(!body.contains(dir.to_str().unwrap()));
-        let header = body.lines().next().unwrap();
-        assert!(header.contains(&format!("\"model_sha256\":\"{sha}\"")));
-        assert!(header.contains("\"model_bytes\":7"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn model_identity_matches_known_digest_and_size() {
-        let dir = scratch_dir("small");
-        let model = dir.join("model.bin");
-        std::fs::write(&model, b"hello parity\n").unwrap();
-        let (sha, bytes) = model_identity(&model).unwrap();
-        assert_eq!(sha, SHA_SMALL);
-        assert_eq!(bytes, 13);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn model_identity_streams_beyond_one_chunk() {
-        let dir = scratch_dir("chunked");
-        let model = dir.join("model.bin");
-        std::fs::write(&model, vec![0xA5u8; 2 * 1024 * 1024 + 512 * 1024]).unwrap();
-        let (sha, bytes) = model_identity(&model).unwrap();
-        assert_eq!(sha, SHA_CHUNKED);
-        assert_eq!(bytes, 2_621_440);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// Parses a `run` flag tail through the real clap definition (augment the
     /// subcommand's args onto a bare command), so the tests pin the exact
     /// flag spellings users and the suite driver rely on.
-    fn parse_run_args(argv: &[&str]) -> RunArgs {
+    pub(crate) fn parse_run_args(argv: &[&str]) -> RunArgs {
         let matches = RunArgs::augment_args(clap::Command::new("run"))
             .try_get_matches_from(argv)
             .expect("test argv must parse");
         RunArgs::from_arg_matches(&matches).expect("matches fit RunArgs")
-    }
-
-    #[test]
-    fn infer_defaults_discovers_manifest_and_keeps_explicit_flags() {
-        let dir = scratch_dir("infer");
-        let model = dir.join("model.gguf");
-        std::fs::write(&model, b"not a gguf").unwrap();
-        std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
-
-        // Bare args: manifest found next to the model, then rolled back — a
-        // junk manifest carries no expert bytes, so no pool size can be
-        // inferred and keeping the manifest would hard-error the run.
-        let mut config = parse_run_args(&["run", "model.gguf"])
-            .engine
-            .to_config("model.gguf".into(), &crate::config::Layers::none())
-            .unwrap();
-        config.model_path = model.clone();
-        let inferred = infer_defaults(&mut config, None);
-        assert_eq!(
-            config.manifest_path, None,
-            "unusable manifest → plain GGUF path, no hard error"
-        );
-        assert_eq!(
-            config.n_gpu_layers,
-            if substrate_backend() == Backend::Hip {
-                99
-            } else {
-                0
-            },
-            "HIP builds infer full offload, CPU builds stay on CPU"
-        );
-        assert_eq!(config.ram_experts_gib, 0, "no expert bytes → no pool");
-        assert!(
-            inferred == ["n-gpu-layers"] || inferred.is_empty(),
-            "only the backend offload may remain inferred: {inferred:?}"
-        );
-
-        // Explicit `--n-gpu-layers 0` keeps the run CPU-only even on HIP
-        // builds — the CPU-leg repro on GPU hardware must stay reachable.
-        let mut config = parse_run_args(&["run", "--n-gpu-layers", "0", "model.gguf"])
-            .engine
-            .to_config("model.gguf".into(), &crate::config::Layers::none())
-            .unwrap();
-        config.model_path = model.clone();
-        infer_defaults(&mut config, Some(0));
-        assert_eq!(config.n_gpu_layers, 0, "explicit 0 must not be re-inferred");
-
-        // Explicit flags win: no manifest file in the folder, no inference.
-        let mut config = parse_run_args(&[
-            "run",
-            "--n-gpu-layers",
-            "7",
-            "--ram-experts-gib",
-            "3",
-            "--manifest",
-            "/elsewhere/manifest.json",
-            "model.gguf",
-        ])
-        .engine
-        .to_config("model.gguf".into(), &crate::config::Layers::none())
-        .unwrap();
-        config.model_path = model;
-        infer_defaults(&mut config, Some(7));
-        assert_eq!(config.n_gpu_layers, 7);
-        assert_eq!(config.ram_experts_gib, 3);
-        assert_eq!(
-            config.manifest_path,
-            Some(PathBuf::from("/elsewhere/manifest.json"))
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2201,14 +1353,6 @@ mod tests {
             .to_config("model.gguf".into(), &crate::config::Layers::none())
             .unwrap();
         assert_eq!(config.io_threads, Some(4));
-    }
-
-    #[test]
-    fn preflight_refuses_an_impossible_pool_with_err_not_exit() {
-        // An overflowing lock request must return Err (a process::exit would
-        // kill this test); the RAM fit itself is `fit_ram`'s.
-        let err = preflight_mlock(Path::new("/nonexistent.gguf"), None, u64::MAX, 1).unwrap_err();
-        assert!(err.to_string().contains("--ram-experts-gib"), "{err}");
     }
 
     #[test]

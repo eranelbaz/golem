@@ -186,6 +186,11 @@ impl LoadedModel for Scheduler {
     }
 
     fn admit(&mut self, turn: Turn) -> Result<usize, EngineError> {
+        if turn.parity.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "parity steps come from Session::chat_turn_parity".into(),
+            ));
+        }
         let job = SlotJob {
             tokens: self.tokenize(&turn.rendered.prompt)?,
             sampling: turn.sampling,
