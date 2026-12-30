@@ -66,7 +66,7 @@ pub(super) fn refused(
         prefill_stream_routed_max,
         prefill_gate,
         pin,
-        full_verify,
+        full_verify: _,
     } = engine;
     let settings = [
         ("threads", text(threads), ""),
@@ -102,7 +102,6 @@ pub(super) fn refused(
         ),
         ("prefill_gate", text(prefill_gate), ""),
         ("pin", text(pin), "off"),
-        ("full_verify", on(*full_verify), "false"),
         (
             "snapshot_idle_release_min",
             text(&snapshot_idle_release_min),
@@ -409,7 +408,7 @@ mod tests {
         );
         // What the engine does anyway may be said.
         let same = "o_direct = true\nprefill_stream = true\ncpu_expert_math = false\n\
-                    prefetch = \"read\"\nvictim_ring_slots = 0\n";
+                    prefetch = \"read\"\nvictim_ring_slots = 0\nfull_verify = true\n";
         assert_eq!(err("same", &["serve", "--prefetch", "read"], same), None);
         assert_eq!(
             err("not-direct", &["serve"], "o_direct = false\n"),

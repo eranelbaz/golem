@@ -888,20 +888,8 @@ impl Session {
                 Err(e) => return Err(e.into()),
             }
         }
-        if config.read_paths.is_empty() {
-            match &config.manifest_path {
-                Some(m) => {
-                    for w in crate::verify::verify_model(&config.model_path, m, config.full_verify)?
-                    {
-                        tracing::warn!("{w}");
-                    }
-                }
-                None => tracing::warn!("no manifest: start-time model verification (R-8) skipped"),
-            }
-        } else {
-            for w in crate::verify::verify_copies(config)? {
-                tracing::warn!("{w}");
-            }
+        for w in crate::verify::verify_start(config)? {
+            tracing::warn!("{w}");
         }
         // One copy stream per hook ctx: a second device backend would hit the
         // C-side FFI abort in golem_cs_begin, and the load's self-check decode

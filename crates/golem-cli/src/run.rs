@@ -370,9 +370,7 @@ impl EngineArgs {
                 "cpu_expert_threads",
                 d.cpu_expert_threads,
             )?,
-            manifest_path: l
-                .opt(self.manifest.clone(), "manifest")?
-                .map(|p| crate::config::expand_tilde(p, l.env)),
+            manifest_path: manifest_setting(self.manifest.clone(), l)?,
             read_paths: crate::disks::read_copies(&l.file, l.env)?,
             timing_csv: l.opt(self.timing_csv.clone(), "timing_csv")?,
             routing_trace: l.opt(self.routing_trace.clone(), "routing_trace")?,
@@ -409,6 +407,15 @@ impl EngineArgs {
             ..d
         })
     }
+}
+
+/// The `manifest` setting, tilde expanded.
+pub(crate) fn manifest_setting(
+    flag: Option<PathBuf>,
+    l: &crate::config::Layers<'_>,
+) -> Result<Option<PathBuf>, crate::config::ConfigError> {
+    Ok(l.opt(flag, "manifest")?
+        .map(|p| crate::config::expand_tilde(p, l.env)))
 }
 
 /// A configuration the §10 RAM arithmetic cannot fit; surfaced as

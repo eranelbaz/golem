@@ -2,7 +2,7 @@
 //! fit and the mlock preflight.
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use golem_engine::config::{EngineConfig, PrefetchMode};
@@ -183,6 +183,11 @@ fn fit_ram(
     )))
 }
 
+/// The `manifest.json` in the model's folder.
+pub(super) fn manifest_beside(model: &Path) -> Option<PathBuf> {
+    Some(model.parent()?.join("manifest.json")).filter(|m| m.is_file())
+}
+
 /// §9 defaults: infer what the model folder and the compiled backend already
 /// decide — explicit flags always win (`to_config` ran first). Order matters:
 /// the manifest is located before the pool is sized, so the size can derive
@@ -194,13 +199,10 @@ fn infer_defaults(
 ) -> Vec<&'static str> {
     let mut inferred = Vec::new();
     if config.manifest_path.is_none()
-        && let Some(dir) = config.model_path.parent()
+        && let Some(m) = manifest_beside(&config.model_path)
     {
-        let m = dir.join("manifest.json");
-        if m.is_file() {
-            config.manifest_path = Some(m);
-            inferred.push("manifest");
-        }
+        config.manifest_path = Some(m);
+        inferred.push("manifest");
     }
     if explicit_gpu_layers.is_none()
         && config.n_gpu_layers == 0
@@ -315,7 +317,6 @@ fn expert_plane_bytes(model: &Path, manifest: Option<&Path>) -> Result<u64, Box<
 pub(super) mod tests {
     use super::*;
     use crate::run::tests::parse_run_args;
-    use std::path::PathBuf;
 
     const GIB: u64 = 1 << 30;
 

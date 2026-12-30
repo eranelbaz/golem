@@ -22,6 +22,20 @@ pub fn verify_model(
     verify_shards(model.parent().unwrap_or(Path::new(".")), &m, full)
 }
 
+/// The check a load runs: every `read_paths` copy, else the shards beside the
+/// model against the manifest. Returns warnings.
+pub fn verify_start(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+    if !config.read_paths.is_empty() {
+        return verify_copies(config);
+    }
+    match &config.manifest_path {
+        Some(m) => verify_model(&config.model_path, m, config.full_verify),
+        None => Ok(vec![
+            "no manifest: start-time model verification (R-8) skipped".into(),
+        ]),
+    }
+}
+
 /// Checks every copy, against each other and against a manifest.
 pub fn verify_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
     let bad = |e: golem_store::StoreError| EngineError::InvalidModel(e.to_string());

@@ -99,6 +99,9 @@ fn manifest_check_error(path: &Path, e: EngineError) -> EngineError {
 /// The copies by `read_paths`, which come with their ratios' list, else by the
 /// model's manifest.
 fn replicas(cfg: &EngineConfig) -> Result<(Replicas, Vec<ReadCopy>), EngineError> {
+    if cfg.full_verify && cfg.manifest_path.is_none() {
+        tracing::warn!("no manifest: full_verify has nothing to check");
+    }
     if !cfg.read_paths.is_empty() {
         let bad = |e: &dyn std::fmt::Display| EngineError::InvalidConfig(e.to_string());
         check_copies(&cfg.read_paths, &safetensors).map_err(|e| bad(&e))?;
@@ -130,7 +133,7 @@ fn replicas(cfg: &EngineConfig) -> Result<(Replicas, Vec<ReadCopy>), EngineError
     let bad = |e: &dyn std::fmt::Display| manifest_error(path, e);
     let manifest = load_manifest(path).map_err(|e| bad(&e))?;
     let copies = ReplicaRegistry::open(&manifest).map_err(|e| bad(&e))?;
-    for warning in verify_shards(&cfg.model_path, &manifest, false)
+    for warning in verify_shards(&cfg.model_path, &manifest, cfg.full_verify)
         .map_err(|e| manifest_check_error(path, e))?
         .into_iter()
         .chain(copies.shared_device_warnings())
@@ -1519,6 +1522,19 @@ pub(super) mod tests {
         write(8);
         let e = super::replicas(&config).unwrap_err().to_string();
         assert!(e.contains("does not list n.safetensors"), "{e}");
+    }
+
+    #[test]
+    fn full_verify_rehashes_the_model_folder_and_every_copy() {
+        let ((_, mut single), _) = copied(8);
+        let (_, mut split) = split("full", &[0; 8]);
+        split.manifest_path = single.manifest_path.clone();
+        for config in [&mut single, &mut split] {
+            super::replicas(config).unwrap();
+            config.full_verify = true;
+            let e = super::replicas(config).unwrap_err().to_string();
+            assert!(e.contains("sha256"), "{e}");
+        }
     }
 
     #[test]

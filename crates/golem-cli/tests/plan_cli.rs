@@ -192,3 +192,64 @@ fn sub_gib_ram_experts_is_refused() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["input"]["experts"]["Pooled"]["ram_experts"], 1u64 << 30);
 }
+
+/// Plan runs `serve`'s start-time manifest check, on the manifest and copies
+/// `serve` would use, without the full re-hash.
+#[test]
+fn a_stale_manifest_fails_the_plan() {
+    let rt = common::tempdir_env();
+    let dir = rt.join("config/golem");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, second) = (rt.join("first"), rt.join("second"));
+    for d in [&first, &second] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::copy(common::tiny_moe_path(), d.join("m.gguf")).unwrap();
+    }
+    let len = std::fs::metadata(first.join("m.gguf")).unwrap().len();
+    let write = |at: std::path::PathBuf, bytes: u64| {
+        let text = serde_json::json!({"name": "m", "repo": "r", "revision": "v", "quant": "q",
+            "shards": [{"file": "m.gguf", "bytes": bytes, "sha256": "0".repeat(64),
+                "replicas": [first]}]});
+        std::fs::write(at, text.to_string()).unwrap();
+    };
+    let run = |toml: String| {
+        std::fs::write(dir.join("golem.toml"), toml).unwrap();
+        common::golem_cmd(&rt)
+            .args(["plan", "--vram-gib", "24", "--ctx", "256"])
+            .env("HOME", &rt)
+            .output()
+            .unwrap()
+    };
+    let fails = |toml: String, why: &str| {
+        let out = run(toml);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{why}: {err}");
+    };
+    let passes = |toml: String| {
+        let out = run(toml);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+    };
+    let model = format!("model = {:?}\n", first.join("m.gguf"));
+    let stale = format!("size {len} != manifest {}", len + 1);
+
+    let beside = first.join("manifest.json");
+    write(beside.clone(), len + 1);
+    fails(model.clone(), &stale);
+    // The sha256 is wrong: only a full re-hash would see it.
+    write(beside.clone(), len);
+    passes(format!("full_verify = true\n{model}"));
+
+    write(rt.join("named.json"), len + 1);
+    fails(format!("manifest = \"~/named.json\"\n{model}"), &stale);
+    std::fs::remove_file(beside).unwrap();
+
+    let at = golem_store::disk::mount_point(&second).unwrap();
+    let split = format!(
+        "[disks.x]\nat = {at:?}\nratio = 1\n[disks.y]\nat = {at:?}\nratio = 1\n\
+         [models.m]\npath = \"m.gguf\"\nread_paths.x = {first:?}\nread_paths.y = {second:?}\n"
+    );
+    passes(split.clone());
+    std::fs::write(second.join("m.gguf"), b"short").unwrap();
+    fails(split, "y");
+}
