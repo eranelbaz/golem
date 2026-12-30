@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
-use golem_engine::verify::verify_shards;
+use golem_engine::verify::{verify_manifest_copies, verify_shards};
 use golem_engine::{
     ChatTemplates, EngineError, FinishReason, OutputParser, ParityStep, Rendered, SlotEvent,
     TurnOutcome, TurnRequest,
@@ -82,35 +82,56 @@ fn safetensors(dir: &Path) -> std::io::Result<Vec<String>> {
 /// Shard file → the folders holding a copy of it.
 type Replicas = BTreeMap<String, Vec<PathBuf>>;
 
+/// A stale manifest in the folder must be named, or the failure looks like the
+/// model's.
+fn manifest_error(path: &Path, e: &dyn std::fmt::Display) -> EngineError {
+    EngineError::InvalidConfig(format!("manifest {}: {e}", path.display()))
+}
+
+/// A manifest check's error; its own text calls every model GGUF.
+fn manifest_check_error(path: &Path, e: EngineError) -> EngineError {
+    match e {
+        EngineError::InvalidModel(m) => manifest_error(path, &m),
+        e => manifest_error(path, &e),
+    }
+}
+
 /// The copies by `read_paths`, which come with their ratios' list, else by the
 /// model's manifest.
 fn replicas(cfg: &EngineConfig) -> Result<(Replicas, Vec<ReadCopy>), EngineError> {
     if !cfg.read_paths.is_empty() {
-        if let Some(path) = &cfg.manifest_path {
-            tracing::warn!("read_paths is set: manifest {} is ignored", path.display());
-        }
         let bad = |e: &dyn std::fmt::Display| EngineError::InvalidConfig(e.to_string());
         check_copies(&cfg.read_paths, &safetensors).map_err(|e| bad(&e))?;
+        let warnings = verify_manifest_copies(cfg).map_err(|e| match &cfg.manifest_path {
+            Some(path) => manifest_check_error(path, e),
+            None => e,
+        })?;
+        for warning in warnings {
+            tracing::warn!("{warning}");
+        }
         let dirs: Vec<_> = cfg.read_paths.iter().map(|c| c.dir.clone()).collect();
         let files = safetensors(&cfg.model_path).map_err(|e| bad(&e))?;
+        // As in gguf mode, a manifest lists every weight file.
+        if let Some(path) = &cfg.manifest_path {
+            let listed = load_manifest(path).map_err(|e| manifest_error(path, &e))?;
+            if let Some(f) = files
+                .iter()
+                .find(|f| !listed.shards.iter().any(|s| s.file == **f))
+            {
+                return Err(manifest_error(path, &format!("does not list {f}")));
+            }
+        }
         let map = files.into_iter().map(|f| (f, dirs.clone())).collect();
         return Ok((map, cfg.read_paths.clone()));
     }
     let Some(path) = &cfg.manifest_path else {
         return Ok(Default::default());
     };
-    // A stale manifest in the folder must be named, or the failure looks like the model's.
-    let bad = |e: &dyn std::fmt::Display| {
-        EngineError::InvalidConfig(format!("manifest {}: {e}", path.display()))
-    };
+    let bad = |e: &dyn std::fmt::Display| manifest_error(path, e);
     let manifest = load_manifest(path).map_err(|e| bad(&e))?;
     let copies = ReplicaRegistry::open(&manifest).map_err(|e| bad(&e))?;
     for warning in verify_shards(&cfg.model_path, &manifest, false)
-        // Its own text calls every model GGUF.
-        .map_err(|e| match e {
-            EngineError::InvalidModel(m) => bad(&m),
-            e => bad(&e),
-        })?
+        .map_err(|e| manifest_check_error(path, e))?
         .into_iter()
         .chain(copies.shared_device_warnings())
     {
@@ -1473,18 +1494,31 @@ pub(super) mod tests {
         assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
     }
 
+    /// As in gguf mode: the manifest's checks apply to every copy, `read_paths`
+    /// replaces its list of copies.
     #[test]
-    fn a_manifest_beside_read_paths_is_warned_about() {
-        let (_, mut config) = split("warned", &[0; 8]);
-        config.manifest_path = Some("/m/manifest.json".into());
-        let path = config.model_path.join("log");
-        let log = std::fs::File::create(&path).unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(std::sync::Arc::new(log))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || super::replicas(&config).unwrap());
-        let out = std::fs::read_to_string(path).unwrap();
-        assert!(out.contains("/m/manifest.json"), "{out}");
+    fn a_manifest_beside_read_paths_checks_every_copy() {
+        let (_, mut config) = split("checked", &[0; 8]);
+        let manifest = config.model_path.join("manifest.json");
+        config.manifest_path = Some(manifest.clone());
+        let write = |bytes: u64| {
+            let text = json!({"name": "m", "repo": "r", "revision": "v", "quant": "q",
+                "shards": [{"file": "m.safetensors", "bytes": bytes, "sha256": "0".repeat(64),
+                    "replicas": ["/elsewhere"]}]});
+            std::fs::write(&manifest, text.to_string()).unwrap();
+        };
+        write(8);
+        let (map, _) = super::replicas(&config).unwrap();
+        assert_eq!(map["m.safetensors"].len(), 2);
+        write(9);
+        let e = super::replicas(&config).unwrap_err().to_string();
+        assert!(e.contains("size 8 != manifest 9"), "{e}");
+        for c in &config.read_paths {
+            std::fs::write(c.dir.join("n.safetensors"), [0; 8]).unwrap();
+        }
+        write(8);
+        let e = super::replicas(&config).unwrap_err().to_string();
+        assert!(e.contains("does not list n.safetensors"), "{e}");
     }
 
     #[test]

@@ -22,8 +22,7 @@ pub fn verify_model(
     verify_shards(model.parent().unwrap_or(Path::new(".")), &m, full)
 }
 
-/// Checks every copy; a manifest's checksums apply to each. Copy times
-/// differ, so its `mtime` does not.
+/// Checks every copy, against each other and against a manifest.
 pub fn verify_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
     let bad = |e: golem_store::StoreError| EngineError::InvalidModel(e.to_string());
     let first = config.model_path.file_name().unwrap_or_default();
@@ -33,6 +32,13 @@ pub fn verify_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> 
             .map_err(std::io::Error::other)
     };
     golem_store::check_copies(&config.read_paths, &list).map_err(bad)?;
+    verify_manifest_copies(config)
+}
+
+/// Applies a manifest's checks to every `read_paths` copy; its list of copies
+/// is not used. Copy times differ, so its `mtime` is not either.
+pub fn verify_manifest_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+    let bad = |e: golem_store::StoreError| EngineError::InvalidModel(e.to_string());
     let mut warnings = Vec::new();
     let Some(path) = &config.manifest_path else {
         return Ok(warnings);
