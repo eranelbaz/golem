@@ -15,7 +15,7 @@ use golem_engine::timing::TimingRecorder;
 
 use super::config::engine_config;
 use super::nll::score_documents;
-use super::parity::one_shot_parity;
+use super::parity;
 use crate::run::{
     Admitted, RunArgs, Talk, attach_or_admit, fork_commit, one_shot, repl, resolved_config_line,
 };
@@ -97,6 +97,7 @@ pub(super) fn run(
         f.flush()?;
     }
 
+    let mut recorded = None;
     let result = if let (Some(input), Some(out)) = (&args.nll_tokens, &args.nll_out) {
         let mut sch = golem_engine::Scheduler::new(session)?;
         let scored = score_documents(
@@ -111,14 +112,9 @@ pub(super) fn run(
         scored
     } else {
         match (&args.prompt, &args.parity_dump) {
-            (Some(prompt), Some(dump)) => one_shot_parity(
-                &mut session,
-                model,
-                prompt,
-                dump,
-                config.n_predict,
-                &shutdown,
-            ),
+            (Some(prompt), Some(_)) => {
+                parity::record(&mut session, prompt, &shutdown).map(|r| recorded = Some(r))
+            }
             (Some(prompt), None) => one_shot(
                 &mut Llama {
                     session: &mut session,
@@ -211,7 +207,13 @@ pub(super) fn run(
             eprintln!("golem: timing CSV trailer: {e}");
         }
     }
-    result
+    result?;
+    // Frees the card and the pool before the long hash.
+    drop(session);
+    if let (Some(dump), Some(turn)) = (&args.parity_dump, recorded) {
+        parity::write(&turn, model, dump, config.n_predict, &shutdown)?;
+    }
+    Ok(())
 }
 
 /// End-of-run RAM pool line (stderr and `# pool …` CSV trailer, §11).

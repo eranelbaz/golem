@@ -805,6 +805,33 @@ fn a_closed_stdout_cancels_the_turn_and_closes_the_engine() {
     }
 }
 
+/// `golem run … 2>&1 | head`: nothing can be said about the closed pipe.
+#[test]
+fn a_closed_pipe_for_both_streams_ends_a_run_of_either_engine() {
+    use std::io::Read;
+    let gguf = common::tempdir_env();
+    let mut llama = common::golem_cmd(&gguf);
+    llama.args(["run", &tiny_moe(), "--allow-overcommit", "--prompt", "hi"]);
+    let exl3 = fake_engine(LOADED);
+    let fake = exl3_run(&exl3, &["--prompt", "endless"]);
+    for (rt, mut c) in [(gguf, llama), (exl3, fake)] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut child = c
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        // Or it holds the write end open.
+        drop(c);
+        reader.read_exact(&mut [0]).unwrap();
+        drop(reader);
+        let code = child.wait().unwrap().code();
+        assert_eq!(code, Some(128 + libc::SIGPIPE));
+        assert_eq!(entries(&rt), Vec::<PathBuf>::new());
+    }
+}
+
 #[test]
 fn a_closed_stdout_ends_a_gguf_run_and_an_attached_one() {
     for (attached, prompt) in [(false, true), (false, false), (true, true), (true, false)] {

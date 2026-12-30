@@ -4,6 +4,22 @@
 
 use clap::{Parser, Subcommand};
 
+/// std's panics when stderr is closed, as in `golem run … 2>&1 | head`.
+macro_rules! eprint {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($t)*);
+    }};
+}
+
+/// See [`eprint!`].
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod config;
 mod engine;
 mod list;
@@ -102,6 +118,8 @@ fn init_tracing(json: bool, default: &str) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     let b = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // It would report a closed stderr there, and panic.
+        .log_internal_errors(false)
         .with_env_filter(filter);
     let _ = if json {
         b.json().try_init()
@@ -243,13 +261,8 @@ fn envelope(e: &(dyn std::error::Error + 'static)) -> ErrorEnvelope {
     } else if e.is::<stop::StopTimeout>() {
         ErrorCode::StopTimeout
     } else if e.is::<run::PlanInfeasible>()
-        || matches!(
-            e.downcast_ref::<golem_engine::error::EngineError>(),
-            Some(
-                golem_engine::error::EngineError::PlanInfeasible(_)
-                    | golem_engine::error::EngineError::Exl3Infeasible(_)
-            )
-        )
+        || e.downcast_ref::<golem_engine::error::EngineError>()
+            .is_some_and(golem_engine::error::EngineError::is_infeasible)
     {
         ErrorCode::PlanInfeasible
     } else {

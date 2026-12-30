@@ -101,6 +101,14 @@ pub enum EngineError {
     VictimRingUnavailable,
 }
 
+impl EngineError {
+    /// The model does not fit this machine: `golem_plan_infeasible` (§8.4),
+    /// whatever the engine.
+    pub fn is_infeasible(&self) -> bool {
+        matches!(self, Self::PlanInfeasible(_) | Self::Exl3Infeasible(_))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

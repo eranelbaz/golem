@@ -1397,11 +1397,22 @@ impl Session {
         messages: &[ChatTurn<'_>],
         steps: &mut Vec<ParityStep>,
     ) -> Result<u32, EngineError> {
+        Ok(self
+            .turn_parity(&TurnRequest::new(messages), steps)?
+            .completion_tokens)
+    }
+
+    /// [`Session::chat_turn_parity`] for any request.
+    pub fn turn_parity(
+        &mut self,
+        req: &TurnRequest<'_>,
+        steps: &mut Vec<ParityStep>,
+    ) -> Result<TurnOutcome, EngineError> {
         steps.clear();
         self.slots[0].parity = Some(std::mem::take(steps));
-        let out = self.turn(&TurnRequest::new(messages), &mut |_| {});
+        let out = self.turn(req, &mut |_| {});
         *steps = self.slots[0].parity.take().unwrap_or_default();
-        Ok(out?.completion_tokens)
+        out
     }
 
     /// Snapshot restores attempted (a prefix hit); 0 when snapshots are off.
