@@ -263,6 +263,11 @@ impl StoreExpertSource {
                 })
             })?;
 
+        let live = match arch_kv_int(&kvs, "block_count") {
+            Some(_) => Some(golem_gguf::live_layers(&kvs)?),
+            None => None,
+        };
+
         // tensor name → (shard, absolute base, row stride, n_experts).
         let mut tables: HashMap<String, (usize, u64, u64, u32)> = HashMap::new();
         // Per-shard expert-tensor signatures (tensor-table offset, ggml
@@ -379,8 +384,15 @@ impl StoreExpertSource {
 
         let index = match manifest.expert_index.clone().filter(|i| !i.is_empty()) {
             Some(index) => index,
+            // MTP/NextN blocks are never pool layers, as in the GGUF source.
             None => tables
                 .iter()
+                .filter(|(name, _)| {
+                    let blk = blk_of(name);
+                    live.as_ref()
+                        .zip(blk)
+                        .is_none_or(|(live, blk)| live.contains(&blk))
+                })
                 .map(|(name, &(_, _, stride, experts))| ExpertIndexEntry {
                     tensor: name.clone(),
                     experts,
@@ -1076,6 +1088,47 @@ mod tests {
         let path = dir.join("manifest.json");
         std::fs::write(&path, json).unwrap();
         (path, d0, d1)
+    }
+
+    #[test]
+    fn a_derived_index_leaves_out_nextn_layers() {
+        let dir =
+            std::env::temp_dir().join(format!("golem-store-src-nextn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kv = |key: &str, value| xtask::gguf::GgufKv {
+            key: key.into(),
+            value,
+        };
+        use xtask::gguf::GgufValue::{Str, U32};
+        let kvs = [
+            kv("general.architecture", Str("glm4moe".into())),
+            kv("glm4moe.leading_dense_block_count", U32(1)),
+            kv("glm4moe.block_count", U32(3)),
+            kv("glm4moe.nextn_predict_layers", U32(1)),
+        ];
+        let tensors: Vec<_> = [1, 2]
+            .map(|blk| {
+                let meta = xtask::gguf::GgufTensorMeta {
+                    name: format!("blk.{blk}.ffn_up_exps.weight"),
+                    dims: vec![4, 1, u64::from(N_EXPERTS)],
+                    ggml_type: 0,
+                };
+                (meta, vec![0u8; 2 * STRIDE as usize])
+            })
+            .into();
+        let f = std::fs::File::create(dir.join("m.gguf")).unwrap();
+        xtask::gguf::write_gguf(&mut &f, &kvs, &tensors).unwrap();
+        let copies = [golem_store::ReadCopy {
+            alias: "nextn".into(),
+            at: dir.clone(),
+            dir: dir.clone(),
+            ratio: 1,
+        }];
+        let queue = Arc::new(ChunkQueue::new(1, None).with_copies(&copies));
+        let src =
+            StoreExpertSource::open_copies(&dir.join("m.gguf"), &copies, None, queue).unwrap();
+        let live: Vec<_> = src.planes.iter().flatten().collect();
+        assert_eq!(live.len(), 1, "blk.2 is the NextN block");
     }
 
     #[test]

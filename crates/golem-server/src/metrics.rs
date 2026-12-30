@@ -275,6 +275,11 @@ pub(crate) fn render(h: &HealthState) -> String {
             "# HELP golem_expert_read_bytes_total Expert bytes read, by disk alias\n# TYPE golem_expert_read_bytes_total counter"
         );
         for (disk, bytes) in disks {
+            // Label values escape backslash, quote and newline.
+            let disk = disk
+                .replace('\\', r"\\")
+                .replace('"', "\\\"")
+                .replace('\n', r"\n");
             let _ = writeln!(
                 labeled,
                 "golem_expert_read_bytes_total{{disk=\"{disk}\"}} {bytes}"
@@ -573,6 +578,16 @@ mod tests {
         );
         h.metrics.lock().unwrap().stream = None;
         assert!(!render(&h).contains("golem_stream_"));
+    }
+
+    #[test]
+    fn a_disk_alias_is_escaped_in_its_label() {
+        golem_store::bytes_counter("q\"b\\n\nz").fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        let out = render(&HealthState::new());
+        assert!(
+            out.contains(r#"golem_expert_read_bytes_total{disk="q\"b\\n\nz"} 3"#),
+            "{out}"
+        );
     }
 
     #[test]

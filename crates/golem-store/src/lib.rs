@@ -49,10 +49,7 @@ pub use manifest::{ExpertIndexEntry, ModelManifest, ShardEntry, load_manifest};
 pub use queue::{
     ChunkQueue, DEFAULT_IO_DEPTH, ReadBatch, ReadHandle, ReadJob, recycle, resolve_io_depth,
 };
-pub use replica::{
-    ReplicaHealth, ReplicaRegistry, ReplicaSlot, ShardReplicas, parent_device_name,
-    physical_device_name,
-};
+pub use replica::{ReplicaHealth, ReplicaRegistry, ReplicaSlot, ShardReplicas};
 pub use stripe::{CHUNK, plan_aligned};
 
 use std::path::PathBuf;

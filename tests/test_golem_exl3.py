@@ -996,7 +996,7 @@ def test_only_pinned_pages_count_as_locked():
 
 def test_the_tiers_are_the_forks_counts():
     stats = dict(needed = 10, vram_hits = 7, ram_hits = 2, disk_reads = 3, copies = 4)
-    stream = SimpleNamespace(ram_of = {1: 1, 2: 2}, num_ram = 36, stats = stats, read_bytes = [8, 4])
+    stream = SimpleNamespace(ram_of = {1: 1, 2: 2}, num_ram = 36, stats = stats, read_bytes = [8, 4], count_reads = lambda: None)
     torch = SimpleNamespace(cuda = SimpleNamespace(mem_get_info = lambda _: (1, 4)))
     assert golem_exl3.Engine.read_tiers(torch, 32, stream) == dict(
         vram_free = 1, vram_total = 4, ram_fill = 0.5, experts = dict(needed = 10, vram_hits = 7, ram_hits = 2, disk_reads = 3, read_bytes = [8, 4]))
@@ -1208,6 +1208,7 @@ def test_reads_follow_the_ratios(monkeypatch, tmp_path):
         stream.ram_read[slot].result()
         got.append(stream.ram_view[slot * stream.ram_stride + 100])     # the copy's fill byte
     assert got.count(1) == 20 and got.count(2) == 10
+    stream.count_reads()
     assert stream.read_bytes == [20 * 5000, 10 * 5000]
 
 
@@ -1223,7 +1224,43 @@ def test_the_share_of_a_lost_copy_is_read_from_the_other(monkeypatch, tmp_path):
         stream.ram_read[slot].result()
         assert stream.ram_view[slot * stream.ram_stride + 100] == 2
     assert stream.lost.keys() == {paths[0]}
+    stream.count_reads()
     assert stream.read_bytes == [0, 3 * 5000]
+
+
+@exl3_env
+def test_every_read_is_counted_once_whether_or_not_it_is_used(monkeypatch, tmp_path):
+    stream, module, _ = two_copy_stream(monkeypatch, tmp_path, "m.safetensors", ratios = [1, 1])
+    stream.add_layer(module)
+    used, guess = stream._start_read(0, False), stream._start_read(1, False)
+    stream._finish_read(0, used)
+    stream.ram_read[guess].result()
+    stream.free_ram.append(used)
+    stream._start_read(0, False)                        # the finished read's slot again
+    stream.ram_read[used].result()
+    stream.count_reads()
+    stream.count_reads()
+    assert stream._finish_read(1, guess) is None
+    assert sum(stream.read_bytes) == 3 * 5000
+
+    reused = stream._start_read(0, False)               # an unused read, when its slot is reused
+    stream.ram_read[reused].result()
+    stream.free_ram.append(reused)
+    stream._start_read(1, False)
+    assert sum(stream.read_bytes) == 4 * 5000
+    stream._reset()                                     # and one nothing has looked at
+    assert sum(stream.read_bytes) == 5 * 5000
+
+    real = stream._read_once
+    def fail(*a):
+        raise OSError(5, "Input/output error")
+    stream._read_once = fail
+    failed = stream._start_read(0, False)
+    assert stream.ram_read[failed].exception() is not None
+    stream.count_reads()
+    assert stream._finish_read(0, failed) is not None
+    stream._read_once = real
+    assert sum(stream.read_bytes) == 5 * 5000
 
 
 @exl3_env

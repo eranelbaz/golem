@@ -86,6 +86,9 @@ type Replicas = BTreeMap<String, Vec<PathBuf>>;
 /// model's manifest.
 fn replicas(cfg: &EngineConfig) -> Result<(Replicas, Vec<ReadCopy>), EngineError> {
     if !cfg.read_paths.is_empty() {
+        if let Some(path) = &cfg.manifest_path {
+            tracing::warn!("read_paths is set: manifest {} is ignored", path.display());
+        }
         let bad = |e: &dyn std::fmt::Display| EngineError::InvalidConfig(e.to_string());
         check_copies(&cfg.read_paths, &safetensors).map_err(|e| bad(&e))?;
         let dirs: Vec<_> = cfg.read_paths.iter().map(|c| c.dir.clone()).collect();
@@ -1468,6 +1471,20 @@ pub(super) mod tests {
         assert!(message.contains("differs-y"), "{message}");
         stop(w);
         assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
+    }
+
+    #[test]
+    fn a_manifest_beside_read_paths_is_warned_about() {
+        let (_, mut config) = split("warned", &[0; 8]);
+        config.manifest_path = Some("/m/manifest.json".into());
+        let path = config.model_path.join("log");
+        let log = std::fs::File::create(&path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::sync::Arc::new(log))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || super::replicas(&config).unwrap());
+        let out = std::fs::read_to_string(path).unwrap();
+        assert!(out.contains("/m/manifest.json"), "{out}");
     }
 
     #[test]

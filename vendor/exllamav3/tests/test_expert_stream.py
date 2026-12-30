@@ -36,7 +36,7 @@ def stream(tmp_path, monkeypatch):
     es.copy_stream = SimpleNamespace(synchronize = lambda: None, record_event = lambda: event)
     es.readers = ThreadPoolExecutor(1)
     fd = os.open(path, os.O_RDONLY)
-    es.fds, es.copies, es.lost, es.local, es.ratios = {str(path): fd}, 1, {}, threading.local(), []
+    es.fds, es.copies, es.lost, es.local, es.ratios, es.ram_read = {str(path): fd}, 1, {}, threading.local(), [], []
     es.where = [[((((fd, str(path)),),), gid * SPAN) for gid in range(EXPERTS)]]
     es._reset()
     es.reset_stats()

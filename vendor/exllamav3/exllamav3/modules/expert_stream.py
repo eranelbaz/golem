@@ -117,7 +117,7 @@ class ExpertStream:
         self.ratios = list(module.config.infer_params.moe_stream_ratios)
         self.assigned = [0] * len(self.ratios)
         self.read_bytes = [0] * len(self.ratios)
-        self.count_lock = threading.Lock()
+        self.ram_read = []
         self.close_files = weakref.finalize(self, _close_files, self.fds)
         self.predict = os.environ.get("EXL3_MOE_STREAM_PREDICT", "1") != "0"
 
@@ -148,6 +148,7 @@ class ExpertStream:
     def _reset(self):
         """Forget everything resident, once no read or copy is running"""
         self.readers.shutdown()
+        self.count_reads()
         self.copy_stream.synchronize()
         self.readers, self.local = reader_pool(self.copies)
         self.slot_of = OrderedDict()                                # expert -> VRAM slot, least recent first
@@ -310,7 +311,9 @@ class ExpertStream:
 
 
     def _read(self, gid: int, ram_slot: int, copy: int | None = None):
-        """`copy` first (picked by ratio), or without ratios this thread's copy, then the others in rotation.
+        """Returns, with ratios, the copy that served the expert and its bytes, for `_count`.
+
+        `copy` first (picked by ratio), or without ratios this thread's copy, then the others in rotation.
         Each gets a second try: a passing error would otherwise count as a lost disk. A copy that fails both
         while another reads the expert is tried last for RETRY_S, then tried as before. It is logged the first
         time only"""
@@ -335,10 +338,7 @@ class ExpertStream:
                     if new:
                         with contextlib.suppress(OSError, ValueError):
                             print(f"expert stream: cannot read {bad}: {why}", file = sys.stderr, flush = True)
-                if self.ratios:
-                    with self.count_lock:
-                        self.read_bytes[self.copy_of[path]] += self.spans[gid // self.num_experts]
-                return
+                return (self.copy_of[path], self.spans[gid // self.num_experts]) if self.ratios else None
             failed += ((path, error),)
         raise ExpertReadError(f"expert {gid}: " + "; ".join(f"{path}: {why}" for path, why in failed)) from error
 
@@ -366,7 +366,7 @@ class ExpertStream:
             ram_slot = self.free_ram.pop() if self.free_ram else self.ram_of.popitem(last = False)[1]
         # An abandoned read or a queued copy may still be using the slot. Whether that read failed no longer matters
         if self.ram_read[ram_slot] is not None:
-            self.ram_read[ram_slot].exception()
+            self._count(self.ram_read[ram_slot])
         if self.ram_event[ram_slot] is not None:
             self.ram_event[ram_slot].synchronize()
             self.ram_event[ram_slot] = None
@@ -375,6 +375,22 @@ class ExpertStream:
             self.ram_of[gid] = ram_slot
         self.stats["disk_reads"] += 1
         return ram_slot
+
+
+    def _count(self, read):
+        """Add a read's bytes to `read_bytes`, waiting for it. Called once per read, by the thread that drops it,
+        so reader threads never contend on the count"""
+        if read.exception() is None and read.result() is not None:
+            copy, span = read.result()
+            self.read_bytes[copy] += span
+
+
+    def count_reads(self):
+        """Count the finished reads nothing has waited for (guesses not used yet)"""
+        for slot, read in enumerate(self.ram_read):
+            if read is not None and read.done() and read.exception() is None:
+                self._count(read)
+                self.ram_read[slot] = None
 
 
     def _is_reading(self, gid: int) -> bool:
@@ -388,6 +404,7 @@ class ExpertStream:
         read = self.ram_read[ram_slot]
         if read is None:
             return None
+        self._count(read)
         error = read.exception()
         if error is not None and self.ram_of.get(gid) == ram_slot:
             del self.ram_of[gid]

@@ -878,6 +878,8 @@ class Engine:
     @staticmethod
     def read_tiers(torch, staging, stream):
         free, total = torch.cuda.mem_get_info(0)
+        if stream is not None:
+            stream.count_reads()
         return dict(
             vram_free = free, vram_total = total,
             ram_fill = None if stream is None else len(stream.ram_of) / (stream.num_ram - staging),

@@ -403,6 +403,8 @@ pub(super) mod tests {
                 dir: "/m".into(),
                 ratio: 1,
             }],
+            // A split ignores the manifest.
+            manifest_path: Some("/m/manifest.json".into()),
             ..Default::default()
         };
         let inferred = infer_defaults(&mut config, Some(0), |_, manifest| {
