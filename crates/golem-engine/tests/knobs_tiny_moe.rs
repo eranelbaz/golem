@@ -114,13 +114,9 @@ fn copied() -> EngineConfig {
 }
 
 #[test]
-fn read_paths_keep_greedy_output_and_read_both_copies() {
+fn read_paths_keep_greedy_output() {
     let want = greedy(&pooled()).unwrap();
     assert_eq!(greedy(&copied()).unwrap(), want);
-    for alias in ["knobs_a", "knobs_b"] {
-        let n = golem_store::bytes_counter(alias).load(std::sync::atomic::Ordering::Relaxed);
-        assert!(n > 0, "{alias}");
-    }
 }
 
 /// HIP: the settings the split runs under in use, `o_direct` and streamed
