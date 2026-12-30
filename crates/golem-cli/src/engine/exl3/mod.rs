@@ -76,6 +76,10 @@ impl Engine for Exl3Engine {
         "an EXL3 model"
     }
 
+    fn folder_models(&self) -> bool {
+        true
+    }
+
     fn detects(&self, path: &Path) -> bool {
         /// The file has tens of MB of tensor names besides.
         #[derive(serde::Deserialize)]

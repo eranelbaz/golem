@@ -3,11 +3,13 @@
 use std::error::Error;
 
 use golem_api::{ErrorCode, ErrorEnvelope};
+use golem_engine::config::EngineConfig;
 use golem_plan::{ModelFacts, PlanInput, PlanReport, WS_MEASURED};
 
+use super::config::manifest_beside;
 use super::device_cache_k_bytes;
 use crate::plan::{GIB, PlanArgs, bytes, machine, table};
-use crate::run::Gib;
+use crate::run::{Gib, manifest_setting};
 
 /// The three §10 governing numbers.
 #[derive(Debug, serde::Serialize)]
@@ -48,7 +50,22 @@ pub(super) fn plan(
 ) -> Result<i32, Box<dyn Error>> {
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let (model, l) = (start.path, start.layers);
-    let d = golem_engine::config::EngineConfig::default();
+    // `serve`'s start-time check, without its full re-hash: a plan stays quick.
+    let check = EngineConfig {
+        manifest_path: manifest_setting(None, &l)?.or_else(|| manifest_beside(&model)),
+        read_paths: crate::disks::read_copies(&l.file, l.env)?,
+        model_path: model.clone(),
+        ..Default::default()
+    };
+    let warnings =
+        golem_engine::verify::verify_start(&check).map_err(|e| match &check.manifest_path {
+            Some(m) => format!("manifest {}: {e}", m.display()),
+            None => e.to_string(),
+        })?;
+    for w in warnings {
+        tracing::warn!("{w}");
+    }
+    let d = EngineConfig::default();
     let (k, v) = l.cache_types(cache_flags)?;
     let m = ModelFacts::from_gguf_kv(&model, k, v)?;
     let mach = machine(args.vram_gib);

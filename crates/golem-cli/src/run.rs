@@ -107,8 +107,9 @@ pub struct EngineArgs {
     /// Fractional GiB are floored to whole GiB (the engine config is whole-GiB).
     /// The pool is `mlock`ed: before loading anything, the preflight checks
     /// `RLIMIT_MEMLOCK` and available RAM, and fails with an actionable
-    /// suggestion instead of failing mid-load. With an inferred manifest but
-    /// no explicit size, the pool is sized to the preflight cap itself.
+    /// suggestion instead of failing mid-load. With an inferred manifest or
+    /// `read_paths` but no explicit size, the pool is sized to the preflight
+    /// cap itself.
     #[arg(long, value_name = "GIB")]
     pub ram_experts_gib: Option<f64>,
     /// Per-layer device expert-slab size in experts
@@ -130,7 +131,7 @@ pub struct EngineArgs {
     #[arg(long)]
     pub numa_interleave: bool,
     /// Require `O_DIRECT` store reads: fail instead of falling back to
-    /// buffered + DONTNEED. Needs a manifest.
+    /// buffered + DONTNEED. Needs a manifest or `read_paths`.
     #[arg(long)]
     pub o_direct: bool,
     /// Pooled H2D on a dedicated HIP copy stream (needs the RAM expert
@@ -369,9 +370,8 @@ impl EngineArgs {
                 "cpu_expert_threads",
                 d.cpu_expert_threads,
             )?,
-            manifest_path: l
-                .opt(self.manifest.clone(), "manifest")?
-                .map(|p| crate::config::expand_tilde(p, l.env)),
+            manifest_path: manifest_setting(self.manifest.clone(), l)?,
+            read_paths: crate::disks::read_copies(&l.file, l.env)?,
             timing_csv: l.opt(self.timing_csv.clone(), "timing_csv")?,
             routing_trace: l.opt(self.routing_trace.clone(), "routing_trace")?,
             miss_policy: l.get(self.miss_policy, "miss_policy", d.miss_policy)?,
@@ -407,6 +407,15 @@ impl EngineArgs {
             ..d
         })
     }
+}
+
+/// The `manifest` setting, tilde expanded.
+pub(crate) fn manifest_setting(
+    flag: Option<PathBuf>,
+    l: &crate::config::Layers<'_>,
+) -> Result<Option<PathBuf>, crate::config::ConfigError> {
+    Ok(l.opt(flag, "manifest")?
+        .map(|p| crate::config::expand_tilde(p, l.env)))
 }
 
 /// A configuration the §10 RAM arithmetic cannot fit; surfaced as
@@ -457,6 +466,9 @@ pub fn run(args: &RunArgs) -> Result<(), Box<dyn Error>> {
         args.engine.no_optimize_profile,
         (args.engine.cache_type_k, args.engine.cache_type_v),
     )?;
+    if let Some(why) = crate::disks::unsplit(&layers.file, &model) {
+        tracing::warn!("{why}");
+    }
     mode.engine().run(args, &model, layers)
 }
 
@@ -707,7 +719,7 @@ pub(crate) fn resolved_config_line(config: &EngineConfig) -> String {
         "ctx={} batch={} predict={} threads={} gpu_layers={} fa={} kv={} cpu_moe={:?} \
          ram_experts_gib={} device_cache_experts={} io_threads={:?} manifest={:?} \
          vram_order={:?} prefetch={:?} prefetch_lookahead={} model_size={} ignore_eos={} \
-         role_major_pagein={} async_h2d={} cpu_expert_math={}",
+         role_major_pagein={} async_h2d={} cpu_expert_math={} read_paths={:?}",
         config.n_ctx,
         config.batch_tokens,
         config.n_predict,
@@ -730,6 +742,11 @@ pub(crate) fn resolved_config_line(config: &EngineConfig) -> String {
         config.role_major_pagein,
         config.async_h2d,
         config.cpu_expert_math,
+        config
+            .read_paths
+            .iter()
+            .map(|c| format!("{}:{}", c.alias, c.ratio))
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -1201,6 +1218,20 @@ pub(crate) mod tests {
             .try_get_matches_from(argv)
             .expect("test argv must parse");
         RunArgs::from_arg_matches(&matches).expect("matches fit RunArgs")
+    }
+
+    #[test]
+    fn the_config_line_names_the_split() {
+        let config = EngineConfig {
+            read_paths: vec![golem_store::ReadCopy {
+                alias: "a".into(),
+                at: "/".into(),
+                dir: "/m".into(),
+                ratio: 2,
+            }],
+            ..Default::default()
+        };
+        assert!(resolved_config_line(&config).contains(r#"read_paths=["a:2"]"#));
     }
 
     #[test]

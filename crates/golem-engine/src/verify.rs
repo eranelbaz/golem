@@ -8,6 +8,7 @@ use std::path::Path;
 use golem_store::digest::{CHUNK_BYTES, sampled_sha256, verify_sha256};
 use golem_store::{ModelManifest, load_manifest};
 
+use crate::config::EngineConfig;
 use crate::error::EngineError;
 
 /// Checks the shards of `manifest_path` that live next to `model` (the
@@ -19,6 +20,53 @@ pub fn verify_model(
 ) -> Result<Vec<String>, EngineError> {
     let m = load_manifest(manifest_path).map_err(|e| EngineError::InvalidModel(e.to_string()))?;
     verify_shards(model.parent().unwrap_or(Path::new(".")), &m, full)
+}
+
+/// The check a load runs: every `read_paths` copy, else the shards beside the
+/// model against the manifest. Returns warnings.
+pub fn verify_start(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+    if !config.read_paths.is_empty() {
+        return verify_copies(config);
+    }
+    match &config.manifest_path {
+        Some(m) => verify_model(&config.model_path, m, config.full_verify),
+        None => Ok(vec![
+            "no manifest: start-time model verification (R-8) skipped".into(),
+        ]),
+    }
+}
+
+/// Checks every copy, against each other and against a manifest.
+pub fn verify_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+    let bad = |e: golem_store::StoreError| EngineError::InvalidModel(e.to_string());
+    let first = config.model_path.file_name().unwrap_or_default();
+    let list = |dir: &Path| {
+        golem_gguf::shard_stamps(&dir.join(first))
+            .map(|shards| shards.into_iter().map(|s| s.0).collect())
+            .map_err(std::io::Error::other)
+    };
+    golem_store::check_copies(&config.read_paths, &list).map_err(bad)?;
+    verify_manifest_copies(config)
+}
+
+/// Applies a manifest's checks to every `read_paths` copy; its list of copies
+/// is not used. Copy times differ, so its `mtime` is not either.
+pub fn verify_manifest_copies(config: &EngineConfig) -> Result<Vec<String>, EngineError> {
+    let bad = |e: golem_store::StoreError| EngineError::InvalidModel(e.to_string());
+    let mut warnings = Vec::new();
+    let Some(path) = &config.manifest_path else {
+        return Ok(warnings);
+    };
+    let mut m = load_manifest(path).map_err(bad)?;
+    for s in &mut m.shards {
+        s.mtime = None;
+    }
+    for c in &config.read_paths {
+        for w in verify_shards(&c.dir, &m, config.full_verify)? {
+            warnings.push(format!("{}: {w}", c.alias));
+        }
+    }
+    Ok(warnings)
 }
 
 /// [`verify_model`] over an already loaded manifest, shards under `dir`.

@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
-use golem_engine::verify::verify_shards;
+use golem_engine::verify::{verify_manifest_copies, verify_shards};
 use golem_engine::{
     ChatTemplates, EngineError, FinishReason, OutputParser, ParityStep, Rendered, SlotEvent,
     TurnOutcome, TurnRequest,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
-use golem_store::{ReplicaRegistry, load_manifest};
+use golem_store::{ReadCopy, ReplicaRegistry, bytes_counter, check_copies, load_manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -67,23 +67,74 @@ fn template(dir: &Path) -> Result<String, String> {
     Ok(src)
 }
 
-/// Shard file → the folders holding a copy of it, by the model's manifest.
-fn replicas(cfg: &EngineConfig) -> Result<BTreeMap<String, Vec<PathBuf>>, EngineError> {
+fn safetensors(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.path().extension().is_some_and(|x| x == "safetensors") {
+            files.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Shard file → the folders holding a copy of it.
+type Replicas = BTreeMap<String, Vec<PathBuf>>;
+
+/// A stale manifest in the folder must be named, or the failure looks like the
+/// model's.
+fn manifest_error(path: &Path, e: &dyn std::fmt::Display) -> EngineError {
+    EngineError::InvalidConfig(format!("manifest {}: {e}", path.display()))
+}
+
+/// A manifest check's error; its own text calls every model GGUF.
+fn manifest_check_error(path: &Path, e: EngineError) -> EngineError {
+    match e {
+        EngineError::InvalidModel(m) => manifest_error(path, &m),
+        e => manifest_error(path, &e),
+    }
+}
+
+/// The copies by `read_paths`, which come with their ratios' list, else by the
+/// model's manifest.
+fn replicas(cfg: &EngineConfig) -> Result<(Replicas, Vec<ReadCopy>), EngineError> {
+    if cfg.full_verify && cfg.manifest_path.is_none() {
+        tracing::warn!("no manifest: full_verify has nothing to check");
+    }
+    if !cfg.read_paths.is_empty() {
+        let bad = |e: &dyn std::fmt::Display| EngineError::InvalidConfig(e.to_string());
+        check_copies(&cfg.read_paths, &safetensors).map_err(|e| bad(&e))?;
+        let warnings = verify_manifest_copies(cfg).map_err(|e| match &cfg.manifest_path {
+            Some(path) => manifest_check_error(path, e),
+            None => e,
+        })?;
+        for warning in warnings {
+            tracing::warn!("{warning}");
+        }
+        let dirs: Vec<_> = cfg.read_paths.iter().map(|c| c.dir.clone()).collect();
+        let files = safetensors(&cfg.model_path).map_err(|e| bad(&e))?;
+        // As in gguf mode, a manifest lists every weight file.
+        if let Some(path) = &cfg.manifest_path {
+            let listed = load_manifest(path).map_err(|e| manifest_error(path, &e))?;
+            if let Some(f) = files
+                .iter()
+                .find(|f| !listed.shards.iter().any(|s| s.file == **f))
+            {
+                return Err(manifest_error(path, &format!("does not list {f}")));
+            }
+        }
+        let map = files.into_iter().map(|f| (f, dirs.clone())).collect();
+        return Ok((map, cfg.read_paths.clone()));
+    }
     let Some(path) = &cfg.manifest_path else {
-        return Ok(BTreeMap::new());
+        return Ok(Default::default());
     };
-    // A stale manifest in the folder must be named, or the failure looks like the model's.
-    let bad = |e: &dyn std::fmt::Display| {
-        EngineError::InvalidConfig(format!("manifest {}: {e}", path.display()))
-    };
+    let bad = |e: &dyn std::fmt::Display| manifest_error(path, e);
     let manifest = load_manifest(path).map_err(|e| bad(&e))?;
     let copies = ReplicaRegistry::open(&manifest).map_err(|e| bad(&e))?;
-    for warning in verify_shards(&cfg.model_path, &manifest, false)
-        // Its own text calls every model GGUF.
-        .map_err(|e| match e {
-            EngineError::InvalidModel(m) => bad(&m),
-            e => bad(&e),
-        })?
+    for warning in verify_shards(&cfg.model_path, &manifest, cfg.full_verify)
+        .map_err(|e| manifest_check_error(path, e))?
         .into_iter()
         .chain(copies.shared_device_warnings())
     {
@@ -102,11 +153,12 @@ fn replicas(cfg: &EngineConfig) -> Result<BTreeMap<String, Vec<PathBuf>>, Engine
             folder.display()
         )));
     }
-    Ok(manifest
+    let map = manifest
         .shards
         .into_iter()
         .map(|s| (s.file, s.replicas))
-        .collect())
+        .collect();
+    Ok((map, Vec::new()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,7 +250,7 @@ pub struct Exl3Plan {
 }
 
 /// `Engine.tiers` in `engine/golem_exl3.py`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Tiers {
     vram_free: u64,
     vram_total: u64,
@@ -208,12 +260,15 @@ struct Tiers {
 }
 
 /// Counts since the model's load.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Experts {
     needed: u64,
     vram_hits: u64,
     ram_hits: u64,
     disk_reads: u64,
+    /// Per copy of `read_paths`; empty without.
+    #[serde(default)]
+    read_bytes: Vec<u64>,
 }
 
 /// `failure` in `engine/golem_exl3.py`.
@@ -317,8 +372,9 @@ fn load_message(
     name: &str,
     others: (u64, u64),
     coresident: bool,
-) -> Result<Value, EngineError> {
-    Ok(json!({
+) -> Result<(Value, Vec<ReadCopy>), EngineError> {
+    let (replicas, copies) = replicas(cfg)?;
+    let message = json!({
         "op": "load",
         "model": name,
         "path": cfg.model_path.to_string_lossy(),
@@ -335,17 +391,21 @@ fn load_message(
         "coresident": coresident,
         "overcommit": false,
         "others": [others.0, others.1],
-        "replicas": replicas(cfg)?,
-    }))
+        "replicas": replicas,
+        "ratios": copies.iter().map(|c| c.ratio).collect::<Vec<_>>(),
+    });
+    Ok((message, copies))
 }
 
 fn check_coresident<'a>(
     coresident: bool,
     mut configs: impl Iterator<Item = &'a EngineConfig>,
 ) -> Result<(), EngineError> {
-    if coresident && configs.any(|c| c.ram_experts_gib > 0) {
+    if coresident && configs.any(|c| c.ram_experts_gib > 0 || !c.read_paths.is_empty()) {
         return Err(EngineError::InvalidConfig(
-            "coresident models cannot use ram_experts_gib: they must fit on the card whole".into(),
+            "coresident models cannot use ram_experts_gib or read_paths: they must fit on the card \
+             whole"
+                .into(),
         ));
     }
     Ok(())
@@ -381,7 +441,7 @@ pub fn exl3_plan(
         }
     }
     check_coresident(coresident, std::iter::once(cfg))?;
-    let mut message = load_message(cfg, "", others, coresident)?;
+    let (mut message, _) = load_message(cfg, "", others, coresident)?;
     message["op"] = "plan".into();
     for (key, bytes) in [
         ("vram_total", card.vram_total),
@@ -438,7 +498,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
         let chat = ChatTemplates::from_source(
             &template(&cfg.model_path).map_err(EngineError::InvalidConfig)?,
         )?;
-        let mut message = load_message(cfg, name, (0, 0), self.coresident)?;
+        let (mut message, copies) = load_message(cfg, name, (0, 0), self.coresident)?;
         message["overcommit"] = self.overcommit.into();
         let others = (self.reserve)(None);
         message["others"] = json!([others.0, others.1]);
@@ -475,6 +535,10 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             r => return Err(link.unexpected(&r)),
         };
         drop(link);
+        // The metric series exists from the load on.
+        for c in &copies {
+            bytes_counter(&c.alias);
+        }
         self.locked.set(self.locked.get() + locked);
         Ok(Exl3Model {
             link: self.link.clone(),
@@ -486,6 +550,8 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             all_locked: self.locked.clone(),
             experts: self.experts.clone(),
             last: [0; 4],
+            read_bytes: vec![0; copies.len()],
+            copies,
             tiers: None,
             slots: (0..cfg.parallel).map(|_| None).collect(),
             parsers: (0..cfg.parallel).map(|_| None).collect(),
@@ -546,6 +612,10 @@ struct Exl3Model {
     experts: Rc<Cell<[u64; 4]>>,
     /// This model's share of `experts`.
     last: [u64; 4],
+    /// Of `read_paths`; empty without.
+    copies: Vec<ReadCopy>,
+    /// Bytes read from each of `copies`, as last reported.
+    read_bytes: Vec<u64>,
     /// Of the last finished turn.
     tiers: Option<Tiers>,
     slots: Vec<Option<Running>>,
@@ -681,8 +751,7 @@ impl LoadedModel for Exl3Model {
                     // Before `Done`, which says they are there.
                     let _ = parity.send(steps.collect());
                 }
-                self.tiers = tiers;
-                if let Some(e) = tiers.and_then(|t| t.experts) {
+                if let Some(e) = tiers.as_ref().and_then(|t| t.experts.as_ref()) {
                     let waited = e.needed.saturating_sub(e.vram_hits + e.ram_hits);
                     let now = [e.vram_hits, e.ram_hits, waited, e.disk_reads];
                     let mut total = self.experts.get();
@@ -691,7 +760,18 @@ impl LoadedModel for Exl3Model {
                     }
                     self.experts.set(total);
                     self.last = now;
+                    for ((copy, last), &now) in self
+                        .copies
+                        .iter()
+                        .zip(&mut self.read_bytes)
+                        .zip(&e.read_bytes)
+                    {
+                        bytes_counter(&copy.alias)
+                            .fetch_add(now.saturating_sub(*last), Ordering::Relaxed);
+                        *last = now;
+                    }
                 }
+                self.tiers = tiers;
                 let finish = match finish {
                     Finish::Stop => FinishReason::Stop,
                     Finish::Length => FinishReason::Length,
@@ -766,16 +846,16 @@ impl LoadedModel for Exl3Model {
     }
 
     fn skip_ratio(&mut self) -> Option<f64> {
-        let e = self.tiers?.experts?;
+        let e = self.tiers.as_ref()?.experts.as_ref()?;
         (e.needed > 0).then(|| e.vram_hits as f64 / e.needed as f64)
     }
 
     fn metrics(&mut self, m: &mut MetricsSnapshot) {
         m.locked_ram_bytes = self.all_locked.get();
         m.exl3_experts = Some(self.experts.get());
-        m.vram_free = self.tiers.map(|t| t.vram_free);
-        m.vram_total = self.tiers.map(|t| t.vram_total);
-        m.ram_fill = self.tiers.and_then(|t| t.ram_fill);
+        m.vram_free = self.tiers.as_ref().map(|t| t.vram_free);
+        m.vram_total = self.tiers.as_ref().map(|t| t.vram_total);
+        m.ram_fill = self.tiers.as_ref().and_then(|t| t.ram_fill);
     }
 
     fn expert_tiers(&mut self) -> Option<ExpertTierView> {
@@ -1139,7 +1219,7 @@ pub(super) mod tests {
                     prefill_ubatch,
                     ..model("a").1
                 };
-                let m = load_message(&config, "", (0, 0), false).unwrap();
+                let (m, _) = load_message(&config, "", (0, 0), false).unwrap();
                 assert_eq!(m["prefill_ubatch"], chunk, "{prefill_stream}");
             }
         }
@@ -1199,7 +1279,7 @@ pub(super) mod tests {
         want.as_object_mut().unwrap().remove("event");
         assert_eq!(serde_json::to_value(&plan).unwrap(), want);
         let seen = t.join().unwrap();
-        let mut load = load_message(&config, "", (5, 6), true).unwrap();
+        let (mut load, _) = load_message(&config, "", (5, 6), true).unwrap();
         load["op"] = "plan".into();
         assert_eq!(seen, [load.clone()]);
         let (link, t) = engine(|_| vec![planned()]);
@@ -1335,7 +1415,7 @@ pub(super) mod tests {
                 "device_cache_experts": 22, "vram_experts_frac": 0.5,
                 "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
                 "snapshot_ram": 3_u64 << 30, "parallel": 2, "coresident": false, "overcommit": false,
-                "others": [0, 0], "replicas": {}})
+                "others": [0, 0], "replicas": {}, "ratios": []})
         );
         assert_eq!(
             seen[1],
@@ -1373,6 +1453,118 @@ pub(super) mod tests {
             t.join().unwrap()[0]["replicas"],
             json!({"m.safetensors": [path, copy]})
         );
+    }
+
+    /// Model `a` with a second copy of `copy`, split 2:1.
+    fn split(tag: &str, copy: &[u8]) -> (String, EngineConfig) {
+        let (name, mut config) = model("a");
+        let second = config.model_path.join("copy");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(config.model_path.join("m.safetensors"), [0; 8]).unwrap();
+        std::fs::write(second.join("m.safetensors"), copy).unwrap();
+        let at = golem_store::disk::mount_point(&second).unwrap();
+        config.read_paths = [("x", config.model_path.clone(), 2), ("y", second, 1)]
+            .map(|(a, dir, ratio)| golem_store::ReadCopy {
+                alias: format!("{tag}-{a}"),
+                at: at.clone(),
+                dir,
+                ratio,
+            })
+            .into();
+        (name, config)
+    }
+
+    #[test]
+    fn read_paths_reach_the_engine_with_their_ratios() {
+        let (link, t) = engine(usual);
+        let model = split("load", &[0; 8]);
+        let dirs: Vec<_> = model.1.read_paths.iter().map(|c| c.dir.clone()).collect();
+        let w = start(vec![model], link);
+        finished(&w, ask("a"));
+        stop(w);
+        let load = &t.join().unwrap()[0];
+        assert_eq!(load["replicas"], json!({"m.safetensors": dirs}));
+        assert_eq!(load["ratios"], json!([2, 1]));
+    }
+
+    #[test]
+    fn a_copy_that_differs_fails_the_load_by_alias() {
+        let (link, t) = engine(usual);
+        let w = start(vec![split("differs", &[1; 8])], link);
+        let (_, message) = failure(&w, ask("a"));
+        assert!(message.contains("differs-y"), "{message}");
+        stop(w);
+        assert!(t.join().unwrap().iter().all(|m| m["op"] != "load"));
+    }
+
+    /// As in gguf mode: the manifest's checks apply to every copy, `read_paths`
+    /// replaces its list of copies.
+    #[test]
+    fn a_manifest_beside_read_paths_checks_every_copy() {
+        let (_, mut config) = split("checked", &[0; 8]);
+        let manifest = config.model_path.join("manifest.json");
+        config.manifest_path = Some(manifest.clone());
+        let write = |bytes: u64| {
+            let text = json!({"name": "m", "repo": "r", "revision": "v", "quant": "q",
+                "shards": [{"file": "m.safetensors", "bytes": bytes, "sha256": "0".repeat(64),
+                    "replicas": ["/elsewhere"]}]});
+            std::fs::write(&manifest, text.to_string()).unwrap();
+        };
+        write(8);
+        let (map, _) = super::replicas(&config).unwrap();
+        assert_eq!(map["m.safetensors"].len(), 2);
+        write(9);
+        let e = super::replicas(&config).unwrap_err().to_string();
+        assert!(e.contains("size 8 != manifest 9"), "{e}");
+        for c in &config.read_paths {
+            std::fs::write(c.dir.join("n.safetensors"), [0; 8]).unwrap();
+        }
+        write(8);
+        let e = super::replicas(&config).unwrap_err().to_string();
+        assert!(e.contains("does not list n.safetensors"), "{e}");
+    }
+
+    #[test]
+    fn full_verify_rehashes_the_model_folder_and_every_copy() {
+        let ((_, mut single), _) = copied(8);
+        let (_, mut split) = split("full", &[0; 8]);
+        split.manifest_path = single.manifest_path.clone();
+        for config in [&mut single, &mut split] {
+            super::replicas(config).unwrap();
+            config.full_verify = true;
+            let e = super::replicas(config).unwrap_err().to_string();
+            assert!(e.contains("sha256"), "{e}");
+        }
+    }
+
+    #[test]
+    fn bytes_read_are_counted_per_alias() {
+        let (link, t) = engine(|m| match m["op"].as_str().unwrap() {
+            "generate" => {
+                let mut reply = done("stop");
+                reply["tiers"]["experts"]["read_bytes"] = json!([20, 10]);
+                vec![reply]
+            }
+            _ => usual(m),
+        });
+        let w = start(vec![split("count", &[0; 8])], link);
+        finished(&w, ask("a"));
+        finished(&w, ask("a"));
+        let bytes = |a: &str| golem_store::bytes_counter(a).load(Ordering::Relaxed);
+        assert_eq!((bytes("count-x"), bytes("count-y")), (20, 10));
+        stop(w);
+        drop(t.join().unwrap());
+    }
+
+    #[test]
+    fn coresident_models_cannot_use_read_paths() {
+        let (link, _t) = engine(usual);
+        let model = split("coresident", &[0; 8]);
+        assert_eq!(model.1.ram_experts_gib, 0);
+        let Err(e) = spawn(vec![model], None, false, true, link) else {
+            panic!("spawned");
+        };
+        assert!(e.to_string().contains("coresident"), "{e}");
     }
 
     #[test]

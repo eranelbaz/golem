@@ -605,7 +605,7 @@ class Engine:
         self.debris = []                # (model, config) of failed loads
 
     def load(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas):
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios):
         """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
         as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
         import torch
@@ -613,7 +613,7 @@ class Engine:
 
         self.recover()
         s = self.size(path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas)
+                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios)
         config, net, cache, ctx, chunk, weights = s.config, s.net, s.cache, s.ctx, s.chunk, s.weights
         total, others, reserve, per_layer, streamed = s.total, s.others, s.reserve, s.per_layer, s.streamed
         pool, snapshots, pages, checkpoints, notes = s.pool, s.snapshots, s.pages, s.checkpoints, s.notes
@@ -644,12 +644,12 @@ class Engine:
                     ram = HOST + sum(loaded.ram for loaded in self.models.values()))
 
     def plan(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
              vram_total = None, vram_experts = None):
         """What `load` would use, in bytes; loads no weights. `vram_total`: on a card of that size, which only other golem
         instances use. `vram_experts`: with at most that much for experts, instead of the settings for it"""
         s = self.size(path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
                       vram_total, vram_experts)
         s.config.stc.close()
         weights = s.weights
@@ -661,7 +661,7 @@ class Engine:
                     host = HOST, notes = s.notes)
 
     def size(self, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
-             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas,
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
              vram_total = None, vram_experts = None):
         """What a load of this model takes, without its weights"""
         import torch
@@ -679,6 +679,7 @@ class Engine:
             options["layer_type"] = CacheLayer_quant
         config.infer_params.moe_cpu_offload = config.infer_params.moe_cpu_split = 0     # the fork reads them from the environment
         config.infer_params.moe_stream_replicas = replicas
+        config.infer_params.moe_stream_ratios = ratios
         net = Model.from_config(config)
         ctx = -(-ctx // PAGE) * PAGE
         chunk = max(PAGE, min(prefill_ubatch, ctx) // PAGE * PAGE)
@@ -706,6 +707,8 @@ class Engine:
         elif room < 0:
             raise Infeasible(f"the model is {-room / GIB:.1f} GiB too big for the free VRAM less vram_reserve_gib")
         streamed = per_layer < weights.count
+        if ratios and not streamed:
+            raise ValueError("read_paths needs the RAM expert pool, and this model is on the card whole: remove read_paths")
         if streamed and coresident:
             raise Infeasible("coresident models must fit on the card whole")
         pool, snapshots, short = split_ram(
@@ -875,11 +878,14 @@ class Engine:
     @staticmethod
     def read_tiers(torch, staging, stream):
         free, total = torch.cuda.mem_get_info(0)
+        if stream is not None:
+            stream.count_reads()
         return dict(
             vram_free = free, vram_total = total,
             ram_fill = None if stream is None else len(stream.ram_of) / (stream.num_ram - staging),
             experts = None if stream is None else
-                {k: stream.stats[k] for k in ("needed", "vram_hits", "ram_hits", "disk_reads")})
+                dict({k: stream.stats[k] for k in ("needed", "vram_hits", "ram_hits", "disk_reads")},
+                     read_bytes = list(stream.read_bytes)))
 
     def done(self, rid, how, tokens, index):
         running = self.running.pop(rid)

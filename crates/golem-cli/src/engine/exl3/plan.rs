@@ -82,6 +82,20 @@ fn refusal(e: Box<dyn Error>) -> Result<i32, Box<dyn Error>> {
     }
 }
 
+/// `serve`'s configuration, without its full re-hash: a plan stays quick.
+fn plan_config(
+    name: &str,
+    path: &std::path::Path,
+    engine: &EngineArgs,
+    l: &crate::config::Layers<'_>,
+    base: &crate::config::Layers<'_>,
+    parallel: u32,
+) -> Result<EngineConfig, Box<dyn Error>> {
+    let (mut config, _) = command_config(name, path, engine, l, base, parallel)?;
+    config.full_verify = false;
+    Ok(config)
+}
+
 /// Asks the engine what loading `cfg` would use.
 fn plan_sizes(
     cfg: &EngineConfig,
@@ -107,7 +121,7 @@ pub(super) fn plan(
         None => Exl3Engine.default_name(&start.path)?,
     };
     let parallel = start.layers.get(args.parallel, "parallel", 1)?;
-    let (config, _) = command_config(&name, &start.path, &engine, &start.layers, base, parallel)?;
+    let config = plan_config(&name, &start.path, &engine, &start.layers, base, parallel)?;
     let running = golem_registry::Registry::open()?.list_live()?;
     let others = running
         .iter()
@@ -178,6 +192,24 @@ mod tests {
             a: PlanArgs,
         }
         <P as clap::Parser>::parse_from(a).a
+    }
+
+    #[test]
+    fn a_plan_never_rehashes_the_model() {
+        let d = std::env::temp_dir().join(format!("golem-exl3-{}-quick", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("quantization_config.json"),
+            r#"{"quant_method": "exl3"}"#,
+        )
+        .unwrap();
+        let l = crate::config::Layers {
+            file: toml::from_str("full_verify = true").unwrap(),
+            ..crate::config::Layers::none()
+        };
+        let engine = engine_args(&args(&["plan"])).unwrap();
+        let c = plan_config("a", &d, &engine, &l, &l, 1).unwrap();
+        assert!(!c.full_verify);
     }
 
     #[test]

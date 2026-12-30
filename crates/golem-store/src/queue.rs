@@ -21,6 +21,7 @@
 use crate::StoreError;
 use crate::engine::{ChunkSource, ShardSources};
 use crate::replica::ReplicaHealth;
+use crate::split::Split;
 use crate::stripe::plan_aligned_into;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -113,6 +114,8 @@ struct DrainJob<'a> {
     dst: &'a mut [u8],
     /// Resolved once at list-build time: index into the drain's ctx Vec.
     shard: usize,
+    /// Replica the ratio split assigned at list-build time.
+    prefer: Option<usize>,
 }
 
 #[derive(Default)]
@@ -212,6 +215,7 @@ pub struct ChunkQueue {
     /// Idle drain scratches: one per concurrently live batch/handle, taken at
     /// creation and returned at drop (never locked across a drain's I/O).
     scratch: Mutex<Vec<DrainScratch>>,
+    split: Option<Split>,
 }
 
 impl ChunkQueue {
@@ -231,7 +235,15 @@ impl ChunkQueue {
             next_home: AtomicUsize::new(0),
             next_batch: AtomicU64::new(0),
             scratch: Mutex::new(Vec::new()),
+            split: None,
         }
+    }
+
+    /// Splits reads by the copies' ratios; replica `i` is `copies[i]`.
+    #[must_use]
+    pub fn with_copies(mut self, copies: &[crate::ReadCopy]) -> Self {
+        self.split = (!copies.is_empty()).then(|| Split::new(copies));
+        self
     }
 
     /// Derived reader threads per drive (`--io-depth`, D-12); 0 keeps
@@ -866,7 +878,17 @@ fn drain_reads(
         let shard = job.read.shard_index;
         let slot = &mut slots[base[job.read_index as usize] + job.chunk_index];
         let dst = slot.take().expect("exactly one job per chunk");
-        list.push_back(DrainJob { job, dst, shard });
+        let prefer = queue.split.as_ref().and_then(|s| {
+            let c = ctxs[shard].as_ref()?;
+            let eligible = healthy_mask(c.sources, c.shard, c.slots.len()) & !job.exclude_mask;
+            s.pick(eligible, dst.len() as u64)
+        });
+        list.push_back(DrainJob {
+            job,
+            dst,
+            shard,
+            prefer,
+        });
     }
     debug_assert!(slots.iter().all(Option::is_none), "every chunk slot taken");
     *slots_buf = recycle(slots);
@@ -909,7 +931,8 @@ fn drain_reads(
         // Home drive for striping (§5.2): workers are pinned round-robin
         // to drives, starting at the drain's rotating first home; at pop
         // time each worker self-selects the chunks its drive can serve,
-        // so the faster drive consumes proportionally more chunks.
+        // so the faster drive consumes proportionally more chunks. With a
+        // split, the ratios fix each chunk's replica instead.
         let home = if drives == 0 {
             0
         } else {
@@ -935,10 +958,15 @@ fn drain_reads(
                     // drive (shorter per-chunk latency) pops more.
                     // Fallback: front, so a job whose home worker is
                     // busy still drains; exhaustion semantics unchanged.
+                    // With a split, home means the assigned replica's
+                    // drive, and popping a job never changes its replica.
                     let home_first = sh.list.iter().position(|j| {
                         let Some(c) = &ctxs[j.shard] else {
                             return true;
                         };
+                        if let Some(r) = j.prefer {
+                            return c.replica_drive[r] == home;
+                        }
                         let elig =
                             healthy_mask(c.sources, c.shard, c.slots.len()) & !j.job.exclude_mask;
                         (0..c.slots.len())
@@ -978,6 +1006,8 @@ fn drain_reads(
 /// Serves one chunk, preferring replicas on the worker's home drive (§5.2
 /// striping: each worker self-selects the chunks its drive can serve; a
 /// worker whose home drive is degraded falls back to any eligible replica).
+/// With a split, the replica is the assigned one (or a re-pick by ratio),
+/// whatever the worker's home drive.
 /// On failure degrades the replica, requeues onto the same drain-local list
 /// with the replica's bit set, and lets a healthy drive retry.
 fn run_chunk<'a>(
@@ -1009,12 +1039,19 @@ fn run_chunk<'a>(
             );
         }
         // Health read once per decision: a concurrent mark_degraded on
-        // another thread cannot flip this predicate mid-check. Home-drive
-        // match first (§5.2 striping), then any eligible replica.
+        // another thread cannot flip this predicate mid-check. Without a
+        // split: home-drive match first (§5.2 striping), then any eligible
+        // replica.
         let eligible = healthy_mask(sources, shard, replica_count) & !mask;
-        let replica = (0..replica_count)
-            .find(|&r| eligible & (1 << r) != 0 && replica_drive[r] == home)
-            .or_else(|| (0..replica_count).find(|&r| eligible & (1 << r) != 0));
+        let replica = match &queue.split {
+            Some(s) => job
+                .prefer
+                .filter(|&r| eligible & (1 << r) != 0)
+                .or_else(|| s.pick(eligible, job.dst.len() as u64)),
+            None => (0..replica_count)
+                .find(|&r| eligible & (1 << r) != 0 && replica_drive[r] == home)
+                .or_else(|| (0..replica_count).find(|&r| eligible & (1 << r) != 0)),
+        };
         let replica = match replica {
             Some(r) => r,
             None => {
@@ -1040,6 +1077,9 @@ fn run_chunk<'a>(
                     .disk_bytes
                     .fetch_add(job.dst.len() as u64, Ordering::Relaxed);
                 read.served.fetch_or(1 << replica, Ordering::Relaxed);
+                if let Some(s) = &queue.split {
+                    s.served(replica, job.dst.len() as u64);
+                }
                 // §5.3 CRC of this chunk's slice of the logical window, on
                 // the worker while the bytes are hot: a plane's hash runs
                 // in parallel across the drain instead of serially after it.
@@ -1180,6 +1220,47 @@ mod tests {
             ..Default::default()
         };
         (replicas, ReplicaRegistry::open(&manifest).unwrap())
+    }
+
+    #[test]
+    fn copies_share_the_bytes_by_ratio() {
+        let (dirs, reg) = fixture(2, "ratio");
+        let copies: Vec<_> = dirs
+            .iter()
+            .zip([("ratio0", 2), ("ratio1", 1)])
+            .map(|(dir, (alias, ratio))| crate::ReadCopy {
+                alias: alias.into(),
+                at: dir.clone(),
+                dir: dir.clone(),
+                ratio,
+            })
+            .collect();
+        let queue = Arc::new(ChunkQueue::new(0, None).with_copies(&copies));
+        for _ in 0..30 {
+            let mut raw = vec![0u8; SHARD_BYTES + 4096];
+            let skip = raw.as_ptr().align_offset(4096);
+            queue
+                .enqueue(ReadJob {
+                    shard_index: 0,
+                    offset: 0,
+                    len: SHARD_BYTES,
+                    expected_crc: 0,
+                    verify_crc: false,
+                    prefetch: false,
+                    sources: &reg,
+                    dst: &mut raw[skip..skip + SHARD_BYTES],
+                })
+                .wait()
+                .unwrap();
+        }
+        let served: Vec<_> = reg.shards()[0]
+            .replicas
+            .iter()
+            .map(|r| r.served_chunks())
+            .collect();
+        assert_eq!(served, [20, 10]);
+        let bytes = |a: &str| crate::bytes_counter(a).load(Ordering::Relaxed);
+        assert_eq!(bytes("ratio1"), 10 * SHARD_BYTES as u64);
     }
 
     /// Fails source: tracks peak concurrent `read_chunk` calls so tests can

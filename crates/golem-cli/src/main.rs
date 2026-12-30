@@ -21,6 +21,7 @@ macro_rules! eprintln {
 }
 
 mod config;
+mod disks;
 mod engine;
 mod list;
 mod optimize;

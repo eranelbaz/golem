@@ -2,12 +2,12 @@
 //! health, and best-effort same-drive detection (§5.1).
 
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::StoreError;
+use crate::disk;
 use crate::manifest::ModelManifest;
 use crate::sys::{self, DIRECT_ALIGN};
 
@@ -291,7 +291,7 @@ impl ReplicaRegistry {
                         ),
                     )));
                 }
-                let drive = physical_device_name(&path).unwrap_or_else(|| "unknown".to_owned());
+                let drive = disk::of_path(&path).unwrap_or_else(|| "unknown".to_owned());
                 // Open-time probe (§5.4, H-9): open + one aligned 4 KiB read.
                 // Failure of open or probe → buffered only; never an open error.
                 let direct: Option<Box<dyn FileRead>> = match sys::open_direct(&path) {
@@ -388,7 +388,7 @@ impl ReplicaRegistry {
 pub(crate) fn shared_device_pairs(roots: &[PathBuf]) -> Vec<String> {
     let mut by_device: Vec<(String, Vec<PathBuf>)> = Vec::new();
     for root in roots {
-        let Some(device) = physical_device_name(root) else {
+        let Some(device) = disk::of_path(root) else {
             continue; // undeterminable → never a warning
         };
         match by_device.iter_mut().find(|(d, _)| *d == device) {
@@ -407,73 +407,32 @@ pub(crate) fn shared_device_pairs(roots: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Best-effort physical device identity for `path`.
-///
-/// Prefers the sysfs block-device name (e.g. `nvme0n1`); falls back to the
-/// numeric `st_dev` string when sysfs has no entry (non-block filesystem,
-/// restricted container) — same-`st_dev` paths still group as shared. Returns
-/// `None` only when even the nearest existing ancestor of `path` cannot be
-/// stat'ed. Never panics.
-pub fn physical_device_name(path: &Path) -> Option<String> {
-    // Resolve to nearest existing ancestor: a not-yet-created child shares its
-    // parent's device.
-    let mut cur = path;
-    let dev = loop {
-        match std::fs::metadata(cur) {
-            Ok(meta) => break meta.dev(),
-            Err(_) => cur = cur.parent()?,
-        }
-    };
-    let major = libc::major(dev);
-    let minor = libc::minor(dev);
-    if let Ok(resolved) = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")) {
-        for name in resolved.components().rev() {
-            let Component::Normal(s) = name else { continue };
-            let name = s.to_string_lossy().into_owned();
-            if parent_device_name(&name) == Some(name.clone())
-                && Path::new("/sys/block").join(&name).exists()
-            {
-                return Some(name);
-            }
-        }
-    }
-    // No sysfs entry: numeric identity still detects same-device sharing.
-    Some(dev.to_string())
+/// The whole-disk name of block device number `dev`, under the sysfs root `sys`.
+pub(crate) fn block_name_in(sys: &Path, dev: u64) -> Option<String> {
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    whole_disk(
+        sys,
+        &std::fs::canonicalize(sys.join("dev/block").join(number)).ok()?,
+    )
 }
 
-/// Pure helper: `"nvme0n1p2"` → `Some("nvme0n1")`, `"nvme0n1"` →
-/// `Some("nvme0n1")`, `"sda1"` → `Some("sda")`, `"loop0"` → `Some("loop0")`.
-pub fn parent_device_name(partition: &str) -> Option<String> {
-    // loop/ram/zram are already top-level /sys/block devices.
-    if partition.starts_with("loop")
-        || partition.starts_with("ram")
-        || partition.starts_with("zram")
+/// The disk of the sysfs device dir `device`. Partitions have no entry under
+/// `block/`; a dm device over one device (LUKS, LVM) is that device's disk.
+fn whole_disk(sys: &Path, device: &Path) -> Option<String> {
+    let name = device.components().rev().find_map(|c| match c {
+        Component::Normal(s) if sys.join("block").join(s).exists() => s.to_str(),
+        _ => None,
+    })?;
+    if name.starts_with("dm-")
+        && let Ok(mut slaves) = std::fs::read_dir(device.join("slaves"))
+        && let (Some(Ok(only)), None) = (slaves.next(), slaves.next())
+        && let Some(under) = std::fs::canonicalize(only.path())
+            .ok()
+            .and_then(|d| whole_disk(sys, &d))
     {
-        return Some(partition.to_owned());
+        return Some(under);
     }
-    // nvme/mmcblk namespace partitions carry `p<N>` after a device index.
-    if let Some((head, tail)) = partition.rsplit_once('p')
-        && !head.is_empty()
-        && !tail.is_empty()
-        && tail.bytes().all(|b| b.is_ascii_digit())
-        && head.bytes().any(|b| b.is_ascii_digit())
-    {
-        return Some(head.to_owned());
-    }
-    let base = partition.trim_end_matches(|b: char| b.is_ascii_digit());
-    if base.is_empty() || !base.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    if base.len() < partition.len() {
-        // nvme-style namespace device (`...n<N>`): the prefix before the final
-        // `n` already holds a digit, so the name itself is the parent.
-        if base.ends_with('n') && base[..base.len() - 1].bytes().any(|b| b.is_ascii_digit()) {
-            return Some(partition.to_owned());
-        }
-        return Some(base.to_owned());
-    }
-    // No partition digits: input already names a parent-level device.
-    Some(partition.to_owned())
+    Some(name.to_owned())
 }
 
 #[cfg(test)]
@@ -656,22 +615,73 @@ mod tests {
         assert_eq!(slot.health(), ReplicaHealth::Healthy);
     }
 
-    #[test]
-    fn parent_device_parses_partition_suffixes() {
-        assert_eq!(parent_device_name("nvme0n1p2").as_deref(), Some("nvme0n1"));
-        assert_eq!(parent_device_name("nvme0n1").as_deref(), Some("nvme0n1"));
-        assert_eq!(parent_device_name("sda1").as_deref(), Some("sda"));
-        assert_eq!(parent_device_name("loop0").as_deref(), Some("loop0"));
+    /// A sysfs tree: `devices` are dirs under `devices/`, the dirs without a
+    /// parent device among them also listed under `block/`.
+    fn fake_sysfs(tag: &str) -> PathBuf {
+        let sys = std::env::temp_dir().join(format!("golem-sysfs-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        std::fs::create_dir_all(sys.join("block")).unwrap();
+        std::fs::create_dir_all(sys.join("dev/block")).unwrap();
+        for (num, path) in [
+            ("259:0", "pci/nvme/nvme0/nvme0n1"),
+            ("259:2", "pci/nvme/nvme0/nvme0n1/nvme0n1p2"),
+            ("179:1", "mmc/block/mmcblk0/mmcblk0p1"),
+            ("179:0", "mmc/block/mmcblk0"),
+            ("253:0", "virtual/block/dm-0"),
+            ("253:1", "virtual/block/dm-1"),
+            ("253:2", "virtual/block/dm-2"),
+            ("9:0", "virtual/block/md0"),
+        ] {
+            let dir = sys.join("devices").join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&dir, sys.join("dev/block").join(num)).unwrap();
+        }
+        for top in [
+            "pci/nvme/nvme0/nvme0n1",
+            "mmc/block/mmcblk0",
+            "virtual/block/dm-0",
+            "virtual/block/dm-1",
+            "virtual/block/dm-2",
+            "virtual/block/md0",
+        ] {
+            let dir = sys.join("devices").join(top);
+            let name = dir.file_name().unwrap();
+            std::os::unix::fs::symlink(&dir, sys.join("block").join(name)).unwrap();
+        }
+        // dm-0: LUKS on a partition; dm-1: LVM on dm-0; dm-2: spans two disks.
+        for (dm, slaves) in [
+            ("dm-0", &["259:2"][..]),
+            ("dm-1", &["253:0"][..]),
+            ("dm-2", &["259:2", "179:1"][..]),
+        ] {
+            let dir = sys.join("block").join(dm).join("slaves");
+            std::fs::create_dir_all(&dir).unwrap();
+            for (i, num) in slaves.iter().enumerate() {
+                let to = std::fs::canonicalize(sys.join("dev/block").join(num)).unwrap();
+                std::os::unix::fs::symlink(to, dir.join(format!("s{i}"))).unwrap();
+            }
+        }
+        sys
     }
 
     #[test]
-    fn same_dir_paths_share_a_device() {
-        let dir = std::env::temp_dir();
-        assert!(physical_device_name(&dir).is_some());
-        assert_eq!(
-            physical_device_name(&dir),
-            physical_device_name(&dir.join("x-nonexistent"))
-        );
+    fn block_devices_are_named_by_their_whole_disk() {
+        let sys = fake_sysfs("names");
+        let name = |major, minor| block_name_in(&sys, libc::makedev(major, minor));
+        for (major, minor, want) in [
+            (259, 0, "nvme0n1"),
+            (259, 2, "nvme0n1"),
+            (179, 0, "mmcblk0"),
+            (179, 1, "mmcblk0"),
+            (9, 0, "md0"),
+            (253, 0, "nvme0n1"),
+            (253, 1, "nvme0n1"),
+            (253, 2, "dm-2"),
+        ] {
+            assert_eq!(name(major, minor).as_deref(), Some(want), "{major}:{minor}");
+        }
+        assert_eq!(name(8, 0), None);
+        std::fs::remove_dir_all(sys).unwrap();
     }
 
     #[test]

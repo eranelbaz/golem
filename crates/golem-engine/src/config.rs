@@ -61,8 +61,8 @@ pub struct EngineConfig {
     pub numa_interleave: bool,
     /// Store reads must go `O_DIRECT` (§5.4): a replica without a direct
     /// handle, or a direct read failure, fails the read instead of falling
-    /// back to buffered + `DONTNEED`. Needs a manifest. `false` keeps the
-    /// probe-and-fall-back behaviour.
+    /// back to buffered + `DONTNEED`. Needs a manifest or `read_paths`.
+    /// `false` keeps the probe-and-fall-back behaviour.
     pub o_direct: bool,
     /// Pooled expert H2D on a dedicated copy stream overlapping compute.
     /// Not implemented by the vendored scheduler: `true` is refused at load.
@@ -102,6 +102,9 @@ pub struct EngineConfig {
     /// through the shared chunk queue; `None` (the default) reads the single
     /// GGUF replica via pread.
     pub manifest_path: Option<PathBuf>,
+    /// Copies of the model by disk, primary first; `model_path` is in the
+    /// primary. Empty: `manifest_path` alone names the replicas.
+    pub read_paths: Vec<golem_store::ReadCopy>,
     /// §11 per-step timing CSV destination: when set, each generation step's
     /// timings are recorded and flushed at turn end; `None` (the default)
     /// records nothing.
@@ -344,6 +347,7 @@ impl Default for EngineConfig {
             cpu_expert_frac: 0.7,
             cpu_expert_threads: 8,
             manifest_path: None,
+            read_paths: Vec::new(),
             timing_csv: None,
             routing_trace: None,
             warm_state_dir: None,

@@ -66,7 +66,7 @@ pub(super) fn refused(
         prefill_stream_routed_max,
         prefill_gate,
         pin,
-        full_verify,
+        full_verify: _,
     } = engine;
     let settings = [
         ("threads", text(threads), ""),
@@ -102,7 +102,6 @@ pub(super) fn refused(
         ),
         ("prefill_gate", text(prefill_gate), ""),
         ("pin", text(pin), "off"),
-        ("full_verify", on(*full_verify), "false"),
         (
             "snapshot_idle_release_min",
             text(&snapshot_idle_release_min),
@@ -171,7 +170,8 @@ pub(super) fn engine_config(
     Ok((c, saved))
 }
 
-/// The path under `key` in the `[models.*]` entry whose `path` is this folder.
+/// The path under `key` in the `[models.*]` entry whose `path` (under any
+/// `read_paths` root) is this folder.
 fn table_path(base: &Layers<'_>, path: &Path, key: &str) -> Option<PathBuf> {
     let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
     let at = |v: &toml::Value, key: &str| {
@@ -179,12 +179,27 @@ fn table_path(base: &Layers<'_>, path: &Path, key: &str) -> Option<PathBuf> {
             .and_then(toml::Value::as_str)
             .map(|p| crate::config::expand_tilde(p.into(), base.env))
     };
+    let folders = |m: &toml::Value| -> Vec<PathBuf> {
+        let Some(path) = at(m, "path") else {
+            return Vec::new();
+        };
+        match m.get("read_paths").and_then(toml::Value::as_table) {
+            // `serve` reads the copies, not the manifest's replicas.
+            Some(_) if key == "manifest" => Vec::new(),
+            Some(roots) => roots
+                .values()
+                .filter_map(toml::Value::as_str)
+                .map(|r| crate::config::expand_tilde(r.into(), base.env).join(&path))
+                .collect(),
+            None => vec![path],
+        }
+    };
     base.file
         .get("models")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|m| m.values())
-        .filter(|m| at(m, "path").is_some_and(|p| full(&p) == full(path)))
+        .filter(|m| folders(m).iter().any(|p| full(p) == full(path)))
         .find_map(|m| at(m, key))
 }
 
@@ -286,6 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_on_the_command_line_takes_its_tables_engram_folder_only() {
+        let base = layers(
+            "engram-split",
+            "[models.a]\npath = \"a\"\nread_paths.d = \"{0}\"\nengram_dir = \"{0}/engram\"\n\
+             manifest = \"{0}/m.json\"\n",
+        );
+        let root = PathBuf::from(
+            base.file["models"]["a"]["read_paths"]["d"]
+                .as_str()
+                .unwrap(),
+        );
+        let engine = parse(&["serve"]).engine;
+        let (c, _) =
+            command_config("a", &root.join("a"), &engine, &Layers::none(), &base, 1).unwrap();
+        assert_eq!(c.engram_dir, Some(root.join("engram")));
+        assert_eq!(c.manifest_path, None);
+    }
+
+    #[test]
     fn a_folder_on_the_command_line_takes_its_tables_manifest() {
         let base = layers(
             "manifest-cli",
@@ -374,7 +408,7 @@ mod tests {
         );
         // What the engine does anyway may be said.
         let same = "o_direct = true\nprefill_stream = true\ncpu_expert_math = false\n\
-                    prefetch = \"read\"\nvictim_ring_slots = 0\n";
+                    prefetch = \"read\"\nvictim_ring_slots = 0\nfull_verify = true\n";
         assert_eq!(err("same", &["serve", "--prefetch", "read"], same), None);
         assert_eq!(
             err("not-direct", &["serve"], "o_direct = false\n"),

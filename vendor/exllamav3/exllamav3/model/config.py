@@ -65,6 +65,7 @@ class InferParams:
         self.moe_stream_vram_gib = float(os.environ.get("EXL3_MOE_STREAM_VRAM_GIB", 0))
         self.moe_stream_ram_gib = float(os.environ.get("EXL3_MOE_STREAM_RAM_GIB", 0))
         self.moe_stream_replicas = {}       # shard file name -> folders holding a copy of it
+        self.moe_stream_ratios = ()         # share of expert bytes per copy, in the order of those folders
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None

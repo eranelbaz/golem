@@ -207,10 +207,18 @@ impl Layers<'_> {
         let file = match &path {
             Some(path) => match std::fs::read_to_string(path) {
                 Ok(s) => {
-                    let t = toml::from_str(&s).map_err(|e| ConfigError::File {
+                    let t: toml::Table = toml::from_str(&s).map_err(|e| ConfigError::File {
                         path: path.clone(),
                         msg: e.to_string(),
                     })?;
+                    if let Some(v) = t.get("read_paths") {
+                        return Err(ConfigError::Invalid {
+                            layer: "file",
+                            key: "read_paths".into(),
+                            value: v.to_string(),
+                            msg: "only [models.*] tables take read_paths".into(),
+                        });
+                    }
                     tracing::info!("golem: config file {} loaded", path.display());
                     t
                 }
@@ -635,6 +643,9 @@ mod tests {
         std::fs::write(dir.join("golem.toml"), "ctx = = 1").unwrap();
         let e = Layers::from_env(&env).err().unwrap().to_string();
         assert!(e.contains("golem.toml"), "{e}");
+        std::fs::write(dir.join("golem.toml"), "read_paths.a = \"/a\"").unwrap();
+        let e = Layers::from_env(&env).err().unwrap().to_string();
+        assert!(e.contains("read_paths"), "{e}");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

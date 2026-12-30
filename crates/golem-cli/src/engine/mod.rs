@@ -45,6 +45,9 @@ pub trait Engine: Sync {
     /// its own: the first engine that says yes gets the model.
     fn detects(&self, path: &Path) -> bool;
 
+    /// A model is a folder, not a file in one.
+    fn folder_models(&self) -> bool;
+
     /// The files that hold the model's weights, in a fixed order.
     fn weight_files(&self, path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>>;
 

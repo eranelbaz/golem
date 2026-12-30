@@ -485,8 +485,8 @@ pub fn spawn_worker_models(
     }
     if coresident && offload(first) {
         return Err(EngineError::InvalidConfig(
-            "coresident models cannot use ram_experts_gib/cpu_moe_layers: the engine \
-             holds one pooled session per process"
+            "coresident models cannot use ram_experts_gib/cpu_moe_layers, or read_paths, \
+             which sizes a RAM pool: the engine holds one pooled session per process"
                 .into(),
         ));
     }
