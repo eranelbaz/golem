@@ -1,0 +1,15 @@
+[package]
+name = "golem-model"
+description = "What Golem knows about each LLM family, in every format it comes in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+golem-gguf = { path = "../golem-gguf" }
+thiserror = { workspace = true }

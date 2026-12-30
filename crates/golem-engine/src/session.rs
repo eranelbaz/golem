@@ -237,7 +237,7 @@ pub(crate) fn load_with_hooks(
     params.n_seq_max = config.parallel.max(1);
     params.kv_unified = false;
     // llama defaults to a ctx-sized SWA cache; the plan prices
-    // pad256(n_swa + ubatch) rows (dsv41_state_terms), and the engine only
+    // pad256(n_swa + ubatch) rows (golem-model's deepseek41.rs), and the engine only
     // drops whole sequences, never rolls back inside the window. Target,
     // DeepSeek-V4.1 q8_0 at ctx 262144: 40 × 262144 × 544 B = 5.3 GiB full
     // vs 40 × 2304 × 544 B = 50 MB windowed.
@@ -1408,11 +1408,22 @@ impl Session {
         messages: &[ChatTurn<'_>],
         steps: &mut Vec<ParityStep>,
     ) -> Result<u32, EngineError> {
+        Ok(self
+            .turn_parity(&TurnRequest::new(messages), steps)?
+            .completion_tokens)
+    }
+
+    /// [`Session::chat_turn_parity`] for any request.
+    pub fn turn_parity(
+        &mut self,
+        req: &TurnRequest<'_>,
+        steps: &mut Vec<ParityStep>,
+    ) -> Result<TurnOutcome, EngineError> {
         steps.clear();
         self.slots[0].parity = Some(std::mem::take(steps));
-        let out = self.turn(&TurnRequest::new(messages), &mut |_| {});
+        let out = self.turn(req, &mut |_| {});
         *steps = self.slots[0].parity.take().unwrap_or_default();
-        Ok(out?.completion_tokens)
+        out
     }
 
     /// Snapshot restores attempted (a prefix hit); 0 when snapshots are off.

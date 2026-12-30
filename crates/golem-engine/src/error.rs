@@ -53,6 +53,9 @@ pub enum EngineError {
     /// The EXL3 engine cannot serve this request, now or later.
     #[error("exl3 engine: {0}")]
     Exl3Refused(String),
+    /// The EXL3 model does not fit this machine with these settings.
+    #[error("exl3 engine: {0}")]
+    Exl3Infeasible(String),
     /// llama_sampler_chain_init returned null.
     #[error("llama_sampler_chain_init returned null")]
     SamplerInit,
@@ -96,6 +99,14 @@ pub enum EngineError {
     /// allocation failure is sticky, so a replay cannot recover.
     #[error("victim_ring_slots: the device ring failed to set up (allocation or copy-stream bind)")]
     VictimRingUnavailable,
+}
+
+impl EngineError {
+    /// The model does not fit this machine: `golem_plan_infeasible` (§8.4),
+    /// whatever the engine.
+    pub fn is_infeasible(&self) -> bool {
+        matches!(self, Self::PlanInfeasible(_) | Self::Exl3Infeasible(_))
+    }
 }
 
 #[cfg(test)]

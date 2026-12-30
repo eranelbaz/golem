@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 golem-gguf = { path = "../golem-gguf" }
+golem-model = { path = "../golem-model" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

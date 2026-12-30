@@ -68,31 +68,47 @@ fn read_span(f: &mut std::fs::File, path: &Path, buf: &mut [u8]) -> Result<usize
     Ok(done)
 }
 
-/// Re-hashes all of `path` in `chunk`-byte reads (pages dropped behind the
-/// cursor) and compares against `want_sha`.
+/// Gives `each` all of `path` in `chunk`-byte reads, pages dropped behind the
+/// cursor; its first error ends the read.
 ///
 /// # Errors
-/// [`DigestError::Io`] on filesystem failures, [`DigestError::Mismatch`]
-/// when the digest disagrees.
-pub fn verify_sha256(path: &Path, want_sha: &str, chunk: usize) -> Result<(), DigestError> {
+/// [`DigestError::Io`] on filesystem failures, and what `each` returns.
+pub fn read_uncached<E: From<DigestError>>(
+    path: &Path,
+    chunk: usize,
+    mut each: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
     let mut f = std::fs::File::open(path).map_err(|e| DigestError::Io {
         path: path.to_path_buf(),
         source: e,
     })?;
-    let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; chunk.max(1)];
     let mut off = 0u64;
     loop {
         let n = read_span(&mut f, path, &mut buf)?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        hasher.update(&buf[..n]);
         if !crate::sys::drop_page_cache(&f, off, n) {
             warn_dontneed(path);
         }
         off += n as u64;
+        each(&buf[..n])?;
     }
+}
+
+/// Re-hashes all of `path` by [`read_uncached`] and compares against
+/// `want_sha`.
+///
+/// # Errors
+/// [`DigestError::Io`] on filesystem failures, [`DigestError::Mismatch`]
+/// when the digest disagrees.
+pub fn verify_sha256(path: &Path, want_sha: &str, chunk: usize) -> Result<(), DigestError> {
+    let mut hasher = sha2::Sha256::new();
+    read_uncached(path, chunk, |bytes| {
+        hasher.update(bytes);
+        Ok::<_, DigestError>(())
+    })?;
     let got = hex(&hasher.finalize());
     if got == want_sha {
         Ok(())

@@ -16,6 +16,17 @@ use profile::{
     fingerprint_of, greedy_matches, sweep,
 };
 
+/// As the binary computes a GGUF model's.
+fn fingerprint(model: &std::path::Path) -> String {
+    let weights = golem_gguf::shards(model).unwrap();
+    profile::fingerprint(&weights, &pin()).unwrap().0
+}
+
+fn pin() -> String {
+    let sha = profile::content_sha(include_str!("../../../vendor/VENDOR_SHA"));
+    format!("pin={sha}")
+}
+
 fn m(tok_s: f64) -> Metrics {
     Metrics {
         tok_s,
@@ -396,7 +407,7 @@ fn run_skips_a_profile_written_under_other_cache_types() {
     let f16 = golem_plan::kv_cache_types(F16, F16);
     let q8 = golem_plan::kv_cache_types(Q8_0, Q8_0);
     let mut p = Profile {
-        fingerprint: profile::fingerprint(&model).unwrap().0,
+        fingerprint: fingerprint(&model),
         cache_types: f16.clone(),
         knobs: Some(Knobs {
             threads: 1,
@@ -494,9 +505,9 @@ fn profile_path_is_per_cache_types() {
 #[test]
 fn fingerprint_changes_with_any_component() {
     let model = common::tiny_moe_path();
-    let real = profile::probe(&model).unwrap();
+    let real = profile::probe(std::slice::from_ref(&model), &pin()).unwrap();
     assert_eq!(
-        profile::fingerprint(&model).unwrap().0,
+        fingerprint(&model),
         fingerprint_of(&real).unwrap().0,
         "fingerprint(path) = fingerprint_of(probe(path))"
     );
@@ -535,11 +546,28 @@ fn fingerprint_changes_with_any_component() {
     let dir = common::tempdir_env();
     let copy = dir.join("tiny-moe-320.gguf");
     std::fs::copy(&model, &copy).unwrap();
-    let a = profile::fingerprint(&copy).unwrap().0;
+    let a = fingerprint(&copy);
     let f = std::fs::File::options().write(true).open(&copy).unwrap();
     f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
         .unwrap();
-    assert_ne!(a, profile::fingerprint(&copy).unwrap().0, "mtime");
+    assert_ne!(a, fingerprint(&copy), "mtime");
+}
+
+#[test]
+fn a_changed_exl3_shard_changes_the_fingerprint() {
+    let d = std::env::temp_dir().join(format!("golem-fp-exl3-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let weights = ["a.safetensors", "b.safetensors"].map(|n| d.join(n));
+    for p in &weights {
+        std::fs::write(p, [0; 4]).unwrap();
+    }
+    let i = profile::probe(&weights, "exl3=x").unwrap();
+    let names: Vec<_> = i.model_shards.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["a.safetensors", "b.safetensors"]);
+    assert!(i.engine.ends_with(" exl3=x"), "{}", i.engine);
+    let before = profile::fingerprint(&weights, "exl3=x").unwrap();
+    std::fs::write(&weights[0], [0; 8]).unwrap();
+    assert_ne!(profile::fingerprint(&weights, "exl3=x").unwrap(), before);
 }
 
 #[test]
@@ -659,7 +687,7 @@ fn optimize_on_fixture_with_budget_below_one_expert_tensor() {
         !stdout.contains("disqualified"),
         "no candidate refused (double count):\n{stdout}\n{stderr}"
     );
-    let fp = profile::fingerprint(&model).unwrap().0;
+    let fp = fingerprint(&model);
     let rec = rt.join(format!("config/golem/tuning/{fp}-q8_0-q8_0.json"));
     assert!(
         stdout.contains("profile saved") || stdout.contains("baseline recorded"),

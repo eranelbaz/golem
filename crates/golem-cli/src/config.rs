@@ -259,26 +259,18 @@ impl Layers<'_> {
         }
     }
 
-    /// Adds the saved `golem optimize` profile for `model` as the profile
-    /// layer, unless `disabled` (`--no-optimize-profile`), or the profile does
-    /// not apply to this run: measured under other KV cache types
-    /// (`cache_types` flags) or with more free VRAM/RAM than is free now. Both
-    /// skips are logged with their reason.
+    /// Adds the `golem optimize` profile saved under `fp` as the profile
+    /// layer, unless it does not apply to this run: measured under other KV
+    /// cache types (`cache_types` flags) or with more free VRAM/RAM than is
+    /// free now. Both skips are logged with their reason.
     pub fn with_profile(
         mut self,
-        model: &std::path::Path,
-        disabled: bool,
+        fp: Option<crate::profile::Fingerprint>,
         cache_types: CacheTypeFlags,
     ) -> Result<Self, ConfigError> {
-        if disabled {
-            return Ok(self);
-        }
         let (k, v) = self.cache_types(cache_types)?;
         let types = golem_plan::kv_cache_types(k, v);
-        let Some(p) = crate::profile::fingerprint(model)
-            .ok()
-            .and_then(|fp| crate::profile::load_profile(&fp, &types))
-        else {
+        let Some(p) = fp.and_then(|fp| crate::profile::load_profile(&fp, &types)) else {
             return Ok(self);
         };
         let mut sys = sysinfo::System::new();

@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use golem_engine::config::EngineConfig;
-use golem_engine::session::{ChatTurn, Session};
 use golem_registry::Registry;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::Mode;
 use crate::profile::{self, Axis, Knobs, Metrics, Profile, StopSweep};
-use crate::run::{EngineArgs, engine_config};
+use crate::run::EngineArgs;
 
 const MIB: u64 = 1 << 20;
 /// Free VRAM / locked RAM must return this close to the pre-sweep reading
@@ -30,30 +30,28 @@ const RETURN_WAIT: Duration = Duration::from_secs(30);
 /// Total free-VRAM drift tolerated across the sweep before it stops.
 const DRIFT_BUDGET: u64 = 1 << 30;
 /// Measured runs per candidate (median).
-const RUNS: usize = 5;
+pub(crate) const RUNS: usize = 5;
 /// Warm-up stops once the RAM-pool hit rate moves less than 1 pp per turn.
-const STEADY_PP: f64 = 0.01;
-const MAX_WARMUP: usize = 10;
+pub(crate) const STEADY_PP: f64 = 0.01;
+pub(crate) const MAX_WARMUP: usize = 10;
 /// Fixed greedy prompt set, one turn each per run.
-const PROMPTS: [&str; 2] = [
+pub(crate) const PROMPTS: [&str; 2] = [
     "Explain in two sentences why the sky is blue.",
     "Write a haiku about a lighthouse in winter.",
 ];
 /// Words of the long prefill prompt, capped at a quarter of ctx so the
 /// rendered prompt fits (≈ 1.3 tokens/word → ≈ 4k tokens at the cap, the
 /// #214 measurement shape).
-const PREFILL_WORDS: u32 = 3000;
+pub(crate) const PREFILL_WORDS: u32 = 3000;
 /// Warm long-prompt prefill runs (median).
-const PREFILL_RUNS: usize = 3;
-/// VRAM a prefill-ubatch candidate must leave unplanned on the whole card, so
-/// that other GPU clients (the desktop) do not push it into OOM.
-const MIN_UBATCH_HEADROOM: u64 = 1200 << 20;
+pub(crate) const PREFILL_RUNS: usize = 3;
 
 /// Arguments of the `optimize` subcommand.
 #[derive(Debug, clap::Args)]
 pub struct OptimizeArgs {
-    /// Path to the GGUF model file (first shard of a split); else
-    /// `GOLEM_MODEL`, else `model` in `golem.toml`.
+    /// Path to the GGUF model file (first shard of a split), or the EXL3
+    /// folder with `mode = "exl3"`; else `GOLEM_MODEL`, else `model` in
+    /// `golem.toml`.
     #[arg(long)]
     pub model: Option<PathBuf>,
     /// Wall-clock bound; coordinate descent stops early with the best so far.
@@ -61,7 +59,8 @@ pub struct OptimizeArgs {
     pub max_minutes: u64,
     /// Override the swept axes: `knob=v1,v2;knob=...` over threads,
     /// numa_interleave, o_direct, io_threads, io_depth, vram_experts_frac,
-    /// async_h2d, cpu_expert_math, cpu_expert_frac, prefill_ubatch.
+    /// async_h2d, cpu_expert_math, cpu_expert_frac, prefill_ubatch. Exl3
+    /// mode takes only vram_experts_frac and prefill_ubatch.
     #[arg(long)]
     pub axes: Option<String>,
     /// Internal: measure one knob set (JSON) and print its metrics.
@@ -84,10 +83,21 @@ pub struct OptimizeArgs {
 
 /// A child's report: warm steady state (gated) and cold (reported).
 #[derive(Debug, Serialize, Deserialize)]
-struct Measured {
-    warm: Metrics,
-    cold: Metrics,
-    load_s: f64,
+pub(crate) struct Measured {
+    pub(crate) warm: Metrics,
+    pub(crate) cold: Metrics,
+    pub(crate) load_s: f64,
+}
+
+/// A model's baseline and what to sweep around it.
+pub(crate) struct Sweep {
+    pub(crate) config: EngineConfig,
+    pub(crate) requested_snapshot: Option<u64>,
+    pub(crate) mach: golem_plan::Machine,
+    pub(crate) axes: Vec<Axis>,
+    pub(crate) model_name: String,
+    /// The prompt chunk the engine runs `config` at.
+    pub(crate) ubatch: u32,
 }
 
 /// Runs `golem optimize`.
@@ -100,35 +110,27 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     }
     // Baseline = today's resolved config: env and file apply, no profile.
     let layers = crate::config::Layers::from_process()?;
-    let model = layers.model(args.model.clone())?;
-    crate::mode::gguf_only("optimize", &model)?;
+    let mode = Mode::resolve(&layers)?;
+    let model = crate::run::the_model(args.model.clone(), &layers, mode)?;
+    let engine = mode.engine();
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let mut mach = machine();
-    let (config, requested_snapshot) = engine_config(
-        &args.engine,
-        &model,
-        1,
-        &layers,
-        engine_ram_free(args, &mach),
-    )?;
-    let facts = config.model_facts.ok_or("model facts unresolved")?;
-    let fp = profile::fingerprint(&model)?;
+    let Sweep {
+        config,
+        requested_snapshot,
+        mut mach,
+        mut axes,
+        model_name,
+        ubatch,
+    } = engine.sweep(args, &model, &layers)?;
+    let fp = crate::engine::fingerprint(&model)?;
     let (free_vram, free_ram) = (profile::sysfs_vram().map_or(0, |(f, _)| f), mach.ram_free);
-    let mut axes = match &args.axes {
-        Some(s) => parse_axes(s)?,
-        None => default_axes(&config, &facts, &mach),
-    };
-    fold_defaults(&mut axes, &config);
+    fold_defaults(&mut axes, &config, ubatch);
     let prefill = axes.iter().any(Axis::is_prefill);
     // The entry reserves the largest candidate ubatch's compute buffer, so a
     // child never holds more VRAM than the registry admitted.
     let mut reserved = config.clone();
     apply(&mut reserved, &max_ubatch_knobs(&axes));
     let eff = crate::serve::effective(&reserved, requested_snapshot)?;
-    let model_name = model
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let inst = crate::serve::instance(
         crate::serve::new_id(),
         "optimize",
@@ -150,7 +152,6 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     guard.update(|i| i.health = "healthy".into());
     let id = guard.instance().id;
 
-    let base_plan = plan_for(&config, &facts, &mach, &Knobs::default());
     let base = Knobs::default();
     let n_cand = 1 + 2 * axes
         .iter()
@@ -184,10 +185,9 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
             ))));
         }
         let t0 = Instant::now();
-        let r = plan_check(&config, &facts, &mach, k, &base_plan).and_then(|()| {
-            println!("plan ok: {}", serde_json::to_string(k)?);
-            run_child(&id, &guard, k, &model, prefill)
-        });
+        let r = engine
+            .check_candidate(&config, &mach, k)
+            .and_then(|()| run_child(&id, &guard, k, &model, prefill));
         let line = serde_json::to_string(k)?;
         match &r {
             Ok(m) => {
@@ -296,31 +296,6 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// RAM reading for `engine_config`'s fit. Under the debug-only tight-budget
-/// seam the fit must not judge the host: the seam's machine is defined by the
-/// planned bytes and is enforced at admission, so the fit sees an
-/// always-sufficient reading and the planned pool stays verbatim.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
-fn engine_ram_free(args: &OptimizeArgs, mach: &golem_plan::Machine) -> u64 {
-    #[cfg(debug_assertions)]
-    if args.test_tight_budget {
-        return 1 << 40;
-    }
-    mach.ram_free
-}
-
-/// This machine from sysfs/sysinfo — the parent never starts a HIP runtime.
-fn machine() -> golem_plan::Machine {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    golem_plan::Machine {
-        vram_total: profile::sysfs_vram().map_or(24 << 30, |(_, t)| t),
-        ram_total: sys.total_memory(),
-        ram_free: sys.available_memory(),
-        rocm_overhead: golem_plan::ROCM_OVERHEAD,
-    }
-}
-
 /// `Mlocked` from `/proc/meminfo`, bytes.
 fn mlocked() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
@@ -364,107 +339,6 @@ fn memory_returned((vram0, locked0): (u64, u64)) -> Result<(u64, u64), Box<dyn E
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// The §10 plan with `k`'s device-cache share; `vram_experts` is the
-/// (clamped) explicit K's slab, else the derived allowance at 1.0.
-fn plan_for(
-    config: &EngineConfig,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-    k: &Knobs,
-) -> golem_plan::PlanReport {
-    let ubatch = match k.prefill_ubatch {
-        0 => effective_ubatch(config),
-        u => u,
-    };
-    let mut input = golem_plan::PlanInput {
-        ctx: config.n_ctx,
-        parallel: config.parallel,
-        prefill_ubatch: ubatch.min(config.n_ctx),
-        prefill_stream: config.prefill_stream,
-        vram_experts: 0,
-        experts: golem_plan::ExpertResidency::Pooled {
-            ram_experts: config.ram_experts_gib << 30,
-        },
-        snapshot_ram: config.snapshot_ram_bytes.unwrap_or(0),
-        vram_reserve: config
-            .vram_reserve_bytes
-            .unwrap_or_else(|| golem_plan::default_vram_reserve(mach.vram_total)),
-        victim_ring_slots: config.victim_ring_slots,
-        ws: golem_plan::WS_MEASURED,
-    };
-    input.vram_experts = crate::serve::explicit_cache_bytes(config, facts, mach, &input);
-    let frac = if k.vram_experts_frac > 0.0 {
-        k.vram_experts_frac
-    } else {
-        1.0
-    };
-    golem_plan::plan_at_frac(facts, mach, &input, frac)
-}
-
-/// The context ubatch the engine runs `config` at: the streamed prefill
-/// ubatch (0 = 2048), else `batch_tokens` (session.rs `plan_input`).
-fn effective_ubatch(config: &EngineConfig) -> u32 {
-    match (config.prefill_stream, config.prefill_ubatch) {
-        (false, _) => config.batch_tokens,
-        (true, 0) => 2048,
-        (true, u) => u,
-    }
-}
-
-/// A candidate must fit and plan no more than the baseline. A larger
-/// prefill ubatch always plans a larger compute buffer (`ws` ≈ 1.12 → 2.25
-/// GiB at 1024 → 2048, ctx 262144), so its VRAM gate is instead a minimum
-/// headroom on the whole card when the device cache is explicit; a derived
-/// cache absorbs the difference, which the decode guard in the win rule
-/// prices.
-fn plan_check(
-    config: &EngineConfig,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-    k: &Knobs,
-    base: &golem_plan::PlanReport,
-) -> Result<(), Box<dyn Error>> {
-    if !(0.0..=1.0).contains(&k.vram_experts_frac) {
-        return Err(format!(
-            "vram_experts_frac {} outside [0, 1] (0 = default)",
-            k.vram_experts_frac
-        )
-        .into());
-    }
-    let r = plan_for(config, facts, mach, k);
-    if let Some(v) = r.violation() {
-        return Err(format!("plan infeasible: {v}").into());
-    }
-    // Other axes stay gated against the baseline at the candidate's ubatch,
-    // so a ubatch winner never exempts later steps from the VRAM bound.
-    let same_ubatch = Knobs {
-        prefill_ubatch: k.prefill_ubatch,
-        ..Knobs::default()
-    };
-    let at_ubatch = plan_for(config, facts, mach, &same_ubatch);
-    let (v, b) = (
-        golem_plan::total(&r.vram),
-        golem_plan::total(&at_ubatch.vram),
-    );
-    let (rv, rb) = (golem_plan::total(&r.ram), golem_plan::total(&base.ram));
-    if k.prefill_ubatch > 0 && config.device_cache_experts > 0 {
-        let min = i64::try_from(MIN_UBATCH_HEADROOM).unwrap_or(i64::MAX);
-        if r.vram_headroom < min {
-            return Err(format!(
-                "plan headroom {} MiB < {} MiB at prefill_ubatch {}",
-                r.vram_headroom >> 20,
-                MIN_UBATCH_HEADROOM >> 20,
-                k.prefill_ubatch
-            )
-            .into());
-        }
-    }
-    if v > b || rv > rb {
-        return Err(format!("plan above baseline: VRAM {v} > {b} B or RAM {rv} > {rb} B").into());
-    }
-    Ok(())
 }
 
 /// One measurement in a child; its pid sits in the entry's `children` while
@@ -526,7 +400,7 @@ fn run_child(
 }
 
 /// `knob=v1,v2;knob=...`.
-fn parse_axes(s: &str) -> Result<Vec<Axis>, Box<dyn Error>> {
+pub(crate) fn parse_axes(s: &str) -> Result<Vec<Axis>, Box<dyn Error>> {
     fn vals<T: std::str::FromStr>(v: &str) -> Result<Vec<T>, Box<dyn Error>>
     where
         T::Err: std::fmt::Display,
@@ -558,71 +432,6 @@ fn parse_axes(s: &str) -> Result<Vec<Axis>, Box<dyn Error>> {
         .collect()
 }
 
-/// The swept axes for this machine. NUMA only with > 1 node, `O_DIRECT`
-/// and I/O only with a store-backed pool; `async_h2d` and
-/// `cpu_expert_*` are opt-in via `--axes` (no measured win yet). Target: 16 physical cores → threads {8, 12, 16}.
-fn default_axes(
-    config: &EngineConfig,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-) -> Vec<Axis> {
-    let phys = sysinfo::System::new().physical_core_count().unwrap_or(2) as u32;
-    let mut threads = vec![(phys / 2).max(1), (phys * 3 / 4).max(1), phys.max(1)];
-    threads.dedup();
-    let mut axes = vec![Axis::Threads(threads)];
-    let nodes = std::fs::read_to_string("/sys/devices/system/node/online")
-        .ok()
-        .and_then(|s| golem_store::sys::CpuSet::parse_list(&s))
-        .map_or(1, |n| n.0.len());
-    if nodes > 1 && config.ram_experts_gib > 0 {
-        axes.push(Axis::NumaInterleave(vec![false, true]));
-    }
-    if config.manifest_path.is_some() && config.ram_experts_gib > 0 {
-        axes.push(Axis::ODirect(vec![false, true]));
-        // io_threads before io_depth: their gains overlap, so the larger one
-        // must be tried from the base point first.
-        axes.push(Axis::IoThreads(vec![0, 4, 8]));
-        axes.push(Axis::IoDepth(vec![1, 2]));
-    }
-    if config.ram_experts_gib > 0 && config.device_cache_experts == 0 {
-        axes.push(Axis::VramExpertsFrac(vec![1.0, 0.75, 0.5]));
-    }
-    let ubatches = ubatch_candidates(config, facts, mach);
-    if ubatches.len() > 1 {
-        axes.push(Axis::PrefillUbatch(ubatches));
-    }
-    axes
-}
-
-/// Powers of two from the configured streamed ubatch up to the largest that
-/// passes [`plan_check`] (ctx and the pinned device cache bound it: ctx
-/// 262144, K = 8 → 512; ctx 16384 → 2048 on the target). Empty without
-/// prefill streaming, where the ubatch is `batch_tokens`.
-fn ubatch_candidates(
-    config: &EngineConfig,
-    facts: &golem_plan::ModelFacts,
-    mach: &golem_plan::Machine,
-) -> Vec<u32> {
-    if !config.prefill_stream {
-        return Vec::new();
-    }
-    let base = plan_for(config, facts, mach, &Knobs::default());
-    let mut u = effective_ubatch(config).min(config.n_ctx);
-    let mut out = vec![u];
-    while u < 8192 && u * 2 <= config.n_ctx {
-        u *= 2;
-        let k = Knobs {
-            prefill_ubatch: u,
-            ..Knobs::default()
-        };
-        if plan_check(config, facts, mach, &k, &base).is_err() {
-            break;
-        }
-        out.push(u);
-    }
-    out
-}
-
 /// The largest prefill ubatch any axis may run, as knobs ([`Knobs::default`]
 /// when none is swept).
 fn max_ubatch_knobs(axes: &[Axis]) -> Knobs {
@@ -642,7 +451,7 @@ fn max_ubatch_knobs(axes: &[Axis]) -> Knobs {
 /// Rewrites axis values equal to the baseline's effective setting as the
 /// [`Knobs`] default (0/false), so the baseline is never re-measured under
 /// another spelling and the candidate count is exact.
-fn fold_defaults(axes: &mut [Axis], config: &EngineConfig) {
+fn fold_defaults(axes: &mut [Axis], config: &EngineConfig, ubatch: u32) {
     fn fold<T: PartialEq + Copy>(v: &mut Vec<T>, is_default: impl Fn(T) -> bool, zero: T) {
         for x in v.iter_mut() {
             if is_default(*x) {
@@ -671,13 +480,13 @@ fn fold_defaults(axes: &mut [Axis], config: &EngineConfig) {
             Axis::AsyncH2d(v) => fold(v, |x| x == config.async_h2d, false),
             Axis::CpuExpertMath(v) => fold(v, |x| x == config.cpu_expert_math, false),
             Axis::CpuExpertFrac(v) => fold(v, |x| x == config.cpu_expert_frac, 0.0),
-            Axis::PrefillUbatch(v) => fold(v, |x| x == effective_ubatch(config), 0),
+            Axis::PrefillUbatch(v) => fold(v, |x| x == ubatch, 0),
         }
     }
 }
 
 /// `k` over the resolved baseline config; 0/false knobs keep it.
-fn apply(config: &mut EngineConfig, k: &Knobs) {
+pub(crate) fn apply(config: &mut EngineConfig, k: &Knobs) {
     if k.threads > 0 {
         config.threads = k.threads;
     }
@@ -702,10 +511,10 @@ fn apply(config: &mut EngineConfig, k: &Knobs) {
     }
 }
 
-/// Evicts the model's shards from the page cache (cold measurement).
-fn evict(model: &Path) -> Result<(), Box<dyn Error>> {
-    for p in golem_gguf::shards(model)? {
-        let f = std::fs::File::open(&p)?;
+/// Evicts the model's weight files from the page cache (cold measurement).
+pub(crate) fn evict(weights: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+    for p in weights {
+        let f = std::fs::File::open(p)?;
         let len = usize::try_from(f.metadata()?.len())?;
         golem_store::sys::drop_page_cache(&f, 0, len);
     }
@@ -714,67 +523,19 @@ fn evict(model: &Path) -> Result<(), Box<dyn Error>> {
 
 /// One prompt-set pass: per-turn TTFT and decode tok/s and
 /// the pool hit rate over the pass.
-struct Pass {
-    ttft_ms: Vec<f64>,
-    tok_s: f64,
-    hit_rate: f64,
+pub(crate) struct Pass {
+    pub(crate) ttft_ms: Vec<f64>,
+    pub(crate) tok_s: f64,
+    pub(crate) hit_rate: f64,
 }
 
-fn pass(s: &mut Session) -> Result<Pass, Box<dyn Error>> {
-    let counters = |s: &Session| {
-        s.p3_stats().map_or((0, 0), |p| {
-            use std::sync::atomic::Ordering::Relaxed;
-            (
-                p.fast_hits.load(Relaxed),
-                p.demand_slow_pageins.load(Relaxed),
-            )
-        })
-    };
-    let (h0, m0) = counters(s);
-    let mut ttft_ms = Vec::new();
-    let (mut tokens, mut decode_s) = (0u64, 0f64);
-    for prompt in PROMPTS {
-        let t0 = Instant::now();
-        let mut first: Option<Instant> = None;
-        let n = s.chat_turn(
-            &[ChatTurn {
-                role: "user",
-                content: prompt,
-            }],
-            &mut |_| {
-                first.get_or_insert_with(Instant::now);
-            },
-        )?;
-        let end = Instant::now();
-        let first = first.unwrap_or(end);
-        ttft_ms.push((first - t0).as_secs_f64() * 1e3);
-        tokens += u64::from(n.saturating_sub(1));
-        decode_s += (end - first).as_secs_f64();
-    }
-    let (h1, m1) = counters(s);
-    let (hits, misses) = (h1 - h0, m1 - m0);
-    Ok(Pass {
-        ttft_ms,
-        tok_s: if decode_s > 0.0 {
-            tokens as f64 / decode_s
-        } else {
-            0.0
-        },
-        hit_rate: if hits + misses == 0 {
-            1.0
-        } else {
-            hits as f64 / (hits + misses) as f64
-        },
-    })
-}
-
-fn percentile(v: &mut [f64], p: f64) -> f64 {
+pub(crate) fn percentile(v: &mut [f64], p: f64) -> f64 {
     v.sort_by(f64::total_cmp);
     let i = ((p * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1;
     v[i]
 }
 
-fn metrics(passes: &[Pass]) -> Metrics {
+pub(crate) fn metrics(passes: &[Pass]) -> Metrics {
     let mut tok: Vec<f64> = passes.iter().map(|p| p.tok_s).collect();
     let mut hit: Vec<f64> = passes.iter().map(|p| p.hit_rate).collect();
     let mut ttft: Vec<f64> = passes.iter().flat_map(|p| p.ttft_ms.clone()).collect();
@@ -788,25 +549,15 @@ fn metrics(passes: &[Pass]) -> Metrics {
     }
 }
 
-/// One long-prompt turn generating a single token; `run` varies the
-/// prompt's first words so no state snapshot covers its prefix (§7.1).
-fn prefill_ms(s: &mut Session, n_ctx: u32, run: usize) -> Result<f64, Box<dyn Error>> {
+/// The long prompt; `run` varies its first words so no saved state or cached
+/// page covers its prefix.
+pub(crate) fn long_prompt(n_ctx: u32, run: usize) -> String {
     let words = PREFILL_WORDS.min(n_ctx / 4) as usize;
     let mut prompt = format!("Run {run}. Summarize:");
     for i in 0..words {
         prompt.push_str([" the", " lighthouse", " keeper", " counts", " waves"][i % 5]);
     }
-    let messages = [ChatTurn {
-        role: "user",
-        content: &prompt,
-    }];
-    let req = golem_engine::slot::TurnRequest {
-        max_tokens: Some(1),
-        ..golem_engine::slot::TurnRequest::new(&messages)
-    };
-    let t0 = Instant::now();
-    s.turn(&req, &mut |_| {})?;
-    Ok(t0.elapsed().as_secs_f64() * 1e3)
+    prompt
 }
 
 /// Child: loads with `knobs`, measures cold (page cache evicted, fresh
@@ -836,92 +587,16 @@ fn measure_one(args: &OptimizeArgs, knobs: &Knobs) -> Result<Measured, Box<dyn E
     }
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
-    let (mut config, _) = engine_config(
-        &args.engine,
-        &model,
-        1,
-        &layers,
-        engine_ram_free(args, &machine()),
-    )?;
-    apply(&mut config, knobs);
-    evict(&model)?;
-    let t = Instant::now();
-    let mut s = Session::new(&config)?;
-    let load_s = t.elapsed().as_secs_f64();
-    let mut cold = metrics(&[pass(&mut s)?]);
-    // After the cold decode pass so that stays cold; page cache evicted again.
-    if args.measure_prefill {
-        evict(&model)?;
-        cold.prefill_ms = prefill_ms(&mut s, config.n_ctx, 0)?;
-    }
-    let mut last = cold.hit_rate;
-    for _ in 0..MAX_WARMUP {
-        let h = pass(&mut s)?.hit_rate;
-        let steady = (h - last).abs() < STEADY_PP;
-        last = h;
-        if steady {
-            break;
-        }
-    }
-    let passes = (0..RUNS)
-        .map(|_| pass(&mut s))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut warm = metrics(&passes);
-    if args.measure_prefill {
-        let mut runs = (1..=PREFILL_RUNS)
-            .map(|i| prefill_ms(&mut s, config.n_ctx, i))
-            .collect::<Result<Vec<_>, _>>()?;
-        warm.prefill_ms = percentile(&mut runs, 0.5);
-    }
-    let mut steps = Vec::new();
-    for prompt in PROMPTS {
-        s.chat_turn_parity(
-            &[ChatTurn {
-                role: "user",
-                content: prompt,
-            }],
-            &mut steps,
-        )?;
-        warm.greedy
-            .push(steps.iter().map(|p| (p.token, p.top1 - p.top2)).collect());
-    }
-    std::io::stdout().flush()?;
-    Ok(Measured { warm, cold, load_s })
+    Mode::resolve(&layers)?
+        .engine()
+        .measure(args, knobs, &model, &layers, parent)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// GLM-5.3-Flash UD-IQ3_XXS shape on the 24 GiB target, K = 8 pinned,
-    /// reserve 3 GiB, q8_0 KV (14,432 B/token).
-    fn glm() -> (golem_plan::ModelFacts, golem_plan::Machine) {
-        (
-            golem_plan::ModelFacts {
-                t_ne: 8_966_188_280,
-                shexp: 1_123_024_896,
-                n_expert: 288,
-                top_k: 8,
-                expert_layers: 42,
-                first_expert_block: 0,
-                max_plane_stride: 6_881_280,
-                expert_bytes_total: 42 * 288 * 3 * 2_400_000,
-                kv_per_token: 14_432,
-                rs_bytes: 152_633_344,
-                sparse_attn_layers: 11,
-                dense_below_ctx: 2_052,
-                exl3_k_max: 0,
-            },
-            golem_plan::Machine {
-                vram_total: 24 << 30,
-                ram_total: 93 << 30,
-                ram_free: 88 << 30,
-                rocm_overhead: golem_plan::ROCM_OVERHEAD,
-            },
-        )
-    }
-
-    fn config(ctx: u32) -> EngineConfig {
+    pub(crate) fn config(ctx: u32) -> EngineConfig {
         EngineConfig {
             n_ctx: ctx,
             prefill_stream: true,
@@ -934,34 +609,9 @@ mod tests {
     }
 
     #[test]
-    fn ubatch_candidates_stop_at_headroom_gate() {
-        let (f, mach) = glm();
-        let full = ubatch_candidates(&config(262_144), &f, &mach);
-        let small = ubatch_candidates(&config(16_384), &f, &mach);
-        assert_eq!(full.first(), Some(&512));
-        assert!(!full.contains(&2048), "{full:?}");
-        assert!(small.contains(&2048), "{small:?}");
-        let base = plan_for(&config(262_144), &f, &mach, &Knobs::default());
-        for &u in &full[1..] {
-            let k = Knobs {
-                prefill_ubatch: u,
-                ..Knobs::default()
-            };
-            let r = plan_for(&config(262_144), &f, &mach, &k);
-            assert!(r.vram_headroom >= MIN_UBATCH_HEADROOM as i64, "{u}");
-            assert!(plan_check(&config(262_144), &f, &mach, &k, &base).is_ok());
-        }
-        let off = EngineConfig {
-            prefill_stream: false,
-            ..config(16_384)
-        };
-        assert!(ubatch_candidates(&off, &f, &mach).is_empty());
-    }
-
-    #[test]
     fn folded_ubatch_axis_and_reservation() {
         let mut axes = vec![Axis::PrefillUbatch(vec![512, 1024, 2048])];
-        fold_defaults(&mut axes, &config(16_384));
+        fold_defaults(&mut axes, &config(16_384), 512);
         assert!(matches!(&axes[0], Axis::PrefillUbatch(v) if v == &[0, 1024, 2048]));
         assert_eq!(max_ubatch_knobs(&axes).prefill_ubatch, 2048);
         let mut c = config(16_384);

@@ -6,6 +6,7 @@ import contextlib
 import gc
 import glob
 import json
+import math
 import os
 import re
 import resource
@@ -14,6 +15,7 @@ import socket
 import sys
 import traceback
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 GIB = 2**30
 PAGE = 256                      # exllamav3's cache page, in tokens
@@ -46,16 +48,22 @@ class Refused(Exception):
     """This request cannot be served; the next one can"""
 
 
+class Infeasible(ValueError):
+    """The model does not fit this machine with these settings"""
+
+
 def out_of_memory(e):
     return type(e).__name__ == "OutOfMemoryError" or "out of memory" in str(e).lower()
 
 
 def failure(e):
     """The reply to a request that ended in `e`. Its kind: `fatal`, later requests would fail too; `storage`, a model
-    file is gone; `memory`; `invalid`, it would fail again; or `request`, only this one is affected"""
+    file is gone; `memory`; `infeasible`, the model does not fit; `invalid`, it would fail again; or `request`, only this
+    one is affected"""
     kind = ("fatal" if isinstance(e, Broken) else "storage" if isinstance(e, Lost) else
+            "infeasible" if isinstance(e, Infeasible) else
             "invalid" if isinstance(e, Refused) else "memory" if out_of_memory(e) else "request")
-    known = isinstance(e, (Broken, Lost, Refused))
+    known = isinstance(e, (Broken, Lost, Refused, Infeasible))
     return dict(event = "error", kind = kind, message = str(e) if known else f"{type(e).__name__}: {e}")
 
 
@@ -170,14 +178,30 @@ def slot_size(weights):
     return (weights.largest + 511) // 256 * 256
 
 
+def least_experts(weights):
+    """The fork's minimum per layer: one layer of experts, over all layers"""
+    return min(weights.count, -(-weights.count // weights.layers))
+
+
+def capped_room(room, weights, cap):
+    """The part of `room` that `golem plan --vram-experts-gib` leaves. As for GGUF, a cap that does not fit is an error"""
+    layer = weights.layers * slot_size(weights)
+    if min(cap, weights.count * layer) > room:
+        raise Infeasible(f"--vram-experts-gib {cap / GIB:g} is more than the {max(0, room) / GIB:.2f} GiB left for experts")
+    if cap // layer < least_experts(weights):
+        raise Infeasible(f"--vram-experts-gib {cap / GIB:g} holds {cap // layer} experts per layer, "
+                         f"this model needs {least_experts(weights)}")
+    return min(cap, room)
+
+
 def experts_per_layer(room, weights, wanted, frac):
     """(device_cache_experts to run with, why it is not the wanted number)"""
     size = weights.layers * slot_size(weights)
     fits = max(0, min(weights.count, room // size))
-    least = min(weights.count, -(-weights.count // weights.layers))     # the fork's minimum, over all layers
+    least = least_experts(weights)
     share = fits if wanted else max(0, min(weights.count, int(room * frac) // size))
     if share < least:
-        raise ValueError(f"at most {share} experts per layer fit in the free VRAM less vram_reserve_gib, "
+        raise Infeasible(f"at most {share} experts per layer fit in the free VRAM less vram_reserve_gib, "
                          f"this model needs {least}; lower ctx or vram_reserve_gib, or raise vram_experts_frac")
     if not wanted:
         return share, None
@@ -203,20 +227,20 @@ def least_pool(weights):
 
 def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, overcommit):
     """(expert pool, saved state, notes) in bytes, by golem's rules for GGUF: `fit_ram`, `suggest_pool_gib` and
-    `preflight_mlock` in golem-cli's run.rs. `experts` is 0 for a model that is on the card whole"""
+    `preflight_mlock` in golem-cli's engine/gguf/config.rs. `experts` is 0 for a model that is on the card whole"""
     snapshots = max(2 * GIB, 2 * state) if snapshot_ram is None else snapshot_ram
     if 0 < snapshots < state:
-        raise ValueError(f"snapshot_ram_gib is below one full conversation per parallel request ({state / GIB:.2f} GiB); "
+        raise Infeasible(f"snapshot_ram_gib is below one full conversation per parallel request ({state / GIB:.2f} GiB); "
                          "raise it, or 0 for none")
     pool = 0
     if experts and wanted_gib:
         pool = min(wanted_gib * GIB, experts)
         if pool + snapshots > lockable:
-            raise ValueError(f"ram_experts_gib {wanted_gib} and {snapshots / GIB:.1f} GiB of saved state are above the limit "
+            raise Infeasible(f"ram_experts_gib {wanted_gib} and {snapshots / GIB:.1f} GiB of saved state are above the limit "
                              f"for locked memory ({lockable / GIB:.1f} GiB): raise it (ulimit -l, LimitMEMLOCK) or lower them")
     elif experts:
         if lockable - snapshots < GIB:
-            raise ValueError(f"the limit for locked memory ({lockable / GIB:.1f} GiB) leaves no room for an expert pool next to "
+            raise Infeasible(f"the limit for locked memory ({lockable / GIB:.1f} GiB) leaves no room for an expert pool next to "
                              f"{snapshots / GIB:.1f} GiB of saved state: raise it (ulimit -l, LimitMEMLOCK)")
         pool = min(available * 3 // 4, lockable - snapshots, experts // GIB * GIB + GIB)
         pool = min(max(0, pool) // GIB * GIB, experts)
@@ -231,7 +255,7 @@ def split_ram(available, lockable, experts, wanted_gib, snapshot_ram, state, ove
         notes.append(f"RAM short: expert pool shrunk {pool / GIB:.0f} -> {room / GIB:.0f} GiB")
         pool = room
     if experts and pool < GIB or not experts and snapshots > budget:
-        raise ValueError(f"not enough free RAM: {available / GIB:.1f} GiB, of which {snapshots / GIB:.1f} GiB for saved state")
+        raise Infeasible(f"not enough free RAM: {available / GIB:.1f} GiB, of which {snapshots / GIB:.1f} GiB for saved state")
     return pool, snapshots, notes
 
 
@@ -275,6 +299,22 @@ def add_engram(stc, extra):
             stc.tensor_file_map[key] = filename
             stc.file_headers[filename] = extra.file_headers[filename]
             stc.handles[filename] = None
+
+
+def recorded(sampler, skip, steps):
+    """`sampler`, which now adds (token, largest logit, second largest) to `steps` with every sample. As for GGUF, the
+    tokens in `skip` and NaN never rank; a logit that is not finite is None, which JSON can hold"""
+    sample = sampler.forward
+
+    def forward(logits, *args, **kwargs):
+        token = sample(logits, *args, **kwargs)     # it masks the padding behind the vocabulary, in place
+        ranked = logits.float().flatten().nan_to_num(nan = -math.inf, posinf = math.inf, neginf = -math.inf)
+        ranked[skip] = -math.inf
+        steps.append((token.item(), *(v if math.isfinite(v) else None for v in ranked.topk(2).values.tolist())))
+        return token
+
+    sampler.forward = forward
+    return sampler
 
 
 def finish(result, stop):
@@ -555,6 +595,7 @@ class Running:
     penalties: list
     grammar: object
     model: str = None
+    steps: list = None              # of `recorded`, for a request with `parity`
 
 
 class Engine:
@@ -568,10 +609,65 @@ class Engine:
         """`others`: (VRAM, RAM) other golem instances have planned. Returns `notes` on settings that could not be met
         as given, the bytes of RAM `locked`, and the `vram` and `ram` this process needs with all its models"""
         import torch
-        from exllamav3 import Cache, Config, Generator, Model, Tokenizer
-        from exllamav3.cache import CacheLayer_quant
+        from exllamav3 import Generator, Tokenizer
 
         self.recover()
+        s = self.size(path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios)
+        config, net, cache, ctx, chunk, weights = s.config, s.net, s.cache, s.ctx, s.chunk, s.weights
+        total, others, reserve, per_layer, streamed = s.total, s.others, s.reserve, s.per_layer, s.streamed
+        pool, snapshots, pages, checkpoints, notes = s.pool, s.snapshots, s.pages, s.checkpoints, s.notes
+        params = config.infer_params
+        params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0
+        params.moe_stream_ram_gib = pool / GIB
+        # An estimate that is too low then fails the request instead of taking the reserve
+        torch.cuda.set_per_process_memory_fraction(max(0.0, total - others - reserve - DRIVER) / total)
+        try:
+            net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
+            tokenizer = Tokenizer.from_config(config)
+            hide_control_tokens(tokenizer)
+            generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = parallel,
+                                  max_chunk_size = chunk, cpu_cache_size = pages, recurrent_cache_size = checkpoints)
+        except BaseException as e:
+            self.load_failed(net, config, e)
+        finally:
+            if weights.count and not streamed:
+                with contextlib.suppress(OSError):
+                    drop_page_cache(path)
+        self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list), pool + snapshots)
+        log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
+            f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
+            f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stderr)
+        # Recurrent checkpoints are ordinary memory
+        return dict(notes = notes, locked = locked_bytes(pool, pages, generator.cpu_page_cache),
+                    vram = torch.cuda.memory_allocated() + DRIVER + work_bytes(ctx, chunk) + reserve,
+                    ram = HOST + sum(loaded.ram for loaded in self.models.values()))
+
+    def plan(self, model, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
+             vram_total = None, vram_experts = None):
+        """What `load` would use, in bytes; loads no weights. `vram_total`: on a card of that size, which only other golem
+        instances use. `vram_experts`: with at most that much for experts, instead of the settings for it"""
+        s = self.size(path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+                      cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
+                      vram_total, vram_experts)
+        s.config.stc.close()
+        weights = s.weights
+        return dict(total = s.total, others = s.others, reserve = s.reserve, driver = DRIVER,
+                    work = work_bytes(s.ctx, s.chunk), other_weights = weights.other,
+                    state = weights.times(parallel).state,
+                    experts_vram = s.per_layer * weights.layers * slot_size(weights) if weights.count else 0,
+                    per_layer = s.per_layer, count = weights.count, pool = s.pool, snapshots = s.snapshots,
+                    host = HOST, notes = s.notes)
+
+    def size(self, path, engram_dir, ctx, ram_experts_gib, device_cache_experts, vram_experts_frac, vram_reserve,
+             cache_types, prefill_ubatch, snapshot_ram, parallel, coresident, overcommit, others, replicas, ratios,
+             vram_total = None, vram_experts = None):
+        """What a load of this model takes, without its weights"""
+        import torch
+        from exllamav3 import Cache, Config, Model
+        from exllamav3.cache import CacheLayer_quant
+
         if not 0 < vram_experts_frac <= 1:
             raise ValueError(f"vram_experts_frac {vram_experts_frac} outside (0, 1]")
         config = Config.from_directory(path)
@@ -594,6 +690,8 @@ class Engine:
 
         place = torch.cuda.get_device_properties(0)
         total, used = card_memory(place.pci_domain_id, place.pci_bus_id, place.pci_device_id)
+        if vram_total is not None:
+            total, used = vram_total, 0
         others, free = left_by_others(used, kilobytes("/proc/meminfo", "MemAvailable"),
                                       kilobytes("/proc/meminfo", "MemTotal"), others)
         reserve = default_reserve(total) if vram_reserve is None else vram_reserve
@@ -601,49 +699,30 @@ class Engine:
         notes = []
         per_layer = weights.count
         if weights.count:
+            if vram_experts:
+                room, device_cache_experts, vram_experts_frac = capped_room(room, weights, vram_experts), 0, 1.0
             per_layer, why = experts_per_layer(room, weights, device_cache_experts, vram_experts_frac)
             if why:
                 notes.append(f"device_cache_experts {device_cache_experts} -> {per_layer}: {why}")
         elif room < 0:
-            raise ValueError(f"the model is {-room / GIB:.1f} GiB too big for the free VRAM less vram_reserve_gib")
+            raise Infeasible(f"the model is {-room / GIB:.1f} GiB too big for the free VRAM less vram_reserve_gib")
         streamed = per_layer < weights.count
         if ratios and not streamed:
             raise ValueError("read_paths needs the RAM expert pool, and this model is on the card whole: remove read_paths")
         if streamed and coresident:
-            raise ValueError("coresident models must fit on the card whole")
+            raise Infeasible("coresident models must fit on the card whole")
         pool, snapshots, short = split_ram(
             free, lockable_ram(), whole_pool(weights) if streamed else 0,
             ram_experts_gib, snapshot_ram, held.state, overcommit)
         notes += short
         if streamed and pool < least_pool(weights):
-            raise ValueError(f"an expert pool of {pool / GIB:.2f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
+            raise Infeasible(f"an expert pool of {pool / GIB:.2f} GiB is below the {least_pool(weights) / GIB:.2f} GiB this model "
                              "needs: raise ram_experts_gib or free RAM")
         pages, checkpoints = split_snapshots(snapshots, held)
-        params = config.infer_params
-        params.moe_stream_vram_gib = per_layer * weights.layers * slot_size(weights) / GIB if streamed else 0
-        params.moe_stream_ram_gib = pool / GIB
-        # An estimate that is too low then fails the request instead of taking the reserve
-        torch.cuda.set_per_process_memory_fraction(max(0.0, total - others - reserve - DRIVER) / total)
-        try:
-            net.load(device = "cuda:0", max_chunk_size = chunk, progressbar = False)
-            tokenizer = Tokenizer.from_config(config)
-            hide_control_tokens(tokenizer)
-            generator = Generator(model = net, cache = cache, tokenizer = tokenizer, max_batch_size = parallel,
-                                  max_chunk_size = chunk, cpu_cache_size = pages, recurrent_cache_size = checkpoints)
-        except BaseException as e:
-            self.load_failed(net, config, e)
-        finally:
-            if weights.count and not streamed:
-                with contextlib.suppress(OSError):
-                    drop_page_cache(path)
-        self.models[model] = Loaded(net, tokenizer, generator, ctx, list(config.eos_token_id_list), pool + snapshots)
-        log(f"exl3: loaded {model}, ctx {ctx}, {per_layer} of {weights.count} experts per layer in VRAM "
-            f"({params.moe_stream_vram_gib:.2f} GiB), RAM pool {pool / GIB:.1f} GiB, saved state {snapshots / GIB:.1f} GiB, "
-            f"{others / GIB:.2f} GiB used by other programs, {reserve / GIB:.2f} GiB reserved", sys.stdout)
-        # Recurrent checkpoints are ordinary memory
-        return dict(notes = notes, locked = locked_bytes(pool, pages, generator.cpu_page_cache),
-                    vram = torch.cuda.memory_allocated() + DRIVER + work_bytes(ctx, chunk) + reserve,
-                    ram = HOST + sum(loaded.ram for loaded in self.models.values()))
+        return SimpleNamespace(config = config, net = net, cache = cache, ctx = ctx, chunk = chunk, weights = weights,
+                               total = total, others = others, reserve = reserve, per_layer = per_layer,
+                               streamed = streamed, pool = pool, snapshots = snapshots, pages = pages,
+                               checkpoints = checkpoints, notes = notes)
 
     def load_failed(self, net, config, e):
         """Keeps the half loaded model for `recover`. A fatal answer goes out without it, so nothing is freed before
@@ -708,16 +787,22 @@ class Engine:
             rep_sustain_range = PENALTY_TOKENS,
             temp_last = True)                           # the order golem's GGUF sampler uses
         penalties = [step for step in sampler.steps if isinstance(step, SS_PresFreqP)]
+        ignore_eos, steps = request.get("ignore_eos", False), [] if request.get("parity") else None
+        if steps is not None:
+            sampler = recorded(sampler, loaded.eos if ignore_eos else [], steps)
+        max_new_tokens = min(request["max_tokens"], loaded.ctx - prompt_tokens)
         job = Job(
             input_ids = ids,
-            max_new_tokens = min(request["max_tokens"], loaded.ctx - prompt_tokens),
+            max_new_tokens = max_new_tokens,
+            min_new_tokens = max_new_tokens if ignore_eos else 0,       # the fork samples no end token before that
             seed = request["seed"],
             stop_conditions = [*loaded.eos, *filter(None, stop)],
             decode_special_tokens = True,
             filters = [] if grammar is None else [grammar],
             sampler = sampler,
             identifier = request["id"])
-        self.enqueue(generator, request["id"], Running(job, stop, prompt_tokens, penalties, grammar, request["model"]))
+        self.enqueue(generator, request["id"],
+                     Running(job, stop, prompt_tokens, penalties, grammar, request["model"], steps))
 
     def enqueue(self, generator, rid, running):
         self.generator = generator
@@ -802,8 +887,10 @@ class Engine:
 
     def done(self, rid, how, tokens, index):
         running = self.running.pop(rid)
-        tiers = dict(tiers = self.tiers(running.model)) if running.model else {}
-        return dict(tiers, event = "done", id = rid, finish = how, prompt_tokens = running.prompt_tokens,
+        extra = dict(tiers = self.tiers(running.model)) if running.model else {}
+        if running.steps is not None:
+            extra["steps"] = running.steps
+        return dict(extra, event = "done", id = rid, finish = how, prompt_tokens = running.prompt_tokens,
                     completion_tokens = tokens, stop_index = index)
 
     def withdraw(self, rid, emit):
@@ -907,6 +994,8 @@ def serve(sock, engine):
         try:
             if op == "load":
                 reply = dict(event = "loaded", **engine.load(**message))
+            elif op == "plan":
+                reply = dict(event = "planned", **engine.plan(**message))
             elif op == "unload":
                 engine.unload(**message)
                 reply = dict(event = "unloaded")
@@ -944,6 +1033,7 @@ def serve(sock, engine):
 
 def main(fd):
     """`fd` stays golem's: it closes it when this interpreter is done, so a crash here is noticed"""
+    sys.stdout = sys.stderr     # the fork prints, and golem's stdout is for its own output
     import exllamav3    # noqa: F401    a broken installation then stops golem at start, not at the first request
     with socket.socket(fileno = os.dup(fd)) as sock:
         serve(sock, Engine())

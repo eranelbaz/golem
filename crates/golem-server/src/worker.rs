@@ -15,7 +15,8 @@ use golem_api::{ChatCompletionRequest, ErrorCode, ErrorEnvelope, MessageContent}
 use golem_engine::config::EngineConfig;
 use golem_engine::p3_glue::ExpertTierView;
 use golem_engine::{
-    ChatTurn, EngineError, FinishReason, OutputParser, SamplingParams, SlotEvent, TurnOutcome,
+    ChatTurn, EngineError, FinishReason, OutputParser, ParityStep, SamplingParams, SlotEvent,
+    TurnOutcome,
 };
 use golem_llama_sys::raw::LLAMA_DEFAULT_SEED;
 
@@ -28,12 +29,12 @@ mod exl3;
 mod llama;
 
 use engine::{Engine, LoadedModel, Turn};
-pub use exl3::{Reserve, spawn_exl3_worker};
+pub use exl3::{Exl3Card, Exl3Plan, Reserve, exl3_chunk, exl3_plan, spawn_exl3_worker};
 use llama::LlamaEngine;
 
 /// Per-job event channel depth: 256 pieces ≫ one SSE write, so a live reader
 /// never fills it.
-pub(crate) const EVENT_CAPACITY: usize = 256;
+pub const EVENT_CAPACITY: usize = 256;
 
 /// One accepted request.
 pub struct Job {
@@ -45,6 +46,8 @@ pub struct Job {
     pub events: tokio::sync::mpsc::Sender<Event>,
     /// How reasoning-marker text is delivered.
     pub reasoning: ReasoningMode,
+    /// Gets every sample of the turn, once, before [`Event::Done`]. EXL3 only.
+    pub parity: Option<Sender<Vec<ParityStep>>>,
 }
 
 /// `--reasoning`: where text between the template's reasoning markers goes.
@@ -192,6 +195,14 @@ impl HealthState {
             #[cfg(any(test, feature = "test-support"))]
             hooks: TestHooks::default(),
         }
+    }
+
+    /// `exl3` mode's expert counts, current once a request's `Done` arrives.
+    pub fn exl3_experts(&self) -> Option<[u64; 4]> {
+        self.metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .exl3_experts
     }
 
     /// Publishes the loaded model's tier view, named as served.
@@ -358,7 +369,23 @@ pub struct WorkerHandle {
     join: std::thread::JoinHandle<()>,
 }
 
+/// Counted before the send: the worker's dequeue may run first.
+pub(crate) fn submit(jobs: &Sender<Job>, health: &HealthState, job: Job) -> bool {
+    health.queued.fetch_add(1, Ordering::SeqCst);
+    // A `SendError<Job>` result would fail clippy's `result_large_err`.
+    let sent = jobs.send(job).is_ok();
+    if !sent {
+        health.queued.fetch_sub(1, Ordering::SeqCst);
+    }
+    sent
+}
+
 impl WorkerHandle {
+    /// Queues `job`; `false` when the worker is gone.
+    pub fn submit(&self, job: Job) -> bool {
+        submit(&self.jobs, &self.health, job)
+    }
+
     /// Drops this sender (the worker exits once every clone is gone), calls
     /// `in_flight_cancel`, and joins within `timeout`. On timeout the thread
     /// is detached, never joined.
@@ -805,10 +832,12 @@ fn load_for<E: Engine>(
         Err(e) => {
             h.clear_experts();
             tracing::error!("loading `{}`: {e}", models[next].0);
-            let err = ErrorEnvelope::new(
-                ErrorCode::BackendUnavailable,
-                format!("loading model `{}`: {e}", models[next].0),
-            );
+            let code = if e.is_infeasible() {
+                ErrorCode::PlanInfeasible
+            } else {
+                ErrorCode::BackendUnavailable
+            };
+            let err = ErrorEnvelope::new(code, format!("loading model `{}`: {e}", models[next].0));
             // Taken before the first answer: a client that has one may already
             // ask for another model.
             let waiting: Vec<Job> = rx.try_iter().collect();
@@ -1207,6 +1236,7 @@ fn admit(
             max_tokens: req.max_tokens,
             stop,
             cancel: job.cancel.clone(),
+            parity: job.parity.clone(),
         })
     });
     let id = match admitted {
@@ -1277,13 +1307,16 @@ fn step(
         run.piece(model.parser(i), &t);
     }
     let finished = !ended.is_empty();
+    // Blocking, before any `Done`: a caller reads the counts when it has one.
+    if finished {
+        let mut m = health.metrics.lock().unwrap_or_else(|p| p.into_inner());
+        model.metrics(&mut m);
+        m.set_slot_tokens(slot_tokens);
+    }
     for (i, res) in ended.drain(..) {
         let Some(run) = runs[i].take() else { continue };
         model.flush_records(sinks, res.is_ok());
         finish(model, run, i, res, health);
-    }
-    if finished {
-        publish_metrics(model, health, slot_tokens);
     }
     Ok(finished)
 }
@@ -1636,6 +1669,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             events: tx,
             reasoning: ReasoningMode::Inline,
+            parity: None,
         };
         (job, rx)
     }

@@ -6,120 +6,12 @@ use std::fs::File;
 use std::path::Path;
 
 use golem_gguf::{
-    KvVal, arch_kv_int, arch_kv_per_layer, blk_of, ggml_row_bytes, is_exl3, kv_int, live_layers,
-    read_kvs, shard_path, tensor_entries,
+    KvVal, blk_of, ggml_row_bytes, is_exl3, kv_int, kv_str, live_layers, read_kvs, shard_path,
+    tensor_entries,
 };
+pub use golem_model::{KvCacheType, kv_cache_types};
+use golem_model::{ModelError, hp_u32};
 use serde::Serialize;
-
-/// Bytes per element of the recurrent-state types `type_r`/`type_s` (f32).
-const RS_ELEM: u64 = 4;
-
-/// KV cache element type (`llama_context_params::type_k`/`type_v`); the set
-/// llama.cpp's `--cache-type-k/v` accepts (common/arg.cpp `kv_cache_types`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvCacheType {
-    /// 32-bit float.
-    F32,
-    /// 16-bit float (llama.cpp's default).
-    #[default]
-    F16,
-    /// bfloat16.
-    Bf16,
-    /// 8-bit quant, block 32.
-    Q8_0,
-    /// 4-bit quant, block 32.
-    Q4_0,
-    /// 4-bit quant with minimum, block 32.
-    Q4_1,
-    /// 4-bit non-linear quant, block 32.
-    Iq4Nl,
-    /// 5-bit quant, block 32.
-    Q5_0,
-    /// 5-bit quant with minimum, block 32.
-    Q5_1,
-}
-
-impl KvCacheType {
-    const ALL: [Self; 9] = [
-        Self::F32,
-        Self::F16,
-        Self::Bf16,
-        Self::Q8_0,
-        Self::Q4_0,
-        Self::Q4_1,
-        Self::Iq4Nl,
-        Self::Q5_0,
-        Self::Q5_1,
-    ];
-
-    /// ggml type name (`ggml_type_name`).
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "f32",
-            Self::F16 => "f16",
-            Self::Bf16 => "bf16",
-            Self::Q8_0 => "q8_0",
-            Self::Q4_0 => "q4_0",
-            Self::Q4_1 => "q4_1",
-            Self::Iq4Nl => "iq4_nl",
-            Self::Q5_0 => "q5_0",
-            Self::Q5_1 => "q5_1",
-        }
-    }
-
-    /// GGML type tag (ggml.h `GGML_TYPE_*`).
-    #[must_use]
-    pub fn ggml_type(self) -> u32 {
-        match self {
-            Self::F32 => golem_gguf::GGML_TYPE_F32,
-            Self::F16 => golem_gguf::GGML_TYPE_F16,
-            Self::Bf16 => golem_gguf::GGML_TYPE_BF16,
-            Self::Q8_0 => golem_gguf::GGML_TYPE_Q8_0,
-            Self::Q4_0 => golem_gguf::GGML_TYPE_Q4_0,
-            Self::Q4_1 => golem_gguf::GGML_TYPE_Q4_1,
-            Self::Iq4Nl => golem_gguf::GGML_TYPE_IQ4_NL,
-            Self::Q5_0 => golem_gguf::GGML_TYPE_Q5_0,
-            Self::Q5_1 => golem_gguf::GGML_TYPE_Q5_1,
-        }
-    }
-
-    fn is_quantized(self) -> bool {
-        !matches!(self, Self::F32 | Self::F16 | Self::Bf16)
-    }
-
-    /// Bytes of one cached row of `n` elements; `None` when `n` is not a
-    /// multiple of the block (llama refuses such a cache at context init).
-    fn row_bytes(self, n: u64) -> Option<u64> {
-        ggml_row_bytes(self.ggml_type(), n)
-    }
-}
-
-impl std::fmt::Display for KvCacheType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-/// The `k/v` pair as logged, registered and saved in a profile (e.g.
-/// `q8_0/f16`).
-#[must_use]
-pub fn kv_cache_types(type_k: KvCacheType, type_v: KvCacheType) -> String {
-    format!("{type_k}/{type_v}")
-}
-
-impl std::str::FromStr for KvCacheType {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        Self::ALL
-            .into_iter()
-            .find(|t| t.name() == s)
-            .ok_or_else(|| {
-                let all: Vec<_> = Self::ALL.iter().map(|t| t.name()).collect();
-                format!("want one of {}, got {s:?}", all.join(", "))
-            })
-    }
-}
 
 /// Loader + activations host overhead (§10, starts at 2 GiB until measured).
 pub const HOST_OVERHEAD: u64 = 2 << 30;
@@ -138,6 +30,12 @@ pub enum PlanError {
     /// Header is parseable but lacks or contradicts a needed fact.
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<ModelError> for PlanError {
+    fn from(e: ModelError) -> Self {
+        Self::Invalid(e.0)
+    }
 }
 
 /// Input-embedding tensor; llama keeps it on the CPU, so it is not VRAM.
@@ -301,16 +199,7 @@ impl ModelFacts {
         }
     }
 
-    /// KV per token and recurrent-state bytes, mirroring the vendored
-    /// llama.cpp allocation: `head_count_kv == 0` marks a recurrent (KDA)
-    /// layer (glm5next); MLA caches K only; a pooling indexer caches 3 heads
-    /// at `type_k` (f16 on glm5next under a quantized K). Target, 11 MLA
-    /// layers × (512 K + 3 × 128 indexer): f16 19,712 B/token; q8_0
-    /// 11 × (16 × 34 + 384 × 2) = 14,432 B/token, matching llama's logged
-    /// 748 + 1,056 MiB at 131,072 cells. qwen35 family: `head_count_kv` is
-    /// zeroed from `recurrent_layers` / `full_attention_interval`, Mamba-shaped
-    /// gated-delta-net state; target Qwen3.6-35B-A3B 30 × 548,864 × 4 B =
-    /// 62.8 MiB.
+    /// The conversation-state fields, as the model's family prices them.
     fn state_terms(
         &mut self,
         kvs: &[(String, KvVal)],
@@ -318,217 +207,20 @@ impl ModelFacts {
         type_k: KvCacheType,
         type_v: KvCacheType,
     ) -> Result<(), PlanError> {
-        if golem_gguf::kv_str(kvs, "general.architecture") == Some("deepseek41") {
-            return self.dsv41_state_terms(kvs, n_layer, type_k);
-        }
-        let mut heads_kv = arch_kv_per_layer(kvs, "attention.head_count_kv", n_layer)
-            .ok_or_else(|| PlanError::Invalid("missing attention.head_count_kv".into()))?;
-        // qwen35 family (llama hparams is_recr): recurrent_layers wins, else
-        // every interval-th layer is attention, interval defaulting to 4.
-        let qwen35 = golem_gguf::kv_str(kvs, "general.architecture")
-            .is_some_and(|a| matches!(a, "qwen35moe" | "qwen35" | "qwen3next" | "qwen4exp"));
-        if qwen35 {
-            let recr: Vec<bool> =
-                match arch_kv_per_layer(kvs, "attention.recurrent_layers", n_layer) {
-                    Some(v) => v.into_iter().map(|r| r != 0).collect(),
-                    None if golem_gguf::arch_kv_int_arr(kvs, "attention.recurrent_layers")
-                        .is_some() =>
-                    {
-                        return Err(PlanError::Invalid(format!(
-                            "attention.recurrent_layers has fewer than {n_layer} entries"
-                        )));
-                    }
-                    None => {
-                        let iv = arch_kv_int(kvs, "full_attention_interval").unwrap_or(4);
-                        if iv == 0 {
-                            return Err(PlanError::Invalid("full_attention_interval is 0".into()));
-                        }
-                        (0..n_layer as u64)
-                            .map(|i| !(i + 1).is_multiple_of(iv))
-                            .collect()
-                    }
-                };
-            for (h, r) in heads_kv.iter_mut().zip(recr) {
-                if r {
-                    *h = 0;
-                }
-            }
-        }
-        let opt = |k: &str| arch_kv_int(kvs, k).unwrap_or(0);
-        let k_len = u64::from(hp_u32(kvs, "attention.key_length")?);
-        let mla = opt("attention.key_length_mla") > 0;
-        if mla && type_k != type_v {
-            return Err(PlanError::Invalid(format!(
-                "MLA model needs equal K and V cache types, got {type_k} / {type_v}"
-            )));
-        }
-        let v_len = if mla {
-            0
-        } else {
-            arch_kv_int(kvs, "attention.value_length").unwrap_or(k_len)
-        };
-        // qwen4exp pools indexer keys by its compress ratio and caches
-        // `raw key | pooled key` per cell (llama-memory-hybrid-idx.cpp).
-        let qwen4_ratios = golem_gguf::arch_kv_int_arr(kvs, "attention.compress_ratios")
-            .filter(|_| golem_gguf::kv_str(kvs, "general.architecture") == Some("qwen4exp"))
-            .unwrap_or_default();
-        let qwen4_kpool = qwen4_ratios.iter().copied().max().unwrap_or(0);
-        if qwen4_ratios.iter().any(|&r| r != 0 && r != qwen4_kpool) {
-            return Err(PlanError::Invalid(
-                "qwen4exp attention.compress_ratios mix non-zero ratios".into(),
-            ));
-        }
-        let kpool = if qwen4_kpool > 0 {
-            qwen4_kpool
-        } else {
-            opt("attention.indexer.kpool")
-        };
-        let idx_heads = if qwen4_kpool > 0 {
-            2
-        } else if kpool > 0 {
-            3
-        } else {
-            1
-        };
-        let idx_len = opt("attention.indexer.key_length");
-        // glm5next's indexer cache also holds the compressor gates, so the
-        // vendor keeps it f16 under a quantized K (llama-model.cpp). The
-        // arch match folds '-' like llm_arch_from_string ("glm5-next").
-        let glm5next = golem_gguf::kv_str(kvs, "general.architecture")
-            .is_some_and(|a| a.replace('-', "") == "glm5next");
-        let type_idx = if glm5next && type_k.is_quantized() {
-            KvCacheType::F16
-        } else {
-            type_k
-        };
-        self.dense_below_ctx = if kpool > 0 {
-            u32::try_from(opt("attention.indexer.top_k") + kpool).unwrap_or(u32::MAX)
-        } else {
-            0
-        };
-        let (conv, ssm) = if qwen35 && heads_kv.contains(&0) {
-            // Gated delta net, Mamba-shaped state (llama-hparams n_embd_r/n_embd_s).
-            let (inner, state, groups, rank) = (
-                opt("ssm.inner_size"),
-                opt("ssm.state_size"),
-                opt("ssm.group_count"),
-                opt("ssm.time_step_rank"),
-            );
-            if inner == 0
-                || state == 0
-                || groups == 0
-                || inner != state * rank
-                || !rank.is_multiple_of(groups)
-            {
-                return Err(PlanError::Invalid(format!(
-                    "inconsistent ssm dims: inner {inner}, state {state}, groups {groups}, rank {rank}"
-                )));
-            }
-            (
-                opt("ssm.conv_kernel").saturating_sub(1) * (inner + 2 * groups * state),
-                state * inner,
-            )
-        } else {
-            let d_inner = opt("attention.head_count") * opt("kda.head_dim");
-            if d_inner == 0 && heads_kv.contains(&0) {
-                return Err(PlanError::Invalid(
-                    "recurrent layers without kda.head_dim".into(),
-                ));
-            }
-            (
-                3 * opt("ssm.conv_kernel").saturating_sub(1) * d_inner,
-                opt("kda.head_dim") * d_inner,
-            )
-        };
-        let row = |t: KvCacheType, n: u64| {
-            t.row_bytes(n).ok_or_else(|| {
-                PlanError::Invalid(format!(
-                    "{t} KV cache: head length {n} is not a multiple of the type's block"
-                ))
-            })
-        };
-        // qwen4exp PLE layers also carry a conv history of
-        // (kernel - 1) * ngram * hc * n_embd f32 (llama_hparams::ple_conv_state).
-        if golem_gguf::kv_str(kvs, "general.architecture") == Some("qwen4exp")
-            && opt("ple.heads_per_ngram") > 0
-        {
-            let ple_layers = golem_gguf::arch_kv_int_arr(kvs, "ple.layers").map_or(0, |l| l.len());
-            let state = opt("ple.conv_kernel")
-                .saturating_sub(1)
-                .saturating_mul(opt("ple.ngram_size"))
-                .saturating_mul(opt("hyper_connection.count"))
-                .saturating_mul(opt("embedding_length"));
-            self.rs_bytes = self.rs_bytes.saturating_add(
-                state
-                    .saturating_mul(ple_layers as u64)
-                    .saturating_mul(RS_ELEM),
-            );
-        }
-        for &h in &heads_kv {
-            if h == 0 {
-                self.rs_bytes += (conv + ssm) * RS_ELEM;
-            } else {
-                self.sparse_attn_layers += 1;
-                self.kv_per_token += h * (row(type_k, k_len)? + row(type_v, v_len)?)
-                    + idx_heads * row(type_idx, idx_len)?;
-            }
-        }
+        let s = golem_model::by_arch(kv_str(kvs, "general.architecture")).state(
+            &golem_model::Header {
+                kvs,
+                n_layer,
+                type_k,
+                type_v,
+            },
+        )?;
+        self.kv_per_token = s.kv_per_token;
+        self.rs_bytes = s.rs_bytes;
+        self.sparse_attn_layers = s.sparse_attn_layers;
+        self.dense_below_ctx = s.dense_below_ctx;
         Ok(())
     }
-
-    /// deepseek41 (llama-kv-cache-dsv4.cpp, single device so no mirrors):
-    /// the raw K cache is all-SWA, `pad256(n_swa + n_ubatch)` rows per layer
-    /// (llama-kv-cache-iswa.cpp), priced into `rs_bytes` at the engine's
-    /// default prefill ubatch 2048 (each further 1,024 rows adds
-    /// 40 × 1,024 × 544 B = 22.3 MB at q8_0); only KV-source layers own
-    /// compressed rows, `key_length + indexer.key_length` wide, one per
-    /// `ratio` tokens. Target, f16: raw 40 × 2,304 × 1,024 = 94,371,840 B;
-    /// sources 2/8/14 (ratio 2) + 20 (ratio 1) → 3 × 640 + 1,280 =
-    /// 3,200 B/token.
-    fn dsv41_state_terms(
-        &mut self,
-        kvs: &[(String, KvVal)],
-        n_layer: usize,
-        type_k: KvCacheType,
-    ) -> Result<(), PlanError> {
-        const PRICED_UBATCH: u64 = 2048;
-        let k_len = u64::from(hp_u32(kvs, "attention.key_length")?);
-        let comp_len = k_len + u64::from(hp_u32(kvs, "attention.indexer.key_length")?);
-        let ratios = arch_kv_per_layer(kvs, "attention.compress_ratios", n_layer)
-            .ok_or_else(|| PlanError::Invalid("missing attention.compress_ratios".into()))?;
-        let sources = golem_gguf::arch_kv_int_arr(kvs, "attention.kv_source_layers")
-            .ok_or_else(|| PlanError::Invalid("missing attention.kv_source_layers".into()))?;
-        let row = |n: u64| {
-            type_k.row_bytes(n).ok_or_else(|| {
-                PlanError::Invalid(format!(
-                    "{type_k} KV cache: head length {n} is not a multiple of the type's block"
-                ))
-            })
-        };
-        let n_swa = arch_kv_int(kvs, "attention.sliding_window").unwrap_or(0);
-        let swa_rows = (n_swa + PRICED_UBATCH).next_multiple_of(256);
-        self.rs_bytes += n_layer as u64 * swa_rows * row(k_len)?;
-        for &il in sources {
-            match ratios.get(il as usize) {
-                Some(&r) if r > 0 => {
-                    self.sparse_attn_layers += 1;
-                    self.kv_per_token += row(comp_len)? / r;
-                }
-                _ => {
-                    return Err(PlanError::Invalid(format!(
-                        "kv source layer {il} has no compress ratio"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn hp_u32(kvs: &[(String, KvVal)], suffix: &str) -> Result<u32, PlanError> {
-    arch_kv_int(kvs, suffix)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| PlanError::Invalid(format!("missing or invalid {suffix}")))
 }
 
 /// The machine a plan is checked against.
@@ -1618,9 +1310,250 @@ mod tests {
             kv_per_token: 0,
             rs_bytes: 0,
             sparse_attn_layers: 0,
+            dense_below_ctx: 0,
             ..glm()
         };
         m.state_terms(kvs, n, k, v).map(|()| m)
+    }
+
+    /// `(kv_per_token, rs_bytes, sparse_attn_layers, dense_below_ctx)`.
+    fn terms(kvs: &[(String, KvVal)], n: usize, t: KvCacheType) -> (u64, u64, u32, u32) {
+        let f = facts_kv(kvs, n, t, t).unwrap();
+        (
+            f.kv_per_token,
+            f.rs_bytes,
+            f.sparse_attn_layers,
+            f.dense_below_ctx,
+        )
+    }
+    fn refusal(kvs: &[(String, KvVal)], n: usize, k: KvCacheType, v: KvCacheType) -> String {
+        match facts_kv(kvs, n, k, v) {
+            Err(PlanError::Invalid(e)) => e,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn with_arch(arch: &str, extra: &[(&str, KvVal)]) -> Vec<(String, KvVal)> {
+        let mut v = vec![("general.architecture".to_string(), KvVal::Str(arch.into()))];
+        v.extend(
+            extra
+                .iter()
+                .map(|(k, x)| (format!("{arch}.{k}"), x.clone())),
+        );
+        v
+    }
+    fn without(kvs: &[(String, KvVal)], suffix: &str) -> Vec<(String, KvVal)> {
+        let mut v = kvs.to_vec();
+        v.retain(|(k, _)| !k.ends_with(suffix));
+        assert_eq!(v.len() + 1, kvs.len(), "{suffix}");
+        v
+    }
+
+    /// 45 layers, every 4th an MLA layer, the others KDA.
+    fn glm5_kvs(arch: &str) -> Vec<(String, KvVal)> {
+        let heads = (0..45).map(|i| u64::from(i % 4 == 3)).collect();
+        with_arch(
+            arch,
+            &[
+                ("attention.head_count", KvVal::Int(64)),
+                ("attention.head_count_kv", KvVal::IntArr(heads)),
+                ("attention.key_length", KvVal::Int(512)),
+                ("attention.key_length_mla", KvVal::Int(192)),
+                ("attention.indexer.key_length", KvVal::Int(128)),
+                ("attention.indexer.kpool", KvVal::Int(4)),
+                ("attention.indexer.top_k", KvVal::Int(2048)),
+                ("kda.head_dim", KvVal::Int(128)),
+                ("ssm.conv_kernel", KvVal::Int(4)),
+            ],
+        )
+    }
+
+    fn qwen4_kvs() -> Vec<(String, KvVal)> {
+        let ratios = (0..40).map(|i| if i % 4 == 3 { 4 } else { 0 }).collect();
+        qwen_kvs(
+            "qwen4exp",
+            &[
+                ("full_attention_interval", KvVal::Int(4)),
+                ("attention.indexer.key_length", KvVal::Int(128)),
+                ("attention.indexer.top_k", KvVal::Int(2048)),
+                ("attention.compress_ratios", KvVal::IntArr(ratios)),
+                ("ple.layers", KvVal::IntArr(vec![1])),
+                ("ple.heads_per_ngram", KvVal::Int(8)),
+                ("ple.ngram_size", KvVal::Int(3)),
+                ("ple.conv_kernel", KvVal::Int(4)),
+                ("hyper_connection.count", KvVal::Int(4)),
+                ("embedding_length", KvVal::Int(2048)),
+            ],
+        )
+    }
+
+    fn deepseek41_kvs(sources: Vec<u64>) -> Vec<(String, KvVal)> {
+        let mut ratios = vec![0, 0];
+        ratios.extend([2; 18]);
+        ratios.extend([1; 20]);
+        with_arch(
+            "deepseek41",
+            &[
+                ("attention.key_length", KvVal::Int(512)),
+                ("attention.indexer.key_length", KvVal::Int(128)),
+                ("attention.sliding_window", KvVal::Int(128)),
+                ("attention.compress_ratios", KvVal::IntArr(ratios)),
+                ("attention.kv_source_layers", KvVal::IntArr(sources)),
+            ],
+        )
+    }
+
+    #[test]
+    fn glm5_state_is_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        for arch in ["glm5next", "glm5-next"] {
+            let g = glm5_kvs(arch);
+            assert_eq!(terms(&g, 45, F16), (19_712, 152_633_344, 11, 2_052));
+            assert_eq!(terms(&g, 45, Q8_0), (14_432, 152_633_344, 11, 2_052));
+        }
+    }
+
+    #[test]
+    fn qwen35_state_is_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        for arch in ["qwen35moe", "qwen35", "qwen3next"] {
+            let interval = qwen_kvs(arch, &[("full_attention_interval", KvVal::Int(4))]);
+            assert_eq!(terms(&interval, 40, F16), (20_480, 65_863_680, 10, 0));
+            assert_eq!(terms(&interval, 40, Q8_0), (10_880, 65_863_680, 10, 0));
+            let mut flags = vec![1u64; 40];
+            flags[0] = 0;
+            let recurrent = qwen_kvs(
+                arch,
+                &[("attention.recurrent_layers", KvVal::IntArr(flags))],
+            );
+            assert_eq!(terms(&recurrent, 40, F16), (2_048, 85_622_784, 1, 0));
+        }
+    }
+
+    #[test]
+    fn qwen4_state_is_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        let q = qwen4_kvs();
+        assert_eq!(terms(&q, 40, F16), (25_600, 66_158_592, 10, 2_052));
+        assert_eq!(terms(&q, 40, Q8_0), (13_600, 66_158_592, 10, 2_052));
+        // Without ratios the indexer is the pooling one.
+        let mut pooled = without(&q, "compress_ratios");
+        pooled.push(("qwen4exp.attention.indexer.kpool".into(), KvVal::Int(4)));
+        assert_eq!(terms(&pooled, 40, F16), (28_160, 66_158_592, 10, 2_052));
+    }
+
+    #[test]
+    fn deepseek41_state_is_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        let d = deepseek41_kvs(vec![2, 8, 14, 20]);
+        assert_eq!(terms(&d, 40, F16), (3_200, 94_371_840, 4, 0));
+        assert_eq!(terms(&d, 40, Q8_0), (1_700, 50_135_040, 4, 0));
+    }
+
+    #[test]
+    fn unknown_arch_state_is_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        let gqa = kvs(&[
+            ("attention.head_count_kv", KvVal::Int(4)),
+            ("attention.key_length", KvVal::Int(128)),
+        ]);
+        assert_eq!(terms(&gqa, 2, F16), (4_096, 0, 2, 0));
+        // GLM's header under another name: its indexer follows the K type.
+        let hybrid = glm5_kvs("a");
+        assert_eq!(terms(&hybrid, 45, F16), (19_712, 152_633_344, 11, 2_052));
+        assert_eq!(terms(&hybrid, 45, Q8_0), (10_472, 152_633_344, 11, 2_052));
+    }
+
+    #[test]
+    fn state_refusals_are_pinned() {
+        use KvCacheType::{F16, Q8_0};
+        let glm5 = glm5_kvs("glm5next");
+        let same = |k: &[(String, KvVal)], n| refusal(k, n, F16, F16);
+        assert_eq!(
+            same(&without(&glm5, "head_count_kv"), 45),
+            "missing attention.head_count_kv"
+        );
+        assert_eq!(
+            same(&without(&glm5, "attention.key_length"), 45),
+            "missing or invalid attention.key_length"
+        );
+        assert_eq!(
+            same(&without(&glm5, "kda.head_dim"), 45),
+            "recurrent layers without kda.head_dim"
+        );
+        assert_eq!(
+            refusal(&glm5, 45, Q8_0, F16),
+            "MLA model needs equal K and V cache types, got q8_0 / f16"
+        );
+        let odd = kvs(&[
+            ("attention.head_count_kv", KvVal::Int(1)),
+            ("attention.key_length", KvVal::Int(8)),
+        ]);
+        assert_eq!(
+            refusal(&odd, 1, Q8_0, Q8_0),
+            "q8_0 KV cache: head length 8 is not a multiple of the type's block"
+        );
+
+        for arch in ["qwen35moe", "qwen4exp"] {
+            let short = [("attention.recurrent_layers", KvVal::IntArr(vec![1; 39]))];
+            assert_eq!(
+                same(&qwen_kvs(arch, &short), 40),
+                "attention.recurrent_layers has fewer than 40 entries"
+            );
+            let zero = [("full_attention_interval", KvVal::Int(0))];
+            assert_eq!(
+                same(&qwen_kvs(arch, &zero), 40),
+                "full_attention_interval is 0"
+            );
+            let ssm = [("ssm.inner_size", KvVal::Int(4000))];
+            assert_eq!(
+                same(&qwen_kvs(arch, &ssm), 40),
+                "inconsistent ssm dims: inner 4000, state 128, groups 16, rank 32"
+            );
+        }
+
+        // With several faults, the first check names its own.
+        let mut faults = vec![
+            (
+                "attention.compress_ratios",
+                KvVal::IntArr(vec![0, 0, 0, 2, 0, 0, 0, 4]),
+            ),
+            ("ssm.inner_size", KvVal::Int(4000)),
+        ];
+        let mixed = "qwen4exp attention.compress_ratios mix non-zero ratios";
+        assert_eq!(same(&qwen_kvs("qwen4exp", &faults), 8), mixed);
+        faults.push(("attention.key_length_mla", KvVal::Int(1)));
+        assert_eq!(
+            refusal(&qwen_kvs("qwen4exp", &faults), 8, F16, Q8_0),
+            "MLA model needs equal K and V cache types, got f16 / q8_0"
+        );
+
+        let ds = deepseek41_kvs(vec![2]);
+        for (key, text) in [
+            (
+                "attention.key_length",
+                "missing or invalid attention.key_length",
+            ),
+            (
+                "indexer.key_length",
+                "missing or invalid attention.indexer.key_length",
+            ),
+            ("compress_ratios", "missing attention.compress_ratios"),
+            ("kv_source_layers", "missing attention.kv_source_layers"),
+        ] {
+            assert_eq!(same(&without(&ds, key), 40), text);
+        }
+        for il in [1, 40] {
+            assert_eq!(
+                same(&deepseek41_kvs(vec![2, il]), 40),
+                format!("kv source layer {il} has no compress ratio")
+            );
+        }
+        let mut odd = ds;
+        odd[1].1 = KvVal::Int(8);
+        assert_eq!(
+            refusal(&odd, 40, Q8_0, Q8_0),
+            "q8_0 KV cache: head length 8 is not a multiple of the type's block"
+        );
     }
 
     fn qwen_kvs(arch: &str, extra: &[(&str, KvVal)]) -> Vec<(String, KvVal)> {
@@ -1881,14 +1814,6 @@ mod tests {
             facts_kv(&odd, 1, Q8_0, Q8_0),
             Err(PlanError::Invalid(_))
         ));
-    }
-
-    #[test]
-    fn kv_cache_type_round_trips_its_name() {
-        for t in KvCacheType::ALL {
-            assert_eq!(t.name().parse::<KvCacheType>(), Ok(t));
-        }
-        assert!("q8".parse::<KvCacheType>().is_err());
     }
 
     #[test]

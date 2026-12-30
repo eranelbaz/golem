@@ -3,9 +3,13 @@
 //! `chat_turn`. CPU substrate.
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use golem_engine::config::EngineConfig;
 use golem_engine::parity::ParityStep;
 use golem_engine::session::{ChatTurn, Session};
+use golem_engine::{FinishReason, TurnRequest};
 use xtask::tiny_moe::dims::N_VOCAB;
 
 fn config() -> EngineConfig {
@@ -58,6 +62,19 @@ fn parity_steps_are_contiguous_in_vocab_and_top1_ge_top2() {
             step.top2
         );
     }
+}
+
+#[test]
+fn a_parity_turn_is_cancelled_by_its_flag() {
+    let turns = [ChatTurn {
+        role: "user",
+        content: "hello",
+    }];
+    let cancel = Arc::new(AtomicBool::new(true));
+    let req = TurnRequest::new(&turns).cancel(Some(cancel));
+    let mut session = Session::new(&config()).unwrap();
+    let out = session.turn_parity(&req, &mut Vec::new()).unwrap();
+    assert_eq!(out.finish, FinishReason::Cancelled);
 }
 
 #[test]

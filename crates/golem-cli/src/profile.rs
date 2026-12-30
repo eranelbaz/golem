@@ -24,7 +24,7 @@ pub struct FingerprintInput {
     pub gpu: Vec<String>,
     /// Per shard: file name, size, mtime (Unix seconds).
     pub model_shards: Vec<(String, u64, u64)>,
-    /// `CARGO_PKG_VERSION` + vendor pin hash.
+    /// `CARGO_PKG_VERSION` and the engine's pin.
     pub engine: String,
 }
 
@@ -39,9 +39,17 @@ pub fn fingerprint_of(i: &FingerprintInput) -> Result<Fingerprint, serde_json::E
     ))
 }
 
-/// Fingerprint of this machine + `model` + this build.
-pub fn fingerprint(model: &Path) -> Result<Fingerprint, Box<dyn Error>> {
-    Ok(fingerprint_of(&probe(model)?)?)
+/// Fingerprint of this machine + a model's weight files + this build, `pin`
+/// being the engine's part of it.
+pub fn fingerprint(weights: &[PathBuf], pin: &str) -> Result<Fingerprint, Box<dyn Error>> {
+    Ok(fingerprint_of(&probe(weights, pin)?)?)
+}
+
+/// The content hash a vendoring lock file pins.
+pub fn content_sha(lock: &'static str) -> &'static str {
+    lock.lines()
+        .find_map(|l| l.strip_prefix("content_sha256 = "))
+        .unwrap_or("unknown")
 }
 
 fn read(p: impl AsRef<Path>) -> String {
@@ -50,8 +58,27 @@ fn read(p: impl AsRef<Path>) -> String {
         .unwrap_or_default()
 }
 
-/// Reads the fingerprint inputs from sysfs, the model shards and the build.
-pub fn probe(model: &Path) -> Result<FingerprintInput, Box<dyn Error>> {
+/// Per file: name, size and mtime (Unix seconds).
+fn stamps(files: &[PathBuf]) -> std::io::Result<Vec<(String, u64, u64)>> {
+    files
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p)?;
+            let mtime = m
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok((name, m.len(), mtime))
+        })
+        .collect()
+}
+
+/// Reads the fingerprint inputs from sysfs, the weight files and the build.
+pub fn probe(weights: &[PathBuf], pin: &str) -> Result<FingerprintInput, Box<dyn Error>> {
     let sys = sysinfo::System::new_all();
     let phys = sys.physical_core_count().unwrap_or(0);
     let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
@@ -100,17 +127,11 @@ pub fn probe(model: &Path) -> Result<FingerprintInput, Box<dyn Error>> {
             ));
         }
     }
-    let model_shards = golem_gguf::shard_stamps(model)?;
-    const VENDOR_SHA: &str = include_str!("../../../vendor/VENDOR_SHA");
-    let pin = VENDOR_SHA
-        .lines()
-        .find_map(|l| l.strip_prefix("content_sha256 = "))
-        .unwrap_or("unknown");
     Ok(FingerprintInput {
         cpu,
         gpu,
-        model_shards,
-        engine: format!("{} pin={pin}", env!("CARGO_PKG_VERSION")),
+        model_shards: stamps(weights)?,
+        engine: format!("{} {pin}", env!("CARGO_PKG_VERSION")),
     })
 }
 
@@ -192,6 +213,22 @@ impl Axis {
             Axis::CpuExpertMath(v) => each(v, |k, x| k.cpu_expert_math = x, base),
             Axis::CpuExpertFrac(v) => each(v, |k, x| k.cpu_expert_frac = x, base),
             Axis::PrefillUbatch(v) => each(v, |k, x| k.prefill_ubatch = x, base),
+        }
+    }
+
+    /// The knob's name, as `--axes` spells it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Axis::Threads(_) => "threads",
+            Axis::NumaInterleave(_) => "numa_interleave",
+            Axis::ODirect(_) => "o_direct",
+            Axis::IoThreads(_) => "io_threads",
+            Axis::IoDepth(_) => "io_depth",
+            Axis::VramExpertsFrac(_) => "vram_experts_frac",
+            Axis::AsyncH2d(_) => "async_h2d",
+            Axis::CpuExpertMath(_) => "cpu_expert_math",
+            Axis::CpuExpertFrac(_) => "cpu_expert_frac",
+            Axis::PrefillUbatch(_) => "prefill_ubatch",
         }
     }
 

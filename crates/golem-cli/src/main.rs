@@ -4,11 +4,26 @@
 
 use clap::{Parser, Subcommand};
 
+/// std's panics when stderr is closed, as in `golem run … 2>&1 | head`.
+macro_rules! eprint {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($t)*);
+    }};
+}
+
+/// See [`eprint!`].
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod config;
 mod disks;
-mod exl3;
+mod engine;
 mod list;
-mod mode;
 mod optimize;
 mod plan;
 mod profile;
@@ -35,8 +50,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a local GGUF model (greedy sampling); `--parity-dump
-    /// <FILE>` emits a T2 parity dump (JSONL) instead of streaming text.
+    /// Run a local GGUF model, or an EXL3 model with `mode = "exl3"` (greedy
+    /// sampling); `--parity-dump <FILE>` emits a T2 parity dump
+    /// (JSONL) instead of streaming text.
     ///
     /// Ctrl-C during a chat reply cancels that turn and keeps the chat;
     /// Ctrl-C at the prompt, SIGTERM, or any signal during `--prompt` exits
@@ -57,8 +73,9 @@ enum Command {
         #[command(flatten)]
         args: serve::ServeArgs,
     },
-    /// Print the §10 memory plan (VRAM/RAM tables, governing numbers,
-    /// verdict) from the GGUF header; exit 2 when it does not fit.
+    /// Print the §10 memory plan (VRAM/RAM tables, verdict) without loading
+    /// weights: from the GGUF header, or in exl3 mode from the engine; exit 2
+    /// when it does not fit.
     Plan {
         #[command(flatten)]
         args: plan::PlanArgs,
@@ -78,7 +95,8 @@ enum Command {
         args: stop::StopArgs,
     },
     /// Sweep the scheduling knobs on this machine and save the winner as
-    /// the model's profile (loaded by run/serve below flags, env and file).
+    /// the model's profile (loaded by run/serve below flags, env and file);
+    /// in exl3 mode, the device cache share and prefill ubatch.
     Optimize {
         #[command(flatten)]
         args: optimize::OptimizeArgs,
@@ -101,6 +119,8 @@ fn init_tracing(json: bool, default: &str) {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     let b = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // It would report a closed stderr there, and panic.
+        .log_internal_errors(false)
         .with_env_filter(filter);
     let _ = if json {
         b.json().try_init()
@@ -115,11 +135,51 @@ fn serve_json_logs(detach: bool) -> bool {
     detach || !std::io::IsTerminal::is_terminal(&std::io::stderr())
 }
 
+/// Readies the process for the engine `command` runs. A failure names the
+/// command's own mistake first.
+fn prepare(command: &Command) -> Result<(), Box<dyn std::error::Error>> {
+    engine::prepare(|layers, mode| {
+        match command {
+            Command::Run { args, .. } => {
+                run::the_model(args.model.clone(), layers, mode)?;
+            }
+            Command::Optimize { args } => {
+                run::the_model(args.model.clone(), layers, mode)?;
+            }
+            Command::Plan { args } => {
+                plan::start(args, layers, mode)?;
+            }
+            Command::Serve { .. } | Command::List { .. } | Command::Stop { .. } => {}
+        }
+        Ok(())
+    })
+}
+
+/// No model in any layer → print the run help (every valid flag) instead of a
+/// bare "no model" error.
+fn run_help() -> ! {
+    use clap::CommandFactory as _;
+    let mut cmd = Cli::command();
+    cmd.find_subcommand_mut("run")
+        .expect("run subcommand exists")
+        .print_help()
+        .expect("write help");
+    engine::exit(0)
+}
+
 fn main() {
     let cli = Cli::parse();
-    if matches!(cli.command, Some(Command::Serve { .. }))
-        && let Err(e) = exl3::relaunch()
+    if let Some(
+        command @ (Command::Run { .. }
+        | Command::Serve { .. }
+        | Command::Plan { .. }
+        | Command::Optimize { .. }),
+    ) = &cli.command
+        && let Err(e) = prepare(command)
     {
+        if matches!(command, Command::Run { .. }) && e.is::<config::NoModel>() {
+            run_help();
+        }
         eprintln!("{}", envelope(e.as_ref()));
         std::process::exit(1);
     }
@@ -139,17 +199,7 @@ fn main() {
             Ok(())
         }
         Some(Command::Run { args, .. }) => match run::run(&args) {
-            // No model in any layer → print the run help (every valid flag)
-            // instead of a bare "no model" error.
-            Err(e) if e.is::<config::NoModel>() => {
-                use clap::CommandFactory as _;
-                let mut cmd = Cli::command();
-                cmd.find_subcommand_mut("run")
-                    .expect("run subcommand exists")
-                    .print_help()
-                    .expect("write help");
-                std::process::exit(0);
-            }
+            Err(e) if e.is::<config::NoModel>() => run_help(),
             r => r,
         },
         Some(Command::Serve { args }) => golem_registry::Registry::open()
@@ -157,7 +207,7 @@ fn main() {
             .and_then(|reg| serve::serve(&args, &reg, serve::new_id(), |_| {})),
         Some(Command::Plan { args }) => match plan::plan(&args) {
             Ok(0) => Ok(()),
-            Ok(code) => std::process::exit(code),
+            Ok(code) => engine::exit(code),
             Err(e) => Err(e),
         },
         Some(Command::List { args }) => list::list(&args),
@@ -169,7 +219,12 @@ fn main() {
         // shell convention 128 + signal (130 SIGINT, 143 SIGTERM).
         if let Some(sys::Interrupted(sig)) = e.downcast_ref() {
             eprintln!("{e}");
-            std::process::exit(128 + sig);
+            engine::exit(128 + sig);
+        }
+        // So is closing the pipe.
+        if let Some(run::StdoutClosed(std::io::ErrorKind::BrokenPipe)) = e.downcast_ref() {
+            eprintln!("{e}");
+            engine::exit(128 + libc::SIGPIPE);
         }
         eprintln!("{}", envelope(e.as_ref()));
         // The decode worker is leaked mid-`llama_decode`: exit now, skipping
@@ -178,11 +233,11 @@ fn main() {
             e.downcast_ref::<golem_server::ServeError>(),
             Some(golem_server::ServeError::ShutdownTimeout(_))
         ) {
-            exl3::exit(3);
+            engine::exit(3);
         }
-        exl3::exit(1);
+        engine::exit(1);
     }
-    exl3::exit(0)
+    engine::exit(0)
 }
 
 /// The one error envelope for a CLI failure (§8.4).
@@ -207,10 +262,8 @@ fn envelope(e: &(dyn std::error::Error + 'static)) -> ErrorEnvelope {
     } else if e.is::<stop::StopTimeout>() {
         ErrorCode::StopTimeout
     } else if e.is::<run::PlanInfeasible>()
-        || matches!(
-            e.downcast_ref::<golem_engine::error::EngineError>(),
-            Some(golem_engine::error::EngineError::PlanInfeasible(_))
-        )
+        || e.downcast_ref::<golem_engine::error::EngineError>()
+            .is_some_and(golem_engine::error::EngineError::is_infeasible)
     {
         ErrorCode::PlanInfeasible
     } else {
@@ -292,12 +345,12 @@ fn serve_detached(args: &serve::ServeArgs, id: String, mut wr: std::fs::File) ->
         })
     });
     match res {
-        Ok(()) => exl3::exit(0),
+        Ok(()) => engine::exit(0),
         Err(e) => {
             let env = envelope(e.as_ref());
             eprintln!("{env}");
             report(env.to_string());
-            exl3::exit(1)
+            engine::exit(1)
         }
     }
 }
