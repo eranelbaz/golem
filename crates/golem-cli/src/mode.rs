@@ -10,6 +10,9 @@ use golem_plan::Machine;
 use golem_server::{TurnSinks, WorkerHandle};
 
 use crate::config::{ConfigError, Layers};
+use crate::optimize::{Measured, OptimizeArgs, Sweep};
+use crate::plan::PlanArgs;
+use crate::profile::Knobs;
 use crate::serve::ServeArgs;
 
 /// The models to serve and how, for [`ModelFiles::spawn`].
@@ -57,6 +60,37 @@ pub trait ModelFiles {
 
     /// Starts the engine.
     fn spawn(&self, s: Spawn) -> Result<WorkerHandle, Box<dyn Error>>;
+
+    /// `golem plan`; returns the exit code (0 fits, 2 infeasible). `base`
+    /// still holds the `[models.*]` tables.
+    fn plan(&self, args: &PlanArgs, base: &Layers<'_>) -> Result<i32, Box<dyn Error>>;
+
+    /// What `golem optimize` sweeps for the model at `path`.
+    fn sweep(
+        &self,
+        args: &OptimizeArgs,
+        path: &Path,
+        l: &Layers<'_>,
+    ) -> Result<Sweep, Box<dyn Error>>;
+
+    /// Refuses, without loading it, a candidate that cannot fit.
+    fn check_candidate(
+        &self,
+        config: &EngineConfig,
+        mach: &Machine,
+        k: &Knobs,
+    ) -> Result<(), Box<dyn Error>>;
+
+    /// Loads the model with `k` and measures it, in the sweep's child process.
+    /// `parent` is the registry entry that reserves its memory.
+    fn measure(
+        &self,
+        args: &OptimizeArgs,
+        k: &Knobs,
+        path: &Path,
+        l: &Layers<'_>,
+        parent: &str,
+    ) -> Result<Measured, Box<dyn Error>>;
 }
 
 /// The one engine this process runs.

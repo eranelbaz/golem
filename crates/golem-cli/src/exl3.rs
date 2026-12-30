@@ -467,6 +467,41 @@ impl ModelFiles for Exl3 {
             s.reserve,
         )?)
     }
+
+    fn plan(&self, args: &crate::plan::PlanArgs, base: &Layers<'_>) -> Result<i32, Box<dyn Error>> {
+        crate::plan::plan_exl3(args, base)
+    }
+
+    fn sweep(
+        &self,
+        args: &crate::optimize::OptimizeArgs,
+        path: &Path,
+        l: &Layers<'_>,
+    ) -> Result<crate::optimize::Sweep, Box<dyn Error>> {
+        crate::optimize::sweep_exl3(args, path, l)
+    }
+
+    /// The engine sizes a model only when it loads: one that does not fit
+    /// fails its load in the child.
+    fn check_candidate(
+        &self,
+        _: &EngineConfig,
+        _: &Machine,
+        _: &crate::profile::Knobs,
+    ) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
+    fn measure(
+        &self,
+        args: &crate::optimize::OptimizeArgs,
+        k: &crate::profile::Knobs,
+        path: &Path,
+        l: &Layers<'_>,
+        parent: &str,
+    ) -> Result<crate::optimize::Measured, Box<dyn Error>> {
+        crate::optimize::measure_exl3(args, k, l, path, parent)
+    }
 }
 
 /// One loaded model to ask, without a server.

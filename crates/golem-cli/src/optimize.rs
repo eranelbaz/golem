@@ -90,10 +90,78 @@ pub struct OptimizeArgs {
 
 /// A child's report: warm steady state (gated) and cold (reported).
 #[derive(Debug, Serialize, Deserialize)]
-struct Measured {
+pub(crate) struct Measured {
     warm: Metrics,
     cold: Metrics,
     load_s: f64,
+}
+
+/// A model's baseline and what to sweep around it.
+pub(crate) struct Sweep {
+    config: EngineConfig,
+    requested_snapshot: Option<u64>,
+    mach: golem_plan::Machine,
+    axes: Vec<Axis>,
+    model_name: String,
+}
+
+pub(crate) fn sweep_gguf(
+    args: &OptimizeArgs,
+    model: &Path,
+    layers: &crate::config::Layers<'_>,
+) -> Result<Sweep, Box<dyn Error>> {
+    crate::mode::gguf_only("optimize", model)?;
+    let mach = machine();
+    let (config, requested_snapshot) =
+        engine_config(&args.engine, model, 1, layers, engine_ram_free(args, &mach))?;
+    let facts = config.model_facts.ok_or("model facts unresolved")?;
+    let axes = match &args.axes {
+        Some(s) => parse_axes(s)?,
+        None => default_axes(&config, &facts, &mach),
+    };
+    let model_name = model
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Sweep {
+        config,
+        requested_snapshot,
+        mach,
+        axes,
+        model_name,
+    })
+}
+
+pub(crate) fn sweep_exl3(
+    args: &OptimizeArgs,
+    model: &Path,
+    layers: &crate::config::Layers<'_>,
+) -> Result<Sweep, Box<dyn Error>> {
+    let files = Mode::Exl3.files();
+    let model_name = files.default_name(model)?;
+    let (config, requested_snapshot) =
+        crate::exl3::command_config(&model_name, model, &args.engine, layers, layers, 1)?;
+    let asked = args.axes.as_deref().map(parse_axes).transpose()?;
+    let axes = exl3_axes(asked, &config)?;
+    Ok(Sweep {
+        config,
+        requested_snapshot,
+        mach: files.machine(),
+        axes,
+        model_name,
+    })
+}
+
+pub(crate) fn check_gguf(
+    config: &EngineConfig,
+    mach: &golem_plan::Machine,
+    k: &Knobs,
+) -> Result<(), Box<dyn Error>> {
+    let facts = config.model_facts.ok_or("model facts unresolved")?;
+    let base = plan_for(config, &facts, mach, &Knobs::default());
+    plan_check(config, &facts, mach, k, &base)?;
+    println!("plan ok: {}", serde_json::to_string(k)?);
+    Ok(())
 }
 
 /// Runs `golem optimize`.
@@ -107,39 +175,15 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     // Baseline = today's resolved config: env and file apply, no profile.
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
-    let mode = Mode::resolve(&layers)?;
+    let files = Mode::resolve(&layers)?.files();
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let (config, requested_snapshot, mut mach, mut axes, gguf, model_name) = match mode {
-        Mode::Gguf => {
-            crate::mode::gguf_only("optimize", &model)?;
-            let mach = machine();
-            let (config, snapshot) = engine_config(
-                &args.engine,
-                &model,
-                1,
-                &layers,
-                engine_ram_free(args, &mach),
-            )?;
-            let facts = config.model_facts.ok_or("model facts unresolved")?;
-            let axes = match &args.axes {
-                Some(s) => parse_axes(s)?,
-                None => default_axes(&config, &facts, &mach),
-            };
-            let name = model
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (config, snapshot, mach, axes, Some(facts), name)
-        }
-        Mode::Exl3 => {
-            let name = mode.files().default_name(&model)?;
-            let (config, snapshot) =
-                crate::exl3::command_config(&name, &model, &args.engine, &layers, &layers, 1)?;
-            let asked = args.axes.as_deref().map(parse_axes).transpose()?;
-            let axes = exl3_axes(asked, &config)?;
-            (config, snapshot, mode.files().machine(), axes, None, name)
-        }
-    };
+    let Sweep {
+        config,
+        requested_snapshot,
+        mut mach,
+        mut axes,
+        model_name,
+    } = files.sweep(args, &model, &layers)?;
     let fp = profile::fingerprint(&model)?;
     let (free_vram, free_ram) = (profile::sysfs_vram().map_or(0, |(f, _)| f), mach.ram_free);
     fold_defaults(&mut axes, &config);
@@ -170,7 +214,6 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
     guard.update(|i| i.health = "healthy".into());
     let id = guard.instance().id;
 
-    let base_plan = gguf.map(|f| (f, plan_for(&config, &f, &mach, &Knobs::default())));
     let base = Knobs::default();
     let n_cand = 1 + 2 * axes
         .iter()
@@ -204,17 +247,9 @@ pub fn optimize(args: &OptimizeArgs) -> Result<(), Box<dyn Error>> {
             ))));
         }
         let t0 = Instant::now();
-        // An EXL3 candidate that does not fit fails its load in the child.
-        let checked = match &base_plan {
-            Some((facts, base)) => plan_check(&config, facts, &mach, k, base),
-            None => Ok(()),
-        };
-        let r = checked.and_then(|()| {
-            if base_plan.is_some() {
-                println!("plan ok: {}", serde_json::to_string(k)?);
-            }
-            run_child(&id, &guard, k, &model, prefill)
-        });
+        let r = files
+            .check_candidate(&config, &mach, k)
+            .and_then(|()| run_child(&id, &guard, k, &model, prefill));
         let line = serde_json::to_string(k)?;
         match &r {
             Ok(m) => {
@@ -966,7 +1001,7 @@ fn exl3_prefill_ms(chat: &mut Chat, n_ctx: u32, run: usize) -> Result<f64, Box<d
 }
 
 /// [`measure_one`] through the EXL3 engine; parity is the replies' bytes.
-fn measure_exl3(
+pub(crate) fn measure_exl3(
     args: &OptimizeArgs,
     knobs: &Knobs,
     layers: &crate::config::Layers<'_>,
@@ -1058,25 +1093,34 @@ fn measure_one(args: &OptimizeArgs, knobs: &Knobs) -> Result<Measured, Box<dyn E
     }
     let layers = crate::config::Layers::from_process()?;
     let model = layers.model(args.model.clone())?;
-    if Mode::resolve(&layers)? == Mode::Exl3 {
-        return measure_exl3(args, knobs, &layers, &model, parent);
-    }
+    Mode::resolve(&layers)?
+        .files()
+        .measure(args, knobs, &model, &layers, parent)
+}
+
+/// [`measure_one`] through llama.cpp; parity is the greedy tokens.
+pub(crate) fn measure_gguf(
+    args: &OptimizeArgs,
+    knobs: &Knobs,
+    model: &Path,
+    layers: &crate::config::Layers<'_>,
+) -> Result<Measured, Box<dyn Error>> {
     let (mut config, _) = engine_config(
         &args.engine,
-        &model,
+        model,
         1,
-        &layers,
+        layers,
         engine_ram_free(args, &machine()),
     )?;
     apply(&mut config, knobs);
-    evict(&model)?;
+    evict(model)?;
     let t = Instant::now();
     let mut s = Session::new(&config)?;
     let load_s = t.elapsed().as_secs_f64();
     let mut cold = metrics(&[pass(&mut s)?]);
     // After the cold decode pass so that stays cold; page cache evicted again.
     if args.measure_prefill {
-        evict(&model)?;
+        evict(model)?;
         cold.prefill_ms = prefill_ms(&mut s, config.n_ctx, 0)?;
     }
     let mut last = cold.hit_rate;

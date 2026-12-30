@@ -529,6 +529,43 @@ impl ModelFiles for Gguf {
             s.sinks,
         )?)
     }
+
+    fn plan(
+        &self,
+        args: &crate::plan::PlanArgs,
+        base: &crate::config::Layers<'_>,
+    ) -> Result<i32, Box<dyn Error>> {
+        crate::plan::plan_gguf(args, base)
+    }
+
+    fn sweep(
+        &self,
+        args: &crate::optimize::OptimizeArgs,
+        path: &Path,
+        l: &crate::config::Layers<'_>,
+    ) -> Result<crate::optimize::Sweep, Box<dyn Error>> {
+        crate::optimize::sweep_gguf(args, path, l)
+    }
+
+    fn check_candidate(
+        &self,
+        config: &EngineConfig,
+        mach: &golem_plan::Machine,
+        k: &crate::profile::Knobs,
+    ) -> Result<(), Box<dyn Error>> {
+        crate::optimize::check_gguf(config, mach, k)
+    }
+
+    fn measure(
+        &self,
+        args: &crate::optimize::OptimizeArgs,
+        k: &crate::profile::Knobs,
+        path: &Path,
+        l: &crate::config::Layers<'_>,
+        _: &str,
+    ) -> Result<crate::optimize::Measured, Box<dyn Error>> {
+        crate::optimize::measure_gguf(args, k, path, l)
+    }
 }
 
 /// What to serve.

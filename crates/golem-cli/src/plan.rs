@@ -209,7 +209,10 @@ fn refusal(e: Box<dyn Error>) -> Result<i32, Box<dyn Error>> {
 
 /// The plan of an EXL3 folder, sized by the engine and admitted as `serve`
 /// admits it.
-fn plan_exl3(args: &PlanArgs, base: &crate::config::Layers<'_>) -> Result<i32, Box<dyn Error>> {
+pub(crate) fn plan_exl3(
+    args: &PlanArgs,
+    base: &crate::config::Layers<'_>,
+) -> Result<i32, Box<dyn Error>> {
     refuse_flags(args)?;
     let engine = engine_args(args);
     let start = crate::serve::start_model(
@@ -297,15 +300,20 @@ fn plan_exl3(args: &PlanArgs, base: &crate::config::Layers<'_>) -> Result<i32, B
 /// Runs `golem plan`; returns the process exit code (0 fits, 2 infeasible).
 pub fn plan(args: &PlanArgs) -> Result<i32, Box<dyn Error>> {
     let base = crate::config::Layers::from_process()?;
-    if Mode::resolve(&base)? == Mode::Exl3 {
-        return plan_exl3(args, &base);
-    }
+    Mode::resolve(&base)?.files().plan(args, &base)
+}
+
+/// The §10 plan of a GGUF model, from its header.
+pub(crate) fn plan_gguf(
+    args: &PlanArgs,
+    base: &crate::config::Layers<'_>,
+) -> Result<i32, Box<dyn Error>> {
     if let Some(model) = &args.model {
         crate::mode::gguf_only("plan", model)?;
     }
     let cache_flags = (args.cache_type_k, args.cache_type_v);
     let start = crate::serve::start_model(
-        &base,
+        base,
         Mode::Gguf,
         args.model.clone(),
         args.model_name
