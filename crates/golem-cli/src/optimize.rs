@@ -680,6 +680,7 @@ fn exl3_ubatches(values: &[u32], config: &EngineConfig) -> Vec<u32> {
 fn exl3_axes(asked: Option<Vec<Axis>>, config: &EngineConfig) -> Result<Vec<Axis>, String> {
     let frac = config.device_cache_experts == 0;
     let stream = config.prefill_stream;
+    let named = asked.is_some();
     let asked = asked.unwrap_or_else(|| {
         let mut a = Vec::new();
         if frac {
@@ -698,6 +699,10 @@ fn exl3_axes(asked: Option<Vec<Axis>>, config: &EngineConfig) -> Result<Vec<Axis
                 let v = exl3_ubatches(&v, config);
                 if v.len() > 1 {
                     out.push(Axis::PrefillUbatch(v));
+                } else if named {
+                    eprintln!(
+                        "--axes prefill_ubatch: dropped, fewer than two distinct usable values"
+                    );
                 }
             }
             other => {
@@ -711,8 +716,8 @@ fn exl3_axes(asked: Option<Vec<Axis>>, config: &EngineConfig) -> Result<Vec<Axis
     if out.is_empty() {
         return Err(
             "nothing to sweep: exl3 mode sweeps vram_experts_frac without \
-                    device_cache_experts, and prefill_ubatch with prefill_stream and a ctx \
-                    long enough for two chunk sizes"
+                    device_cache_experts, and prefill_ubatch with prefill_stream and at least \
+                    two distinct usable values"
                 .into(),
         );
     }
@@ -1000,6 +1005,13 @@ fn exl3_prefill_ms(chat: &mut Chat, n_ctx: u32, run: usize) -> Result<f64, Box<d
     Ok(a.total.as_secs_f64() * 1e3)
 }
 
+/// What the entries other than `parent` have planned, (VRAM, RAM).
+fn planned_by_others(live: &[golem_registry::Instance], parent: &str) -> (u64, u64) {
+    live.iter()
+        .filter(|i| i.id != parent)
+        .fold((0, 0), |(v, r), i| (v + i.planned_vram, r + i.planned_ram))
+}
+
 /// [`measure_one`] through the EXL3 engine; parity is the replies' bytes.
 pub(crate) fn measure_exl3(
     args: &OptimizeArgs,
@@ -1015,25 +1027,35 @@ pub(crate) fn measure_exl3(
     let (reg, parent) = (Registry::open()?, parent.to_owned());
     // No entry of its own: what others than the parent have planned.
     let reserve: golem_server::Reserve = Box::new(move |_| {
-        reg.list_live().map_or((0, 0), |live| {
-            live.iter()
-                .filter(|i| i.id != parent)
-                .fold((0, 0), |(v, r), i| (v + i.planned_vram, r + i.planned_ram))
-        })
+        reg.list_live()
+            .map_or((0, 0), |live| planned_by_others(&live, &parent))
     });
     let (n_ctx, n_predict) = (config.n_ctx, config.n_predict);
     evict(model)?;
     let t = Instant::now();
     let mut chat = Chat::load(&name, config, false, reserve)?;
     let load_s = t.elapsed().as_secs_f64();
-    let mut cold = metrics(&[exl3_pass(&mut chat, n_predict)?.0]);
-    if args.measure_prefill {
+    let (warm, cold) = measure_chat(&mut chat, model, n_ctx, n_predict, args.measure_prefill)?;
+    chat.close()?;
+    Ok(Measured { warm, cold, load_s })
+}
+
+/// (warm, cold) of a model that just loaded.
+fn measure_chat(
+    chat: &mut Chat,
+    model: &Path,
+    n_ctx: u32,
+    n_predict: u32,
+    prefill: bool,
+) -> Result<(Metrics, Metrics), Box<dyn Error>> {
+    let mut cold = metrics(&[exl3_pass(chat, n_predict)?.0]);
+    if prefill {
         evict(model)?;
-        cold.prefill_ms = exl3_prefill_ms(&mut chat, n_ctx, 0)?;
+        cold.prefill_ms = exl3_prefill_ms(chat, n_ctx, 0)?;
     }
     let mut last = cold.hit_rate;
     for _ in 0..MAX_WARMUP {
-        let h = exl3_pass(&mut chat, n_predict)?.0.hit_rate;
+        let h = exl3_pass(chat, n_predict)?.0.hit_rate;
         let steady = (h - last).abs() < STEADY_PP;
         last = h;
         if steady {
@@ -1043,7 +1065,7 @@ pub(crate) fn measure_exl3(
     let mut passes = Vec::with_capacity(RUNS);
     let mut greedy = Vec::new();
     for _ in 0..RUNS {
-        let (pass, replies) = exl3_pass(&mut chat, n_predict)?;
+        let (pass, replies) = exl3_pass(chat, n_predict)?;
         passes.push(pass);
         greedy = replies;
     }
@@ -1052,18 +1074,15 @@ pub(crate) fn measure_exl3(
     // `prefill_ubatch` changed the output. Its own run number, so no timed
     // prefill has cached it.
     let long = long_prompt(n_ctx, PREFILL_RUNS + 1);
-    greedy.push(exl3_greedy(
-        &exl3_ask(&mut chat, &long, PARITY_TOKENS)?.text,
-    ));
+    greedy.push(exl3_greedy(&exl3_ask(chat, &long, PARITY_TOKENS)?.text));
     warm.greedy = greedy;
-    if args.measure_prefill {
+    if prefill {
         let mut runs = (1..=PREFILL_RUNS)
-            .map(|i| exl3_prefill_ms(&mut chat, n_ctx, i))
+            .map(|i| exl3_prefill_ms(chat, n_ctx, i))
             .collect::<Result<Vec<_>, _>>()?;
         warm.prefill_ms = percentile(&mut runs, 0.5);
     }
-    chat.close()?;
-    Ok(Measured { warm, cold, load_s })
+    Ok((warm, cold))
 }
 
 /// Child: loads with `knobs`, measures cold (page cache evicted, fresh
@@ -1277,6 +1296,74 @@ mod tests {
             let name = axis.split('=').next().unwrap();
             assert!(asked(axis, config).contains(name), "{axis}");
         }
+        // The ctx is long enough here: only the values are too few.
+        for few in ["prefill_ubatch=512", "prefill_ubatch=512,600"] {
+            let e = asked(few, exl3(16_384, true, 8));
+            assert!(e.contains("two distinct usable values"), "{e}");
+            assert!(!e.contains("ctx"), "{e}");
+        }
+    }
+
+    #[test]
+    fn exl3_measures_in_order_and_compares_a_long_reply() {
+        let no_weights = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for prefill in [true, false] {
+            let letter = |m: &serde_json::Value| {
+                let prompt = m["prompt"].as_str().unwrap();
+                let i = PROMPTS.iter().position(|p| prompt.contains(p));
+                let c = i.map_or("c", |i| ["a", "b"][i]);
+                Some(c.repeat(m["max_tokens"].as_u64().unwrap() as usize))
+            };
+            let (mut chat, t) = crate::exl3::tests::scripted(&format!("measure-{prefill}"), letter);
+            let (warm, cold) = measure_chat(&mut chat, no_weights, 4096, 4, prefill).unwrap();
+            chat.close().unwrap();
+            let asked = t.join().unwrap();
+
+            let pass = PROMPTS.map(|p| (p.to_owned(), 4));
+            let long = |run, tokens| (long_prompt(4096, run), tokens);
+            let mut want = pass.to_vec();
+            if prefill {
+                want.push(long(0, 1));
+            }
+            // One warm-up pass: the hit rate is steady from the start.
+            for _ in 0..1 + RUNS {
+                want.extend(pass.clone());
+            }
+            want.push(long(4, 32));
+            if prefill {
+                want.extend([long(1, 1), long(2, 1), long(3, 1)]);
+            }
+            assert_eq!(asked.len(), want.len());
+            for (i, (m, (prompt, tokens))) in asked.iter().zip(&want).enumerate() {
+                assert!(m["prompt"].as_str().unwrap().contains(prompt), "{i}: {m}");
+                assert_eq!(m["max_tokens"], *tokens, "{i}");
+            }
+            let rows = ["aaaa", "bbbb", &"c".repeat(32)].map(exl3_greedy);
+            assert_eq!(warm.greedy, rows);
+            assert_eq!([warm.prefill_ms > 0.0, cold.prefill_ms > 0.0], [prefill; 2]);
+        }
+    }
+
+    #[test]
+    fn the_parents_entry_is_not_reserved_against_its_child() {
+        let entry = |id: &str, planned_vram: u64, planned_ram: u64| golem_registry::Instance {
+            id: id.into(),
+            pid: 1,
+            pid_start_time: 0,
+            kind: "optimize".into(),
+            endpoint: String::new(),
+            model: "m".into(),
+            config_hash: String::new(),
+            started_at: 0,
+            planned_vram,
+            planned_ram,
+            health: "healthy".into(),
+            heartbeat_at: 0,
+            children: vec![],
+            config: None,
+        };
+        let live = [entry("p", 100, 200), entry("x", 1, 2), entry("y", 10, 20)];
+        assert_eq!(planned_by_others(&live, "p"), (11, 22));
     }
 
     #[test]

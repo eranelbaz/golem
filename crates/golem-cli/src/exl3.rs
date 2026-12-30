@@ -303,22 +303,21 @@ pub(crate) fn engine_config(
     Ok((c, saved))
 }
 
-/// `engram_dir` of the `[models.*]` entry whose `path` is this folder.
-pub(crate) fn engram_dir(base: &Layers<'_>, path: &Path) -> Result<Option<PathBuf>, ConfigError> {
+/// The path under `key` in the `[models.*]` entry whose `path` is this folder.
+fn table_path(base: &Layers<'_>, path: &Path, key: &str) -> Option<PathBuf> {
     let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
     let at = |v: &toml::Value, key: &str| {
         v.get(key)
             .and_then(toml::Value::as_str)
             .map(|p| crate::config::expand_tilde(p.into(), base.env))
     };
-    Ok(base
-        .file
+    base.file
         .get("models")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flat_map(|m| m.values())
         .filter(|m| at(m, "path").is_some_and(|p| full(&p) == full(path)))
-        .find_map(|m| at(m, "engram_dir")))
+        .find_map(|m| at(m, key))
 }
 
 /// [`engine_config`] for a command that is not `serve`: refuses what the
@@ -341,7 +340,13 @@ pub(crate) fn command_config(
     }
     let (mut c, saved) = engine_config(name, path, engine, l, parallel)?;
     if c.engram_dir.is_none() {
-        c.engram_dir = engram_dir(base, path)?;
+        c.engram_dir = table_path(base, path, "engram_dir");
+    }
+    // `engine_config` has fallen back to the folder's own manifest.
+    if l.opt(engine.manifest.clone(), "manifest")?.is_none()
+        && let Some(m) = table_path(base, path, "manifest")
+    {
+        c.manifest_path = Some(m);
     }
     Ok((c, saved))
 }
@@ -612,7 +617,7 @@ impl Chat {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::serve::Plan;
     use std::io::{Read, Write};
@@ -741,12 +746,51 @@ mod tests {
         );
         let a = PathBuf::from(base.file["models"]["a"]["path"].as_str().unwrap());
         let want = a.with_file_name("engram");
-        assert_eq!(engram_dir(&base, &a).unwrap(), Some(want.clone()));
-        assert_eq!(engram_dir(&base, &a.with_file_name("b")).unwrap(), None);
         let top = Layers::none();
         let engine = parse(&["serve"]).engine;
-        let (c, _) = command_config("a", &a, &engine, &top, &base, 1).unwrap();
-        assert_eq!(c.engram_dir, Some(want));
+        let dir = |p: &Path| {
+            let (c, _) = command_config("a", p, &engine, &top, &base, 1).unwrap();
+            c.engram_dir
+        };
+        assert_eq!(dir(&a), Some(want));
+        assert_eq!(dir(&a.with_file_name("b")), None);
+    }
+
+    #[test]
+    fn a_folder_on_the_command_line_takes_its_tables_manifest() {
+        let base = layers(
+            "manifest-cli",
+            "[models.a]\npath = \"{0}/a\"\nmanifest = \"{0}/m.json\"\n[models.b]\npath = \"{0}/b\"\n",
+        );
+        let a = PathBuf::from(base.file["models"]["a"]["path"].as_str().unwrap());
+        let b = a.with_file_name("b");
+        for d in [&a, &b] {
+            std::fs::write(d.join("manifest.json"), "{}").unwrap();
+        }
+        let manifest = |path: &Path, args: &[&str], top: &Layers<'_>| {
+            let engine = parse(args).engine;
+            let (c, _) = command_config("a", path, &engine, top, &base, 1).unwrap();
+            c.manifest_path
+        };
+        let none = Layers::none();
+        let own = Some(a.with_file_name("m.json"));
+        assert_eq!(manifest(&a, &["serve"], &none), own);
+        assert_eq!(
+            manifest(&b, &["serve"], &none),
+            Some(b.join("manifest.json"))
+        );
+        let flag = ["serve", "--manifest", "/flag.json"];
+        assert_eq!(manifest(&a, &flag, &none), Some("/flag.json".into()));
+        let env = Layers {
+            env: &|k| (k == "GOLEM_MANIFEST").then(|| "/env.json".into()),
+            ..Layers::none()
+        };
+        assert_eq!(manifest(&a, &["serve"], &env), Some("/env.json".into()));
+        let top = Layers {
+            file: toml::from_str("manifest = \"/top.json\"").unwrap(),
+            ..Layers::none()
+        };
+        assert_eq!(manifest(&a, &["serve"], &top), Some("/top.json".into()));
     }
 
     #[test]
@@ -846,37 +890,48 @@ mod tests {
         assert!(e.to_string().contains("is not an EXL3 folder"), "{e}");
     }
 
-    fn scripted(answer: bool) -> (Chat, std::thread::JoinHandle<()>) {
+    /// A chat whose engine sends `reply(message)` one character per piece, or
+    /// dies on `None`. The thread returns every `generate` message.
+    pub(crate) fn scripted(
+        test: &str,
+        reply: impl Fn(&serde_json::Value) -> Option<String> + Send + 'static,
+    ) -> (Chat, JoinHandle<Vec<serde_json::Value>>) {
         use serde_json::json;
         use std::io::BufRead;
-        let d = std::env::temp_dir().join(format!("golem-chat-{}-{answer}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("golem-chat-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("config.json"), r#"{"model_type": "glm5_next"}"#).unwrap();
         let (ours, theirs) = UnixStream::pair().unwrap();
+        let folder = d.clone();
         let t = std::thread::spawn(move || {
+            let mut asked = Vec::new();
             let say = |v: serde_json::Value| writeln!(&theirs, "{v}").unwrap();
             say(json!({"event": "ready"}));
             for line in std::io::BufReader::new(theirs.try_clone().unwrap()).lines() {
                 let m: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
                 match m["op"].as_str().unwrap() {
                     "load" => say(json!({"event": "loaded", "notes": [], "locked": 0})),
-                    "generate" if answer => {
-                        for i in 0..1000 {
-                            say(json!({"event": "text", "id": 0, "text": "x"}));
+                    "generate" => {
+                        let text = reply(&m);
+                        asked.push(m);
+                        let Some(text) = text else { break };
+                        for (i, c) in text.chars().enumerate() {
+                            say(json!({"event": "text", "id": 0, "text": c}));
                             // Paced: a burst can fill the job's channel before it is drained.
                             if i % 64 == 63 {
                                 std::thread::sleep(Duration::from_millis(1));
                             }
                         }
                         say(json!({"event": "done", "id": 0, "finish": "length",
-                            "prompt_tokens": 1, "completion_tokens": 1000, "stop_index": null,
-                            "tiers": null}));
+                            "prompt_tokens": 1, "completion_tokens": text.len(),
+                            "stop_index": null, "tiers": null}));
                     }
-                    "generate" => return,
                     "unload" => say(json!({"event": "unloaded"})),
                     _ => {}
                 }
             }
+            std::fs::remove_dir_all(folder).unwrap();
+            asked
         });
         let config = EngineConfig {
             model_path: d,
@@ -900,7 +955,7 @@ mod tests {
 
     #[test]
     fn a_chat_keeps_every_piece_of_a_long_answer() {
-        let (mut chat, t) = scripted(true);
+        let (mut chat, t) = scripted("long", |_| Some("x".repeat(1000)));
         let history = [serde_json::json!({"role": "user", "content": "hi"})];
         let mut seen = 0;
         let a = chat
@@ -924,7 +979,7 @@ mod tests {
 
     #[test]
     fn an_engine_that_dies_mid_answer_is_an_error() {
-        let (mut chat, t) = scripted(false);
+        let (mut chat, t) = scripted("dies", |_| None);
         let history = [serde_json::json!({"role": "user", "content": "hi"})];
         assert!(
             chat.ask(&history, 4, Default::default(), &mut |_| {})
