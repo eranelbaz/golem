@@ -111,9 +111,14 @@ pub(super) fn run(
         scored
     } else {
         match (&args.prompt, &args.parity_dump) {
-            (Some(prompt), Some(dump)) => {
-                one_shot_parity(&mut session, model, prompt, dump, config.n_predict)
-            }
+            (Some(prompt), Some(dump)) => one_shot_parity(
+                &mut session,
+                model,
+                prompt,
+                dump,
+                config.n_predict,
+                &shutdown,
+            ),
             (Some(prompt), None) => one_shot(
                 &mut Llama {
                     session: &mut session,

@@ -1,6 +1,7 @@
 //! GGUF files, run by llama.cpp in this process.
 
 use std::error::Error;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use golem_engine::config::EngineConfig;
@@ -25,18 +26,31 @@ pub(super) use config::tests::scratch_dir;
 pub struct GgufEngine;
 
 impl Engine for GgufEngine {
-    /// Any file: the header is read by the load, which names what is wrong.
+    fn name(&self) -> &'static str {
+        "gguf"
+    }
+
+    fn model(&self) -> &'static str {
+        "a GGUF model"
+    }
+
+    /// By name too: a missing or broken file is then named by the load.
     fn detects(&self, path: &Path) -> bool {
-        !path.is_dir() && (path.exists() || path.extension().is_some_and(|e| e == "gguf"))
+        let magic = || {
+            let mut m = [0; 4];
+            let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut m));
+            read.is_ok() && m == golem_gguf::GGUF_MAGIC
+        };
+        !path.is_dir() && (path.extension().is_some_and(|e| e == "gguf") || magic())
     }
 
     fn weight_files(&self, path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
         Ok(golem_gguf::shards(path)?)
     }
 
-    /// Every profile holds the llama.cpp pin.
     fn pin(&self) -> String {
-        String::new()
+        const VENDOR_SHA: &str = include_str!("../../../../../vendor/VENDOR_SHA");
+        format!("pin={}", crate::profile::content_sha(VENDOR_SHA))
     }
 
     fn prepare(&self) -> Result<(), Box<dyn Error>> {
@@ -198,6 +212,11 @@ impl Engine for GgufEngine {
     ) -> Result<crate::optimize::Measured, Box<dyn Error>> {
         optimize::measure(args, k, path, l)
     }
+
+    #[cfg(test)]
+    fn sample(&self) -> PathBuf {
+        xtask::tiny_hybrid::cached_fixture()
+    }
 }
 
 /// `vram_experts` for the K the engine will run, by the engine's own
@@ -229,6 +248,23 @@ fn device_cache_k_bytes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gguf_file_is_known_by_its_name_or_its_magic() {
+        use crate::engine::Engine as _;
+        let d = super::scratch_dir("detects");
+        for (name, bytes, want) in [
+            ("blob", &b"GGUF\x03"[..], true),
+            ("broken.gguf", b"text", true),
+            ("other", b"text", false),
+            ("short", b"GG", false),
+        ] {
+            std::fs::write(d.join(name), bytes).unwrap();
+            assert_eq!(super::GgufEngine.detects(&d.join(name)), want, "{name}");
+        }
+        assert!(super::GgufEngine.detects(&d.join("missing.gguf")));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// Real target, 24 GiB, ctx 4096: unset K → 0 (derived); K = 8 → 9 ×
     /// 644,022,272 B; K = 512 → clamped to the plan's max, never 513 slots.
     #[test]

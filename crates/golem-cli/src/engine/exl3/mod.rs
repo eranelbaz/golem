@@ -68,6 +68,14 @@ fn planned_ram(c: &EngineConfig, ram_free: u64) -> u64 {
 pub struct Exl3Engine;
 
 impl Engine for Exl3Engine {
+    fn name(&self) -> &'static str {
+        "exl3"
+    }
+
+    fn model(&self) -> &'static str {
+        "an EXL3 model"
+    }
+
     fn detects(&self, path: &Path) -> bool {
         /// The file has tens of MB of tensor names besides.
         #[derive(serde::Deserialize)]
@@ -86,9 +94,11 @@ impl Engine for Exl3Engine {
         Ok(files)
     }
 
+    /// llama.cpp renders the prompts, so its pin counts too.
     fn pin(&self) -> String {
         const LOCK: &str = include_str!("../../../../../engine/exllamav3.lock");
-        format!("exl3={}", crate::profile::content_sha(LOCK))
+        let llama = super::gguf::GgufEngine.pin();
+        format!("{llama} exl3={}", crate::profile::content_sha(LOCK))
     }
 
     fn prepare(&self) -> Result<(), Box<dyn Error>> {
@@ -222,6 +232,20 @@ impl Engine for Exl3Engine {
         parent: &str,
     ) -> Result<crate::optimize::Measured, Box<dyn Error>> {
         optimize::measure(args, k, l, path, parent)
+    }
+
+    #[cfg(test)]
+    fn sample(&self) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("golem-exl3-{}-sample", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, text) in [
+            ("quantization_config.json", r#"{"quant_method": "exl3"}"#),
+            ("model-00001-of-00002.safetensors", "a"),
+            ("model-00002-of-00002.safetensors", "b"),
+        ] {
+            std::fs::write(d.join(name), text).unwrap();
+        }
+        d
     }
 }
 

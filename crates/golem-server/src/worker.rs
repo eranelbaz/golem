@@ -832,10 +832,11 @@ fn load_for<E: Engine>(
         Err(e) => {
             h.clear_experts();
             tracing::error!("loading `{}`: {e}", models[next].0);
-            let err = ErrorEnvelope::new(
-                ErrorCode::BackendUnavailable,
-                format!("loading model `{}`: {e}", models[next].0),
-            );
+            let code = match e {
+                EngineError::Exl3Infeasible(_) => ErrorCode::PlanInfeasible,
+                _ => ErrorCode::BackendUnavailable,
+            };
+            let err = ErrorEnvelope::new(code, format!("loading model `{}`: {e}", models[next].0));
             // Taken before the first answer: a client that has one may already
             // ask for another model.
             let waiting: Vec<Job> = rx.try_iter().collect();

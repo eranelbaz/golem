@@ -463,11 +463,14 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
                 kind: Kind::Fatal,
                 ..
             } => return Err(link.lost(message)),
-            Reply::Error { message, .. } => {
+            Reply::Error { message, kind, .. } => {
                 if self.used.is_some() {
                     (self.reserve)(self.used);
                 }
-                return Err(EngineError::Exl3(message));
+                return Err(match kind {
+                    Kind::Infeasible => EngineError::Exl3Infeasible(message),
+                    _ => EngineError::Exl3(message),
+                });
             }
             r => return Err(link.unexpected(&r)),
         };
@@ -1108,6 +1111,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn every_models_template_renders_the_users_words() {
+        for m in golem_model::MODELS {
+            let Some(src) = m.exl3_template() else {
+                continue;
+            };
+            let chat =
+                ChatTemplates::from_source(src).unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+            let turns = [golem_engine::session::ChatTurn {
+                role: "user",
+                content: "weather?",
+            }];
+            let r = golem_engine::session::render(&chat, &TurnRequest::new(&turns))
+                .unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+            // llama.cpp replaces an empty template by one of its own.
+            assert!(!src.trim().is_empty(), "{}: empty template", m.name());
+            assert!(r.prompt.contains("weather?"), "{}: {}", m.name(), r.prompt);
+        }
+    }
+
+    #[test]
     fn the_chunk_is_prefill_ubatch_with_and_without_streaming() {
         for prefill_stream in [false, true] {
             for (prefill_ubatch, chunk) in [(0, 2048), (1024, 1024)] {
@@ -1210,6 +1233,36 @@ pub(super) mod tests {
                 infeasible,
                 "{e}"
             );
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_load_that_does_not_fit_is_told_apart_at_start_and_on_a_request() {
+        for (kind, code) in [
+            ("infeasible", ErrorCode::PlanInfeasible),
+            ("request", ErrorCode::BackendUnavailable),
+        ] {
+            let refuse = move |m: &Value| match m["op"].as_str() {
+                Some("load") => error("too big", kind),
+                _ => vec![],
+            };
+            let (link, t) = engine(refuse);
+            let e = spawn(vec![model("a")], None, true, false, link)
+                .err()
+                .unwrap();
+            assert_eq!(e.to_string(), "exl3 engine: too big");
+            assert_eq!(
+                matches!(e, EngineError::Exl3Infeasible(_)),
+                kind == "infeasible"
+            );
+            t.join().unwrap();
+            let (link, t) = engine(refuse);
+            let w = start(vec![model("a")], link);
+            let (got, message) = failure(&w, ask("a"));
+            assert_eq!(got, code);
+            assert!(message.contains("too big"), "{message}");
+            stop(w);
             t.join().unwrap();
         }
     }

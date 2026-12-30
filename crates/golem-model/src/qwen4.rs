@@ -36,6 +36,51 @@ impl Model for Qwen4 {
         s.rs_bytes = s.rs_bytes.saturating_add(ple_bytes(h));
         Ok(s)
     }
+
+    #[cfg(test)]
+    fn sample(&self) -> crate::Sample {
+        use golem_gguf::KvVal::{Int, IntArr};
+        // Qwen4-35B-A3B.
+        let ratios = (0..40).map(|i| if i % 4 == 3 { 4 } else { 0 }).collect();
+        let extra = &[
+            ("attention.head_count_kv", Int(2)),
+            ("attention.key_length", Int(256)),
+            ("attention.value_length", Int(256)),
+            ("full_attention_interval", Int(4)),
+            ("ssm.conv_kernel", Int(4)),
+            ("ssm.state_size", Int(128)),
+            ("ssm.group_count", Int(16)),
+            ("ssm.time_step_rank", Int(32)),
+            ("ssm.inner_size", Int(4096)),
+            ("attention.indexer.key_length", Int(128)),
+            ("attention.indexer.top_k", Int(2048)),
+            ("attention.compress_ratios", IntArr(ratios)),
+            ("ple.layers", IntArr(vec![1])),
+            ("ple.heads_per_ngram", Int(8)),
+            ("ple.ngram_size", Int(3)),
+            ("ple.conv_kernel", Int(4)),
+            ("hyper_connection.count", Int(4)),
+            ("embedding_length", Int(2048)),
+        ];
+        let f16 = StateTerms {
+            kv_per_token: 25_600,
+            rs_bytes: 66_158_592,
+            sparse_attn_layers: 10,
+            dense_below_ctx: 2_052,
+        };
+        crate::Sample {
+            kvs: crate::tests::kvs("qwen4exp", extra),
+            n_layer: 40,
+            f16,
+            quantized: (
+                crate::KvCacheType::Q8_0,
+                StateTerms {
+                    kv_per_token: 13_600,
+                    ..f16
+                },
+            ),
+        }
+    }
 }
 
 /// Pools indexer keys by the compress ratio and caches `raw key | pooled key`

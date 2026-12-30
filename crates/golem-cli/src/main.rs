@@ -202,6 +202,11 @@ fn main() {
             eprintln!("{e}");
             engine::exit(128 + sig);
         }
+        // So is closing the pipe.
+        if let Some(run::StdoutClosed(std::io::ErrorKind::BrokenPipe)) = e.downcast_ref() {
+            eprintln!("{e}");
+            engine::exit(128 + libc::SIGPIPE);
+        }
         eprintln!("{}", envelope(e.as_ref()));
         // The decode worker is leaked mid-`llama_decode`: exit now, skipping
         // pool teardown (the kernel reclaims it).
@@ -240,7 +245,10 @@ fn envelope(e: &(dyn std::error::Error + 'static)) -> ErrorEnvelope {
     } else if e.is::<run::PlanInfeasible>()
         || matches!(
             e.downcast_ref::<golem_engine::error::EngineError>(),
-            Some(golem_engine::error::EngineError::PlanInfeasible(_))
+            Some(
+                golem_engine::error::EngineError::PlanInfeasible(_)
+                    | golem_engine::error::EngineError::Exl3Infeasible(_)
+            )
         )
     {
         ErrorCode::PlanInfeasible

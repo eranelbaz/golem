@@ -27,6 +27,22 @@ pub trait Model: Sync {
     /// # Errors
     /// A missing or contradictory hparam, or a cache type llama would refuse.
     fn state(&self, h: &Header<'_>) -> Result<StateTerms, ModelError>;
+    /// A real model's header and what [`Self::state`] must make of it.
+    #[cfg(test)]
+    fn sample(&self) -> Sample;
+}
+
+/// See [`Model::sample`].
+#[cfg(test)]
+pub struct Sample {
+    /// As [`Header::kvs`].
+    pub kvs: Vec<(String, KvVal)>,
+    /// As [`Header::n_layer`].
+    pub n_layer: usize,
+    /// With K and V at f16.
+    pub f16: StateTerms,
+    /// With K and V at a quantized type.
+    pub quantized: (KvCacheType, StateTerms),
 }
 
 /// What [`Model::state`] reads.
@@ -77,7 +93,8 @@ pub fn hp_u32(kvs: &[(String, KvVal)], suffix: &str) -> Result<u32, ModelError> 
         .ok_or_else(|| ModelError(format!("missing or invalid {suffix}")))
 }
 
-static MODELS: [&dyn Model; 4] = [
+/// Every family but `Generic`.
+pub static MODELS: &[&dyn Model] = &[
     &glm5::Glm5,
     &qwen35::Qwen35,
     &qwen4::Qwen4,
@@ -90,7 +107,8 @@ static MODELS: [&dyn Model; 4] = [
 pub fn by_arch(arch: Option<&str>) -> &'static dyn Model {
     let arch = arch.unwrap_or_default().replace('-', "");
     MODELS
-        .into_iter()
+        .iter()
+        .copied()
         .find(|m| m.gguf_archs().contains(&arch.as_str()))
         .unwrap_or(&generic::Generic)
 }
@@ -99,7 +117,8 @@ pub fn by_arch(arch: Option<&str>) -> &'static dyn Model {
 #[must_use]
 pub fn by_exl3_type(model_type: &str) -> Option<&'static dyn Model> {
     MODELS
-        .into_iter()
+        .iter()
+        .copied()
         .find(|m| m.exl3_type() == Some(model_type))
 }
 
@@ -215,15 +234,89 @@ impl std::str::FromStr for KvCacheType {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
 
     use super::*;
 
+    /// A header's KV block; `extra` without the architecture prefix.
+    pub(crate) fn kvs(arch: &str, extra: &[(&str, KvVal)]) -> Vec<(String, KvVal)> {
+        let mut v = vec![("general.architecture".to_owned(), KvVal::Str(arch.into()))];
+        v.extend(
+            extra
+                .iter()
+                .map(|(k, x)| (format!("{arch}.{k}"), x.clone())),
+        );
+        v
+    }
+
+    #[test]
+    fn every_model_file_is_registered() {
+        let src = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let mut files: Vec<_> = std::fs::read_dir(src)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.starts_with("impl") && l.contains("Model for "))
+            })
+            .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
+            .filter(|name| name != "generic")
+            .collect();
+        files.sort();
+        let lib = include_str!("lib.rs");
+        let list = lib.split_once("static MODELS").unwrap().1;
+        let list = list.split_once("];").unwrap().0;
+        for name in &files {
+            assert!(list.contains(&format!("&{name}::")), "{name} not in MODELS");
+        }
+        assert_eq!(files.len(), MODELS.len(), "{files:?}");
+    }
+
+    #[test]
+    fn every_models_state_is_what_its_sample_expects() {
+        for m in MODELS.iter().copied().chain([&generic::Generic as _]) {
+            let (name, s) = (m.name(), m.sample());
+            let arch = match &s.kvs[0] {
+                (key, KvVal::Str(arch)) if key == "general.architecture" => arch,
+                kv => panic!("{name}: {kv:?} is not the architecture"),
+            };
+            if !m.gguf_archs().is_empty() {
+                assert_eq!(by_arch(Some(arch)).name(), name, "the sample's family");
+            }
+            let (quantized, terms) = s.quantized;
+            assert!(quantized.is_quantized(), "{name}: {quantized}");
+            for (t, want) in [(KvCacheType::F16, s.f16), (quantized, terms)] {
+                assert_ne!(want, StateTerms::default(), "{name}: nothing expected");
+                let h = Header {
+                    kvs: &s.kvs,
+                    n_layer: s.n_layer,
+                    type_k: t,
+                    type_v: t,
+                };
+                assert_eq!(m.state(&h), Ok(want), "{name} at {t}");
+            }
+        }
+    }
+
     #[test]
     fn every_registered_name_is_unique_and_finds_its_model() {
         let (mut archs, mut types) = (HashSet::new(), HashSet::new());
+        let mut names = HashSet::from([generic::Generic.name()]);
         for m in MODELS {
+            assert!(names.insert(m.name()), "{} twice", m.name());
+            assert!(
+                !m.gguf_archs().is_empty() || m.exl3_type().is_some(),
+                "{}: nothing finds it",
+                m.name()
+            );
+            assert!(
+                m.exl3_template().is_none() || m.exl3_type().is_some(),
+                "{}: a template nothing uses",
+                m.name()
+            );
             for arch in m.gguf_archs() {
                 assert!(archs.insert(*arch), "{arch} twice");
                 assert_eq!(by_arch(Some(arch)).name(), m.name());
@@ -233,10 +326,9 @@ mod tests {
                 assert_eq!(by_exl3_type(t).unwrap().name(), m.name());
             }
         }
-        assert_eq!(
-            types,
-            HashSet::from(["glm5_next", "qwen4_moe", "deepseek_v41"])
-        );
+        for t in ["glm5_next", "qwen4_moe", "deepseek_v41"] {
+            assert!(types.contains(t), "{t}");
+        }
     }
 
     #[test]

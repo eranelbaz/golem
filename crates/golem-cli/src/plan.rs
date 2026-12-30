@@ -161,6 +161,7 @@ pub fn start<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::tests::mode;
 
     #[test]
     fn a_named_model_of_the_other_mode_is_refused_and_a_listed_one_skipped() {
@@ -196,8 +197,8 @@ mod tests {
         };
         let unset = ("", "");
         for (mode, own, other, own_name, other_name) in [
-            (Mode::Gguf, gguf, exl3, "g", "e"),
-            (Mode::Exl3, exl3, gguf, "e", "g"),
+            (mode("gguf"), gguf, exl3, "g", "e"),
+            (mode("exl3"), exl3, gguf, "e", "g"),
         ] {
             let refused = Err(crate::engine::check_kind(other.as_ref(), mode).unwrap_err());
             let own = Ok(own.to_owned());

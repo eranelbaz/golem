@@ -64,4 +64,39 @@ impl Model for DeepSeek41 {
         }
         Ok(s)
     }
+
+    #[cfg(test)]
+    fn sample(&self) -> crate::Sample {
+        use golem_gguf::KvVal::{Int, IntArr};
+        // DeepSeek-V4.1-Flash.
+        let mut ratios = vec![0, 0];
+        ratios.extend([2; 18]);
+        ratios.extend([1; 20]);
+        let extra = &[
+            ("attention.key_length", Int(512)),
+            ("attention.indexer.key_length", Int(128)),
+            ("attention.sliding_window", Int(128)),
+            ("attention.compress_ratios", IntArr(ratios)),
+            ("attention.kv_source_layers", IntArr(vec![2, 8, 14, 20])),
+        ];
+        let f16 = StateTerms {
+            kv_per_token: 3_200,
+            rs_bytes: 94_371_840,
+            sparse_attn_layers: 4,
+            dense_below_ctx: 0,
+        };
+        crate::Sample {
+            kvs: crate::tests::kvs("deepseek41", extra),
+            n_layer: 40,
+            f16,
+            quantized: (
+                crate::KvCacheType::Q8_0,
+                StateTerms {
+                    kv_per_token: 1_700,
+                    rs_bytes: 50_135_040,
+                    ..f16
+                },
+            ),
+        }
+    }
 }

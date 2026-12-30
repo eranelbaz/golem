@@ -402,7 +402,7 @@ One dedicated decode thread (HIP kernels own the GPU). The **CPU backend threadp
 4. Advance the step counter. Scores need no per-step tick (§6.2 decays on read), and accesses were already booked by the `routing` hook during `llama_decode`.
 5. Loop; preempt on stop/preemption signals from the async side (slot cancel = sequence removal, or restore from the last snapshot; recurrent state cannot be partially rewound). Preemption mid-`llama_decode` uses `llama_set_abort_callback`.
 
-Prefill and decode are the same loop; a long prompt is processed as chunked prefill batches (chunk = 512 tokens default) so a cold joiner doesn't starve generating slots beyond one chunk. Per §2.4, a naive 512-token ubatch copies nearly the whole expert set over PCIe, and per-token prefill repeats transfers for every token. Chunks above the §7.6 streaming threshold go through layer streaming at `n_ubatch` up to 2048. Below the threshold, the per-token cap `max(1, K/top_k)` stays.
+Prefill and decode are the same loop; a long prompt is processed as chunked prefill batches (chunk = 512 tokens default; in exl3 mode always `prefill_ubatch`, default 2048, with or without `prefill_stream`) so a cold joiner doesn't starve generating slots beyond one chunk. Per §2.4, a naive 512-token ubatch copies nearly the whole expert set over PCIe, and per-token prefill repeats transfers for every token. Chunks above the §7.6 streaming threshold go through layer streaming at `n_ubatch` up to 2048. Below the threshold, the per-token cap `max(1, K/top_k)` stays.
 
 
 ### 7.3 Chat template and reasoning content
@@ -544,7 +544,7 @@ Binds `127.0.0.1` by default (port: auto-select, recorded in the registry; `--ho
 
 | Command | Behavior (pinned) |
 |---------|-------------------|
-| `golem run [model]` | If a compatible instance (§9.4 config hash) is running, attach an interactive chat client (stdin REPL over the HTTP API, streaming). Otherwise load the model **in-process, in the foreground**, and run the REPL directly over the engine. Exit (EOF / Ctrl-C) unloads and exits: no daemon is left holding the GPU and locked RAM. `--keep` instead starts a detached `serve` and attaches to it. Flags map onto instance config. Ctrl-C mid-reply cancels that turn and keeps the REPL; Ctrl-C at the prompt, SIGTERM, or a signal during `--prompt` exits `128 + signal` (130 / 143) with `golem: interrupted` and no error envelope; a second signal before the first is handled kills the process. `mode` picks the engine (§13.1); a model of the other kind is an error. `--parity-dump` writes the same format in both modes; an EXL3 folder is identified by its `.safetensors` files in name order, hashed as one, and its `backend` is always `hip`. In exl3 mode `--nll-tokens`, `--nll-out` and every setting `serve` refuses are refused by name |
+| `golem run [model]` | If a compatible instance (§9.4 config hash) is running, attach an interactive chat client (stdin REPL over the HTTP API, streaming). Otherwise load the model **in-process, in the foreground**, and run the REPL directly over the engine. Exit (EOF / Ctrl-C) unloads and exits: no daemon is left holding the GPU and locked RAM. `--keep` instead starts a detached `serve` and attaches to it. Flags map onto instance config. Ctrl-C mid-reply cancels that turn and keeps the REPL; Ctrl-C at the prompt, SIGTERM, or a signal during `--prompt` exits `128 + signal` (130 / 143) with `golem: interrupted` and no error envelope; a second signal before the first is handled kills the process. A closed stdout cancels the turn, unloads and exits `128 + SIGPIPE` (141), also without an envelope. `mode` picks the engine (§13.1); a model of the other kind is an error. `--parity-dump` writes the same format in both modes; an EXL3 folder is identified by its `.safetensors` files in name order, hashed as one, and its `backend` is always `hip`. In exl3 mode `--nll-tokens`, `--nll-out` and every setting `serve` refuses are refused by name |
 | `golem serve [model]` | Foreground instance (§8.5). `--detach` supported (`--load-timeout`, default 600 s: the parent kills the instance and reaps its entry if it is not serving by then). Serves the start model plus any `[models.<name>]` tables (§8.1). `--no-warm-start` neither restores nor saves warm-start scores (§11) |
 | `golem list` | Default: running instances from the registry (id, model, kind, health, device-cache hit % as `TIER%`, `degraded` flag; `serve` health comes live over the control socket), plus `golem` processes with no entry as `unregistered`. `--models`: manifests under `$GOLEM_DATA_DIR` (name, quant, size, replicas). Both, never conflated |
 | `golem stop <id\|name>` | `name` is the served model name; one served by several instances needs an id. Graceful: stop accepting, drain in-flight requests (grace period 30 s), unload, exit. `--force`: SIGKILL. `--now`: skip drain. Stopping a nonexistent/dead instance is a typed error, not a shrug. Socketless kinds get SIGTERM then SIGKILL after a per-kind grace — `run` 60 s (teardown; the SIGKILL may land mid-load), others 5 s |
@@ -694,24 +694,22 @@ Toolchain and standards: Rust stable (currently 1.99, `rust-toolchain.toml` pins
 
 Two traits hold what differs. Neither has default method bodies, so a new type must answer every question to compile.
 
-- `Engine` (`golem-cli/src/engine/mod.rs`): how one kind of model on disk runs, for `serve`, `run`, `plan` and `optimize`. `GgufEngine` (`engine/gguf/`) runs llama.cpp, `Exl3Engine` (`engine/exl3/`) runs ExLlamaV3. `Mode` is the `mode` setting; `Mode::engine` returns its engine.
-- `Model` (`golem-model/src/lib.rs`): what Golem knows about one LLM family in both formats: its GGUF and EXL3 names, its conversation-state size from the GGUF header, and a chat template when llama.cpp cannot run the EXL3 folder's. `golem-plan` finds it with `by_arch`, the EXL3 worker with `by_exl3_type`.
+- `Engine` (`golem-cli/src/engine/mod.rs`): how one kind of model on disk runs, for `serve`, `run`, `plan` and `optimize`. `GgufEngine` (`engine/gguf/`) runs llama.cpp, `Exl3Engine` (`engine/exl3/`) runs ExLlamaV3. `ENGINES` lists them; the `mode` setting names one, and its name, message text and detection come from the engine.
+- `Model` (`golem-model/src/lib.rs`): what Golem knows about one LLM family in both formats: its GGUF and EXL3 names, its conversation-state size from the GGUF header, and a chat template when llama.cpp cannot run the EXL3 folder's. `golem-plan` finds it in `MODELS` with `by_arch`, the EXL3 worker with `by_exl3_type`.
 
 Adding an engine:
 
-1. Write its worker in `golem-server/src/worker/`; `Engine::spawn` returns its `WorkerHandle`.
-2. Implement `Engine` in `golem-cli/src/engine/<name>/` and declare the module in `engine/mod.rs`.
-3. Add a `Mode` variant and its row in `Mode::ALL` there. The compiler asks for both; parsing, messages, detection and the engine itself come from the row.
+1. Implement `Engine` for one type in `golem-cli/src/engine/<name>/`, where `<name>` is the value of `mode`, and declare the module.
+2. Add the type to `ENGINES`.
 
-The compiler asks for the rest as methods of `Engine`. Three need care: `detects` must recognise only its own models, because the first engine that says yes gets the model; `weight_files` and `pin` go into the fingerprint that `optimize` profiles are saved under, so changing either loses the engine's saved profiles.
+`spawn` returns the `WorkerHandle` of a worker in `golem-server/src/worker/`. `detects` must recognise only the engine's own models, because the first engine that says yes gets the model. `weight_files` and `pin` go into the fingerprint that `optimize` profiles are saved under, so changing either loses the engine's saved profiles.
 
 Adding a model: llama.cpp (GGUF) or ExLlamaV3 (EXL3) must support the architecture first; `golem-model` does not make a model run. A GGUF architecture with no family uses `Generic`, and an EXL3 folder with none uses its own template, so a family is needed only where those are wrong.
 
-1. Implement `Model` in `golem-model/src/<family>.rs`; `hybrid.rs` has the shared state arithmetic. Write GGUF names without `-`.
-2. Declare the module and add the type to `MODELS` in `golem-model/src/lib.rs`.
-3. If it has an EXL3 type, add that to the set in the test `every_registered_name_is_unique_and_finds_its_model`.
-4. Pin its state size in a test beside `glm5_state_is_pinned` in `golem-plan/src/lib.rs`.
-5. Add it to the model table in `README.md`.
+1. Implement `Model` for one type in `golem-model/src/<name>.rs`, and declare the module. `hybrid.rs` has the shared state arithmetic; GGUF names are written without `-`.
+2. Add the type to `MODELS`.
+
+Both traits have a test-only `sample` method: a small model on disk for an engine, a header with its expected state size for a model. The shared tests run over `ENGINES` and `MODELS`, so a new type needs no tests of its own to be covered. A type left out of its list fails as dead code, and a file left undeclared fails a test.
 
 ---
 

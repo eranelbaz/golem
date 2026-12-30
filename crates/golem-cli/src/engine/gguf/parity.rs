@@ -7,6 +7,7 @@ use golem_engine::session::{ChatTurn, Session};
 use golem_llama_sys::substrate_backend;
 
 use crate::engine::parity::{Dump, write_dump};
+use crate::sys::Shutdown;
 
 /// `--prompt --parity-dump <FILE>`: one parity turn (same greedy decode as
 /// `chat_turn`, per-step token + top-2 logits recorded, no text streamed),
@@ -17,6 +18,7 @@ pub(super) fn one_shot_parity(
     prompt: &str,
     dump_path: &Path,
     n_predict: u32,
+    shutdown: &Shutdown,
 ) -> Result<(), Box<dyn Error>> {
     let messages = [ChatTurn {
         role: "user",
@@ -34,5 +36,6 @@ pub(super) fn one_shot_parity(
             n_predict,
             steps: &steps,
         },
+        || shutdown.check(),
     )
 }

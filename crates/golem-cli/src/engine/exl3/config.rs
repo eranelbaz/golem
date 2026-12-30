@@ -222,11 +222,11 @@ pub(super) fn command_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Mode;
+    use crate::engine::tests::mode;
     use crate::serve::{Plan, ServeArgs};
 
     fn resolve<'a>(args: &ServeArgs, base: &Layers<'a>) -> Result<Plan<'a>, Box<dyn Error>> {
-        crate::serve::resolve(args, base, Mode::Exl3)
+        crate::serve::resolve(args, base, mode("exl3"))
     }
 
     fn parse(args: &[&str]) -> ServeArgs {

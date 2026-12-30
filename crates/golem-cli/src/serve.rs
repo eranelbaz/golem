@@ -685,7 +685,7 @@ pub fn log_path(id: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::Mode;
+    use crate::engine::tests::mode;
 
     #[test]
     fn parallel_above_one_needs_the_override() {
@@ -759,7 +759,7 @@ mod tests {
         };
         let start = |name: Option<&str>| {
             let name = name.map(str::to_owned);
-            super::start_model(&l, Mode::Gguf, None, name, true, (None, None))
+            super::start_model(&l, mode("gguf"), None, name, true, (None, None))
         };
         let s = start(None).unwrap();
         assert_eq!(s.name.as_deref(), Some("ds"));
@@ -796,10 +796,10 @@ mod tests {
                 .map_err(|e| e.to_string())
         };
         let g = Some("g".to_owned());
-        assert_eq!(start(both.clone(), Mode::Gguf), Ok((g.clone(), 0, false)));
+        assert_eq!(start(both.clone(), mode("gguf")), Ok((g.clone(), 0, false)));
         // The EXL3 entry is checked in its own mode.
         assert!(
-            start(both.clone(), Mode::Exl3)
+            start(both.clone(), mode("exl3"))
                 .unwrap_err()
                 .contains("not allowed")
         );
@@ -809,7 +809,7 @@ mod tests {
             ..crate::config::Layers::none()
         };
         let named = Some(d.to_string().into());
-        let e = super::start_model(&l, Mode::Gguf, named, None, true, (None, None));
+        let e = super::start_model(&l, mode("gguf"), named, None, true, (None, None));
         assert_eq!(
             e.err().unwrap().to_string(),
             format!(
@@ -818,13 +818,13 @@ mod tests {
         );
         // A top-level `model` is skipped too.
         let top = format!("model = \"{d}\"\n{both}");
-        assert_eq!(start(top, Mode::Gguf), Ok((g, 0, true)));
+        assert_eq!(start(top, mode("gguf")), Ok((g, 0, true)));
         for only in [
             format!("model = \"{d}\""),
             format!("[models.e]\npath = \"{d}\""),
         ] {
             assert_eq!(
-                start(only, Mode::Gguf).unwrap_err(),
+                start(only, mode("gguf")).unwrap_err(),
                 "none of the configured models is a GGUF model"
             );
         }
@@ -843,7 +843,7 @@ mod tests {
             path: None,
             env: &env,
         };
-        let m = super::served_models(&l, Mode::Gguf, true, (None, None)).unwrap();
+        let m = super::served_models(&l, mode("gguf"), true, (None, None)).unwrap();
         let (n, p, ml) = &m[0];
         assert_eq!((n.as_str(), p.to_str().unwrap()), ("ds", "/h/m/ds.gguf"));
         assert_eq!(ml.get(None, "ctx", 0u32).unwrap(), 4096);
@@ -855,7 +855,7 @@ mod tests {
                 ..crate::config::Layers::none()
             };
             assert!(
-                super::served_models(&l, Mode::Gguf, true, (None, None)).is_err(),
+                super::served_models(&l, mode("gguf"), true, (None, None)).is_err(),
                 "{bad}"
             );
         }

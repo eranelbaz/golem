@@ -24,7 +24,7 @@ pub struct FingerprintInput {
     pub gpu: Vec<String>,
     /// Per shard: file name, size, mtime (Unix seconds).
     pub model_shards: Vec<(String, u64, u64)>,
-    /// `CARGO_PKG_VERSION` + vendor pin hash, and the engine's own pin.
+    /// `CARGO_PKG_VERSION` and the engine's pin.
     pub engine: String,
 }
 
@@ -127,20 +127,11 @@ pub fn probe(weights: &[PathBuf], pin: &str) -> Result<FingerprintInput, Box<dyn
             ));
         }
     }
-    const VENDOR_SHA: &str = include_str!("../../../vendor/VENDOR_SHA");
-    let mut engine = format!(
-        "{} pin={}",
-        env!("CARGO_PKG_VERSION"),
-        content_sha(VENDOR_SHA)
-    );
-    if !pin.is_empty() {
-        engine = format!("{engine} {pin}");
-    }
     Ok(FingerprintInput {
         cpu,
         gpu,
         model_shards: stamps(weights)?,
-        engine,
+        engine: format!("{} {pin}", env!("CARGO_PKG_VERSION")),
     })
 }
 

@@ -8,8 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
-use golem_engine::FinishReason;
 use golem_engine::config::EngineConfig;
+use golem_engine::{EngineError, FinishReason};
 
 use super::Exl3Engine;
 use super::chat::Chat;
@@ -78,36 +78,12 @@ impl Talk for Exl3Talk<'_> {
     }
 }
 
-/// `--prompt --parity-dump FILE`: one answer, its samples written to `dump`
-/// instead of its text to stdout.
-fn one_shot_parity(
-    chat: &mut Chat,
-    model: &Path,
-    prompt: &str,
-    dump: &Path,
-    n_predict: u32,
-    shutdown: &Shutdown,
-) -> Result<(), Box<dyn Error>> {
-    let (answer, steps) = chat.ask_parity(prompt, n_predict, &shutdown.cancel)?;
-    if answer.finish == FinishReason::Cancelled {
-        shutdown.check()?;
+/// Keeps the type `main` picks the error code by.
+fn sendable(e: Box<dyn Error>) -> Box<dyn Error + Send + Sync> {
+    match e.downcast::<EngineError>() {
+        Ok(e) => e,
+        Err(e) => e.to_string().into(),
     }
-    let files = Exl3Engine.weight_files(model)?;
-    let written = write_dump(
-        dump,
-        &Dump {
-            model: &files,
-            // ExLlamaV3 computes on the card only.
-            backend: "hip",
-            offload: true,
-            prompt_tokens: answer.prompt_tokens.into(),
-            n_predict,
-            steps: &steps,
-        },
-    );
-    // The hash read every expert through the page cache.
-    crate::optimize::evict(&files)?;
-    written
 }
 
 /// [`Chat::load`], given up on a signal: a load cannot be stopped from
@@ -121,13 +97,13 @@ fn load(
 ) -> Result<Chat, Box<dyn Error>> {
     let (tx, rx) = sync_channel(1);
     std::thread::spawn(move || {
-        let loaded = Chat::load(&name, config, overcommit, reserve).map_err(|e| e.to_string());
+        let loaded = Chat::load(&name, config, overcommit, reserve).map_err(sendable);
         let _ = tx.send(loaded);
     });
     loop {
         shutdown.check()?;
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(loaded) => return Ok(loaded?),
+            Ok(loaded) => return loaded.map_err(|e| e as Box<dyn Error>),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the exl3 load panicked".into()),
         }
@@ -166,8 +142,10 @@ pub(super) fn run(args: &RunArgs, model: &Path, layers: Layers<'_>) -> Result<()
     );
     let mut chat = load(name, config, args.allow_overcommit, reserve, &shutdown)?;
     guard.update(|i| i.health = "healthy".into());
-    let result = if let (Some(prompt), Some(dump)) = (&args.prompt, &args.parity_dump) {
-        one_shot_parity(&mut chat, model, prompt, dump, n_predict, &shutdown)
+    let mut turn = None;
+    let result = if let (Some(prompt), Some(_)) = (&args.prompt, &args.parity_dump) {
+        let answer = chat.ask_parity(prompt, n_predict, &shutdown.cancel);
+        answer.map(|a| turn = Some(a))
     } else {
         let talk = &mut Exl3Talk {
             chat: &mut chat,
@@ -182,7 +160,24 @@ pub(super) fn run(args: &RunArgs, model: &Path, layers: Layers<'_>) -> Result<()
         }
     };
     let closed = chat.close();
-    result.and(closed)
+    result.and(closed)?;
+    if let (Some(dump), Some((answer, steps))) = (&args.parity_dump, turn) {
+        shutdown.check()?;
+        write_dump(
+            dump,
+            &Dump {
+                model: &Exl3Engine.weight_files(model)?,
+                // ExLlamaV3 computes on the card only.
+                backend: "hip",
+                offload: true,
+                prompt_tokens: answer.prompt_tokens.into(),
+                n_predict,
+                steps: &steps,
+            },
+            || shutdown.check(),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

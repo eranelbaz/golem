@@ -5,7 +5,7 @@ use std::error::Error;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::Mode;
 use crate::sys::Input;
@@ -530,6 +530,43 @@ pub(crate) trait Talk {
     fn lost(&self) -> bool;
 }
 
+/// Stdout cannot be written any more: its reader is gone, or the disk is full.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("golem: cannot write to stdout: {0}")]
+pub struct StdoutClosed(pub std::io::ErrorKind);
+
+/// Where replies go. A failed write cancels the turn and fails all later ones.
+struct Reply<'a> {
+    cancel: &'a AtomicBool,
+    closed: Option<StdoutClosed>,
+}
+
+impl<'a> Reply<'a> {
+    fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            closed: None,
+        }
+    }
+
+    fn print(&mut self, text: &str) -> Result<(), StdoutClosed> {
+        self.check()?;
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|e| {
+                self.cancel.store(true, Ordering::SeqCst);
+                *self.closed.insert(StdoutClosed(e.kind()))
+            })
+    }
+
+    /// Ask before [`crate::sys::Shutdown::signal`], which takes any cancel for
+    /// a signal.
+    fn check(&self) -> Result<(), StdoutClosed> {
+        self.closed.map_or(Ok(()), Err)
+    }
+}
+
 pub(crate) fn one_shot(
     talk: &mut dyn Talk,
     prompt: &str,
@@ -537,19 +574,20 @@ pub(crate) fn one_shot(
 ) -> Result<(), Box<dyn Error>> {
     let t0 = std::time::Instant::now();
     let mut ttft = None;
+    let mut reply = Reply::new(&shutdown.cancel);
     let finish = talk.turn(
         &[("user", prompt.to_owned())],
         &shutdown.cancel,
         &mut |piece| {
             ttft.get_or_insert_with(|| t0.elapsed());
-            emit_stdout(piece);
+            let _ = reply.print(piece);
         },
     )?;
     if let Some(ttft) = ttft {
         eprintln!("golem: ttft_ms={:.0}", ttft.as_secs_f64() * 1e3);
     }
     talk.finished();
-    println!();
+    reply.print("\n")?;
     // A signal cut the turn short: the reply is truncated, so exit non-zero.
     if finish == FinishReason::Cancelled {
         shutdown.check()?;
@@ -568,6 +606,7 @@ pub(crate) fn repl(
 ) -> Result<(), Box<dyn Error>> {
     // (role, content) in send order.
     let mut history: Vec<(&'static str, String)> = Vec::new();
+    let mut stdout = Reply::new(&shutdown.cancel);
     eprintln!("golem: multi-turn chat; /reset clears history, /exit quits");
     loop {
         eprint!("golem> ");
@@ -591,17 +630,18 @@ pub(crate) fn repl(
         let mut reply = String::new();
         let res = talk.turn(&history, &shutdown.cancel, &mut |piece| {
             reply.push_str(piece);
-            emit_stdout(piece);
+            let _ = stdout.print(piece);
         });
         // Before the signal: cancelling a turn does not bring the engine back.
         if res.is_err() && talk.lost() {
-            println!();
+            let _ = stdout.print("\n");
             return res.map(drop);
         }
+        stdout.check()?;
         // A completed turn is kept; a signal that landed after it is seen
         // at the next prompt.
         let cut = !matches!(res, Ok(finish) if finish != FinishReason::Cancelled);
-        if cut && turn_interrupted(shutdown)? {
+        if cut && turn_interrupted(shutdown, &mut stdout)? {
             // The partial reply never enters the history.
             history.pop();
             continue;
@@ -610,13 +650,13 @@ pub(crate) fn repl(
             Ok(_) => {
                 history.push(("assistant", reply));
                 talk.finished();
-                println!()
+                stdout.print("\n")?;
             }
             Err(e) => {
                 // Drop the failed turn: replaying a prompt that already
                 // overran the context would fail the same way every turn.
                 history.pop();
-                println!();
+                stdout.print("\n")?;
                 match e.downcast_ref::<golem_api::ErrorEnvelope>() {
                     Some(env) => eprintln!("error: {}", env.error.message),
                     None => eprintln!("error: {e}"),
@@ -645,16 +685,19 @@ pub(crate) fn fork_commit() -> String {
 
 /// After a signal-cancelled REPL turn: SIGINT drops the turn and re-arms
 /// the handler so the REPL keeps going; any other signal ends the run.
-fn turn_interrupted(shutdown: &crate::sys::Shutdown) -> Result<bool, crate::sys::Interrupted> {
+fn turn_interrupted(
+    shutdown: &crate::sys::Shutdown,
+    stdout: &mut Reply<'_>,
+) -> Result<bool, Box<dyn Error>> {
     match shutdown.signal() {
         None => Ok(false),
         Some(libc::SIGINT) => {
-            println!();
+            stdout.print("\n")?;
             eprintln!("golem: turn cancelled");
             shutdown.rearm();
             Ok(true)
         }
-        Some(sig) => Err(crate::sys::Interrupted(sig)),
+        Some(sig) => Err(crate::sys::Interrupted(sig).into()),
     }
 }
 
@@ -793,29 +836,23 @@ fn attach(
         .ok_or_else(|| format!("instance {} has no HTTP endpoint", i.id))?;
     let shutdown = crate::sys::install_shutdown()?;
     let mut history: Vec<serde_json::Value> = Vec::new();
-    let turn = |history: &mut Vec<serde_json::Value>, text: String| {
+    let mut stdout = Reply::new(&shutdown.cancel);
+    let turn = |history: &mut Vec<serde_json::Value>, text: String, stdout: &mut Reply<'_>| {
         history.push(serde_json::json!({"role": "user", "content": text}));
-        let reply = match stream_chat(
-            addr,
-            &i.id,
-            &i.model,
-            history,
-            n_predict,
-            api_key,
-            &shutdown.cancel,
-        ) {
+        let reply = match stream_chat(addr, &i.id, &i.model, history, n_predict, api_key, stdout) {
             Ok(r) => r,
             Err(e) => {
+                stdout.check()?;
                 shutdown.check()?;
                 return Err(e);
             }
         };
         history.push(serde_json::json!({"role": "assistant", "content": reply}));
-        println!();
+        stdout.print("\n")?;
         Ok::<_, Box<dyn Error>>(())
     };
     if let Some(p) = prompt {
-        return turn(&mut history, p.to_owned());
+        return turn(&mut history, p.to_owned(), &mut stdout);
     }
     let mut lines = shutdown.stdin_lines();
     eprintln!("golem: multi-turn chat; /reset clears history, /exit quits");
@@ -833,9 +870,10 @@ fn attach(
                 eprintln!("golem: history cleared");
             }
             _ => {
-                if let Err(e) = turn(&mut history, line) {
+                if let Err(e) = turn(&mut history, line, &mut stdout) {
+                    stdout.check()?;
                     history.pop();
-                    if !turn_interrupted(&shutdown)? {
+                    if !turn_interrupted(&shutdown, &mut stdout)? {
                         eprintln!("error: {e}");
                     }
                 }
@@ -846,7 +884,7 @@ fn attach(
 
 /// One streamed chat completion; prints content deltas as they arrive and
 /// returns the full reply. HTTP/1.0 keeps the body un-chunked and
-/// close-delimited, so SSE lines arrive intact. `cancel` is re-checked at
+/// close-delimited, so SSE lines arrive intact. `stdout.cancel` is re-checked at
 /// least every [`CANCEL_POLL`]; once set the connection is dropped with an
 /// error (the server cancels on disconnect).
 fn stream_chat(
@@ -856,7 +894,7 @@ fn stream_chat(
     messages: &[serde_json::Value],
     n_predict: u32,
     api_key: Option<&str>,
-    cancel: &std::sync::atomic::AtomicBool,
+    stdout: &mut Reply<'_>,
 ) -> Result<String, Box<dyn Error>> {
     // `run` is greedy; the server's OpenAI default is temperature 1.
     let body = serde_json::json!({
@@ -875,11 +913,12 @@ fn stream_chat(
     )?;
     let mut r = std::io::BufReader::new(s);
     let mut buf = Vec::new();
+    let cancel = stdout.cancel;
     // Next line without its terminator, `None` at EOF. `read_until` keeps
     // the bytes read before a timeout, so a timeout never splits a line.
     let mut next_line = || -> Result<Option<String>, Box<dyn Error>> {
         loop {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
                 return Err("cancelled".into());
             }
             match r.read_until(b'\n', &mut buf) {
@@ -933,7 +972,7 @@ fn stream_chat(
         }
         if let Some(piece) = v["choices"][0]["delta"]["content"].as_str() {
             reply.push_str(piece);
-            emit_stdout(piece);
+            stdout.print(piece)?;
         }
     }
     Ok(reply)
@@ -942,11 +981,6 @@ fn stream_chat(
 /// Longest an attached turn takes to notice a signal while the server is
 /// silent (e.g. prefilling).
 const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-
-fn emit_stdout(piece: &str) {
-    print!("{piece}");
-    let _ = std::io::stdout().flush();
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1082,7 +1116,16 @@ pub(crate) mod tests {
              data: {\"error\":{\"code\":\"golem_busy\",\"message\":\"server draining\"}}\n\n\
              data: [DONE]\n\n",
         );
-        let e = stream_chat(&addr, "i1", "m", &[], 2, None, &Default::default()).unwrap_err();
+        let e = stream_chat(
+            &addr,
+            "i1",
+            "m",
+            &[],
+            2,
+            None,
+            &mut Reply::new(&Default::default()),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("server draining"), "{e}");
     }
 
@@ -1108,7 +1151,7 @@ pub(crate) mod tests {
             c.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let t = std::time::Instant::now();
-        assert!(stream_chat(&addr, "i1", "m", &[], 2, None, &cancel).is_err());
+        assert!(stream_chat(&addr, "i1", "m", &[], 2, None, &mut Reply::new(&cancel)).is_err());
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
             "{:?}",
@@ -1119,8 +1162,16 @@ pub(crate) mod tests {
     #[test]
     fn stream_chat_401_names_the_key_settings() {
         let resp = "HTTP/1.0 401 Unauthorized\r\n\r\n{\"error\":{}}";
-        let e =
-            stream_chat(&canned(resp), "i1", "m", &[], 2, None, &Default::default()).unwrap_err();
+        let e = stream_chat(
+            &canned(resp),
+            "i1",
+            "m",
+            &[],
+            2,
+            None,
+            &mut Reply::new(&Default::default()),
+        )
+        .unwrap_err();
         assert_eq!(
             e.to_string(),
             "instance i1 requires an API key; set GOLEM_API_KEY or api_key in golem.toml"
@@ -1132,7 +1183,7 @@ pub(crate) mod tests {
             &[],
             2,
             Some("k"),
-            &Default::default(),
+            &mut Reply::new(&Default::default()),
         )
         .unwrap_err();
         assert!(

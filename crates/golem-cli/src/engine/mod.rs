@@ -34,16 +34,22 @@ pub struct Spawn {
 
 /// How one kind of model on disk runs. No method has a default body: an
 /// engine that lacks a feature says so in its own code, or it does not compile.
-pub trait Engine {
-    /// The model at `path` is one this engine runs, by what is on disk.
+pub trait Engine: Sync {
+    /// The value of `mode`, and the engine's folder here.
+    fn name(&self) -> &'static str;
+
+    /// The kind of model it runs, for messages.
+    fn model(&self) -> &'static str;
+
+    /// The model at `path` is one this engine runs, by what is on disk. Only
+    /// its own: the first engine that says yes gets the model.
     fn detects(&self, path: &Path) -> bool;
 
     /// The files that hold the model's weights, in a fixed order.
     fn weight_files(&self, path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>>;
 
-    /// What a saved profile depends on besides Golem's own version and the
-    /// llama.cpp pin; empty for nothing. A change loses the engine's saved
-    /// profiles.
+    /// What a saved profile depends on besides Golem's own version. A change
+    /// loses the engine's saved profiles.
     fn pin(&self) -> String;
 
     /// Readies this process to run the engine and may replace it. Called
@@ -122,37 +128,39 @@ pub trait Engine {
         l: &Layers<'_>,
         parent: &str,
     ) -> Result<Measured, Box<dyn Error>>;
+
+    /// A small model on disk that only this engine detects.
+    #[cfg(test)]
+    fn sample(&self) -> PathBuf;
 }
 
-/// The one engine this process runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// llama.cpp.
-    Gguf,
-    /// The ExLlamaV3 fork.
-    Exl3,
-}
+/// Every engine.
+static ENGINES: &[&dyn Engine] = &[
+    // The default `mode`.
+    &gguf::GgufEngine,
+    &exl3::Exl3Engine,
+];
 
-/// One mode, all in one place.
+/// The one engine this process runs: an entry of [`ENGINES`].
 #[derive(Clone, Copy)]
-struct ModeRow {
-    mode: Mode,
-    /// The value of `mode`.
-    name: &'static str,
-    /// The kind of model it runs, for messages.
-    model: &'static str,
-    engine: &'static dyn Engine,
+pub struct Mode(&'static dyn Engine);
+
+/// Names are unique; the engines' addresses need not be.
+impl PartialEq for Mode {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.name() == other.0.name()
+    }
 }
 
 impl std::str::FromStr for Mode {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
-        Self::ALL
+        ENGINES
             .iter()
-            .find(|r| r.name == s)
-            .map(|r| r.mode)
+            .find(|e| e.name() == s)
+            .map(|e| Self(*e))
             .ok_or_else(|| {
-                let names = Self::ALL.map(|r| format!("{:?}", r.name));
+                let names: Vec<_> = ENGINES.iter().map(|e| format!("{:?}", e.name())).collect();
                 format!("expected {}", names.join(" or "))
             })
     }
@@ -160,56 +168,35 @@ impl std::str::FromStr for Mode {
 
 impl std::fmt::Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.row().name)
+        f.write_str(self.0.name())
+    }
+}
+
+impl std::fmt::Debug for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Mode({self})")
     }
 }
 
 impl Mode {
-    const ALL: [ModeRow; 2] = [
-        ModeRow {
-            mode: Self::Gguf,
-            name: "gguf",
-            model: "a GGUF model",
-            engine: &gguf::GgufEngine,
-        },
-        ModeRow {
-            mode: Self::Exl3,
-            name: "exl3",
-            model: "an EXL3 model",
-            engine: &exl3::Exl3Engine,
-        },
-    ];
-
-    /// A new mode needs an arm here, and an index past the end of the table
-    /// does not compile: so it needs a row too.
-    fn row(self) -> ModeRow {
-        match self {
-            Self::Gguf => Self::ALL[0],
-            Self::Exl3 => Self::ALL[1],
-        }
-    }
-
     /// The mode that runs the model at `path`; `None` when no engine knows it.
     pub fn of(path: &Path) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|r| r.engine.detects(path))
-            .map(|r| r.mode)
+        ENGINES.iter().find(|e| e.detects(path)).map(|e| Self(*e))
     }
 
     /// `mode` from the top level of `golem.toml`.
     pub fn resolve(layers: &Layers<'_>) -> Result<Self, ConfigError> {
-        layers.get(None, "mode", Self::Gguf)
+        layers.get(None, "mode", Self(ENGINES[0]))
     }
 
     /// The kind of model this mode runs, for messages.
     pub fn model(self) -> &'static str {
-        self.row().model
+        self.0.model()
     }
 
     /// The engine this mode runs.
     pub fn engine(self) -> &'static dyn Engine {
-        self.row().engine
+        self.0
     }
 }
 
@@ -256,7 +243,7 @@ pub fn prepare(
 
 /// Ends the process.
 pub fn exit(code: i32) -> ! {
-    if Mode::ALL.iter().any(|r| r.engine.skips_exit_handlers()) {
+    if ENGINES.iter().any(|e| e.skips_exit_handlers()) {
         crate::sys::exit_now(code)
     }
     std::process::exit(code)
@@ -294,8 +281,12 @@ pub fn skip(name: &str, path: &Path, mode: Mode) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn mode(name: &str) -> Mode {
+        name.parse().unwrap()
+    }
 
     fn folder(name: &str, quant: Option<&str>) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("golem-mode-{}-{name}", std::process::id()));
@@ -310,27 +301,23 @@ mod tests {
     fn a_folder_is_exl3_only_when_its_config_says_so() {
         let exl3 = folder("a", Some(r#"{"quant_method": "exl3", "bits": 2.56}"#));
         let awq = folder("b", Some(r#"{"quant_method": "awq"}"#));
-        assert_eq!(Mode::of(&exl3), Some(Mode::Exl3));
+        assert_eq!(Mode::of(&exl3), Some(mode("exl3")));
         assert_eq!(Mode::of(&awq), None);
         assert_eq!(Mode::of(&folder("c.gguf", None)), None);
         assert_eq!(Mode::of(Path::new("/nonexistent/m")), None);
-        assert_eq!(
-            Mode::of(&exl3.join("quantization_config.json")),
-            Some(Mode::Gguf),
-            "any file"
-        );
-        assert_eq!(wrong_kind(&exl3, Mode::Gguf), Some(Mode::Exl3));
+        assert_eq!(Mode::of(&exl3.join("quantization_config.json")), None);
+        assert_eq!(wrong_kind(&exl3, mode("gguf")), Some(mode("exl3")));
         let gguf = Path::new("/nonexistent/m.gguf");
-        assert_eq!(wrong_kind(gguf, Mode::Exl3), Some(Mode::Gguf));
-        assert_eq!(wrong_kind(&awq, Mode::Exl3), None, "refused, not skipped");
-        assert!(check_kind(gguf, Mode::Gguf).is_ok());
-        assert!(check_kind(&exl3, Mode::Exl3).is_ok());
+        assert_eq!(wrong_kind(gguf, mode("exl3")), Some(mode("gguf")));
+        assert_eq!(wrong_kind(&awq, mode("exl3")), None, "refused, not skipped");
+        assert!(check_kind(gguf, mode("gguf")).is_ok());
+        assert!(check_kind(&exl3, mode("exl3")).is_ok());
         assert_eq!(
-            check_kind(gguf, Mode::Exl3).unwrap_err(),
+            check_kind(gguf, mode("exl3")).unwrap_err(),
             "/nonexistent/m.gguf is a GGUF model, which exl3 mode cannot run; \
              set mode = \"gguf\" in golem.toml"
         );
-        let e = check_kind(&exl3, Mode::Gguf).unwrap_err();
+        let e = check_kind(&exl3, mode("gguf")).unwrap_err();
         assert!(
             e.ends_with(
                 " is an EXL3 model, which gguf mode cannot run; set mode = \"exl3\" in golem.toml"
@@ -401,35 +388,92 @@ mod tests {
 
     #[test]
     fn mode_defaults_to_gguf_and_rejects_other_values() {
-        let mode = |s: &str| {
+        let from = |s: &str| {
             Mode::resolve(&Layers {
                 file: toml::from_str(s).unwrap(),
                 ..Layers::none()
             })
         };
-        assert_eq!(mode("").unwrap(), Mode::Gguf);
-        assert_eq!(mode("mode = \"exl3\"").unwrap(), Mode::Exl3);
-        let e = mode("mode = \"both\"").unwrap_err().to_string();
-        assert!(e.ends_with("expected \"gguf\" or \"exl3\""), "{e}");
+        assert_eq!(from("").unwrap(), mode("gguf"));
+        assert_eq!(from("mode = \"exl3\"").unwrap(), mode("exl3"));
+        let e = from("mode = \"both\"").unwrap_err().to_string();
+        assert!(e.contains("expected \"gguf\" or \"exl3\""), "{e}");
     }
 
     #[test]
-    fn every_mode_is_parsed_from_its_name() {
-        for r in Mode::ALL {
-            assert_eq!(r.mode.row().name, r.name);
-            assert_eq!(r.mode.to_string().parse(), Ok(r.mode));
+    fn every_folder_here_is_a_registered_engine() {
+        let here = concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine");
+        let mut folders: Vec<_> = std::fs::read_dir(here)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        let mut names: Vec<_> = ENGINES.iter().map(|e| e.name()).collect();
+        folders.sort();
+        names.sort_unstable();
+        assert_eq!(folders, names, "folders of src/engine and names in ENGINES");
+    }
+
+    #[test]
+    fn every_engine_answers_to_its_name_and_its_model() {
+        let mut texts = std::collections::HashSet::new();
+        for e in ENGINES {
+            let name = e.name();
+            assert_eq!(mode(name).engine().name(), name);
+            assert!(texts.insert(e.model()), "{name}: {} twice", e.model());
+            assert!(!e.model().is_empty(), "{name}");
+
+            let sample = e.sample();
+            let found: Vec<_> = ENGINES
+                .iter()
+                .filter(|e| e.detects(&sample))
+                .map(|e| e.name())
+                .collect();
+            assert_eq!(found, [name], "who detects {}", sample.display());
+            assert_eq!(Mode::of(&sample), Some(mode(name)));
+
+            let files = e.weight_files(&sample).unwrap();
+            assert!(!files.is_empty(), "{name}: no weight files");
+            assert!(files.iter().all(|f| f.is_file()), "{name}: {files:?}");
+            assert_eq!(files, e.weight_files(&sample).unwrap(), "{name}: order");
+        }
+    }
+
+    #[test]
+    fn no_engine_detects_what_is_not_a_model() {
+        let text = folder("foreign", None).join("text");
+        std::fs::write(&text, "not a model").unwrap();
+        let empty = text.with_file_name("empty");
+        std::fs::write(&empty, "").unwrap();
+        for path in [
+            Path::new("/nonexistent/m"),
+            &folder("no-model", None),
+            &text,
+            &empty,
+        ] {
+            assert_eq!(Mode::of(path), None, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn every_engine_has_a_pin_of_its_own() {
+        let mut pins = std::collections::HashSet::new();
+        for e in ENGINES {
+            assert!(!e.pin().trim().is_empty(), "{}: empty pin", e.name());
+            assert!(pins.insert(e.pin()), "{}: another engine's pin", e.name());
         }
     }
 
     #[test]
     fn the_warning_names_the_model_its_kind_and_the_mode() {
         assert_eq!(
-            warning("glm-gguf", "a GGUF model", Mode::Exl3),
+            warning("glm-gguf", "a GGUF model", mode("exl3")),
             "skipping model \"glm-gguf\": it is a GGUF model and Golem runs in exl3 mode \
              (wrong mode)"
         );
         assert_eq!(
-            warning("glm-exl3", "an EXL3 model", Mode::Gguf),
+            warning("glm-exl3", "an EXL3 model", mode("gguf")),
             "skipping model \"glm-exl3\": it is an EXL3 model and Golem runs in gguf mode \
              (wrong mode)"
         );

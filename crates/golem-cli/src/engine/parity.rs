@@ -2,13 +2,15 @@
 //! for every engine.
 
 use std::error::Error;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use golem_engine::ParityStep;
 use golem_engine::atomic::write_atomic;
+use golem_store::digest::{CHUNK_BYTES, read_uncached};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::sys::Interrupted;
 
 /// One recorded turn and where it ran.
 pub(super) struct Dump<'a> {
@@ -23,9 +25,13 @@ pub(super) struct Dump<'a> {
 
 /// Writes `dump` atomically. Call it after the turn: the engine has then
 /// proven that the model loads, and multi-GiB hashing is worth skipping on
-/// failed runs.
-pub(super) fn write_dump(path: &Path, dump: &Dump<'_>) -> Result<(), Box<dyn Error>> {
-    let (model_sha256, model_bytes) = model_identity(dump.model)?;
+/// failed runs. An error of `go_on` ends the hash.
+pub(super) fn write_dump(
+    path: &Path,
+    dump: &Dump<'_>,
+    go_on: impl Fn() -> Result<(), Interrupted>,
+) -> Result<(), Box<dyn Error>> {
+    let (model_sha256, model_bytes) = model_identity(dump.model, go_on)?;
     let header = ParityDumpHeader {
         format: "golem-parity-dump",
         version: 1,
@@ -79,27 +85,22 @@ fn render_parity_dump(header: &ParityDumpHeader<'_>, steps: &[ParityStep]) -> St
     out
 }
 
-/// Chunk size for streaming the model file through sha256 (models are
-/// multi-GiB; never hold one in memory).
-const HASH_CHUNK_BYTES: usize = 1024 * 1024;
-
 /// Streams `files`, one after the other, through sha256 in chunks; returns
 /// the lowercase hex digest and byte size of the whole — the only model
-/// identity a dump carries (path-scrub policy).
-fn model_identity(files: &[PathBuf]) -> std::io::Result<(String, u64)> {
+/// identity a dump carries (path-scrub policy). `go_on` is asked per chunk.
+fn model_identity(
+    files: &[PathBuf],
+    go_on: impl Fn() -> Result<(), Interrupted>,
+) -> Result<(String, u64), Box<dyn Error>> {
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
     let mut total: u64 = 0;
     for path in files {
-        let mut file = std::fs::File::open(path)?;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            total += n as u64;
-        }
+        read_uncached(path, CHUNK_BYTES, |bytes| {
+            go_on()?;
+            hasher.update(bytes);
+            total += bytes.len() as u64;
+            Ok::<_, Box<dyn Error>>(())
+        })?;
     }
     let hex: String = hasher
         .finalize()
@@ -116,9 +117,8 @@ mod tests {
 
     /// Known digest of `b"hello parity\n"` (computed with python3 hashlib).
     const SHA_SMALL: &str = "aec52f3eb3180f83512a00206ccd475a49683fc37607961437ae5cdf9f0dd985";
-    /// Known digest of 2.5 MiB (2621440 bytes) of 0xA5 — crosses the 1 MiB
-    /// chunk boundary twice, pinning the streamed-read behavior.
-    const SHA_CHUNKED: &str = "15012bb905af98147b23c43561f60131e7d820a874008fc5454ca85df7d7a067";
+    /// Known digest of 20 MiB of 0xA5, more than two chunks.
+    const SHA_CHUNKED: &str = "48fc266420b74bdcbc8ed7ebecc40b2bec65442cf99649cb9a643f5099386b4e";
 
     fn test_header<'a>(
         sha: &'a str,
@@ -256,7 +256,7 @@ mod tests {
         let model = dir.join("secret-model-name.gguf");
         std::fs::write(&model, b"weights").unwrap();
 
-        let (sha, bytes) = model_identity(&[model]).unwrap();
+        let (sha, bytes) = model_identity(&[model], || Ok(())).unwrap();
         let body = render_parity_dump(&test_header(&sha, bytes, "cpu", false), &test_steps());
         assert!(!body.contains("secret-model-name"));
         assert!(!body.contains(".gguf"));
@@ -272,14 +272,63 @@ mod tests {
         let dir = scratch_dir("small");
         let model = dir.join("model.bin");
         std::fs::write(&model, b"hello parity\n").unwrap();
-        let (sha, bytes) = model_identity(&[model]).unwrap();
+        let (sha, bytes) = model_identity(&[model], || Ok(())).unwrap();
         assert_eq!(sha, SHA_SMALL);
         assert_eq!(bytes, 13);
         let parts = [dir.join("1.safetensors"), dir.join("2.safetensors")];
         std::fs::write(&parts[0], b"hello ").unwrap();
         std::fs::write(&parts[1], b"parity\n").unwrap();
-        let whole = model_identity(&parts).unwrap();
+        let whole = model_identity(&parts, || Ok(())).unwrap();
         assert_eq!(whole, (SHA_SMALL.to_owned(), 13), "several files as one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_hash_leaves_no_weights_in_the_page_cache() {
+        // Not in the temporary folder, whose files live in the page cache.
+        let dir = Path::new("/var/tmp").join(format!("golem-uncached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.bin");
+        std::fs::write(&model, vec![1; CHUNK_BYTES * 2 + 4096]).unwrap();
+        // The kernel keeps a page that is not on the disk yet.
+        std::fs::File::open(&model).unwrap().sync_all().unwrap();
+        let cached = || -> u64 {
+            let out = std::process::Command::new("fincore")
+                .args(["--bytes", "--noheadings", "--output", "RES"])
+                .arg(&model)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let before = cached();
+        model_identity(std::slice::from_ref(&model), || Ok(())).unwrap();
+        let after = cached();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(before > 0, "nothing was cached to begin with");
+        assert_eq!(after, 0);
+    }
+
+    #[test]
+    fn an_interrupted_hash_stops_within_a_chunk() {
+        let dir = scratch_dir("interrupted");
+        let model = dir.join("model.bin");
+        std::fs::write(&model, vec![0; CHUNK_BYTES * 3]).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let e = model_identity(&[model], || {
+            asked.set(asked.get() + 1);
+            if asked.get() < 2 {
+                Ok(())
+            } else {
+                Err(Interrupted(15))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(e.downcast::<Interrupted>().unwrap().0, 15);
+        assert_eq!(asked.get(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -287,10 +336,11 @@ mod tests {
     fn model_identity_streams_beyond_one_chunk() {
         let dir = scratch_dir("chunked");
         let model = dir.join("model.bin");
-        std::fs::write(&model, vec![0xA5u8; 2 * 1024 * 1024 + 512 * 1024]).unwrap();
-        let (sha, bytes) = model_identity(&[model]).unwrap();
+        std::fs::write(&model, vec![0xA5u8; 20 << 20]).unwrap();
+        let (sha, bytes) = model_identity(&[model], || Ok(())).unwrap();
         assert_eq!(sha, SHA_CHUNKED);
-        assert_eq!(bytes, 2_621_440);
+        assert_eq!(bytes, 20 << 20);
+        assert!(bytes > 2 * CHUNK_BYTES as u64);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

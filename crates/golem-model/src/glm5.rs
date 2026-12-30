@@ -42,4 +42,40 @@ impl Model for Glm5 {
         let rs_len = hybrid::kda_state(h, &heads_kv)?;
         hybrid::terms(h, &heads_kv, lengths, &indexer, rs_len)
     }
+
+    #[cfg(test)]
+    fn sample(&self) -> crate::Sample {
+        use golem_gguf::KvVal::{Int, IntArr};
+        // 45 layers, every 4th an MLA layer, the others KDA.
+        let heads = (0..45).map(|i| u64::from(i % 4 == 3)).collect();
+        let extra = &[
+            ("attention.head_count", Int(64)),
+            ("attention.head_count_kv", IntArr(heads)),
+            ("attention.key_length", Int(512)),
+            ("attention.key_length_mla", Int(192)),
+            ("attention.indexer.key_length", Int(128)),
+            ("attention.indexer.kpool", Int(4)),
+            ("attention.indexer.top_k", Int(2048)),
+            ("kda.head_dim", Int(128)),
+            ("ssm.conv_kernel", Int(4)),
+        ];
+        let f16 = StateTerms {
+            kv_per_token: 19_712,
+            rs_bytes: 152_633_344,
+            sparse_attn_layers: 11,
+            dense_below_ctx: 2_052,
+        };
+        crate::Sample {
+            kvs: crate::tests::kvs("glm5next", extra),
+            n_layer: 45,
+            f16,
+            quantized: (
+                crate::KvCacheType::Q8_0,
+                StateTerms {
+                    kv_per_token: 14_432,
+                    ..f16
+                },
+            ),
+        }
+    }
 }

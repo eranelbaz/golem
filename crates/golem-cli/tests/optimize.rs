@@ -19,7 +19,12 @@ use profile::{
 /// As the binary computes a GGUF model's.
 fn fingerprint(model: &std::path::Path) -> String {
     let weights = golem_gguf::shards(model).unwrap();
-    profile::fingerprint(&weights, "").unwrap().0
+    profile::fingerprint(&weights, &pin()).unwrap().0
+}
+
+fn pin() -> String {
+    let sha = profile::content_sha(include_str!("../../../vendor/VENDOR_SHA"));
+    format!("pin={sha}")
 }
 
 fn m(tok_s: f64) -> Metrics {
@@ -500,7 +505,7 @@ fn profile_path_is_per_cache_types() {
 #[test]
 fn fingerprint_changes_with_any_component() {
     let model = common::tiny_moe_path();
-    let real = profile::probe(std::slice::from_ref(&model), "").unwrap();
+    let real = profile::probe(std::slice::from_ref(&model), &pin()).unwrap();
     assert_eq!(
         fingerprint(&model),
         fingerprint_of(&real).unwrap().0,
