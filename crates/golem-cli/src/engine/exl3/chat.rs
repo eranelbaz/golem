@@ -232,15 +232,16 @@ pub(super) mod tests {
     pub fn scripted(script: Script) -> (Chat, JoinHandle<Vec<serde_json::Value>>) {
         use serde_json::json;
         use std::io::BufRead;
-        let test = std::thread::current().id();
-        let d = std::env::temp_dir().join(format!("golem-chat-{}-{test:?}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().to_owned();
         std::fs::write(d.join("config.json"), r#"{"model_type": "glm5_next"}"#).unwrap();
         let (ours, theirs) = UnixStream::pair().unwrap();
         let t = std::thread::spawn(move || {
             let say = |v: serde_json::Value| writeln!(&theirs, "{v}").unwrap();
             say(json!({"event": "ready"}));
             let mut asked = Vec::new();
+            // Removed once the worker is gone.
+            let _folder = tmp;
             for line in std::io::BufReader::new(theirs.try_clone().unwrap()).lines() {
                 let m: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
                 if m["op"] == "generate" {

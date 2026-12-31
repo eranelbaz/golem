@@ -732,8 +732,6 @@ struct llama_model {
 
     llama_hadamard hdmd;
 
-    llama_weight_aux_map waux;
-
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 

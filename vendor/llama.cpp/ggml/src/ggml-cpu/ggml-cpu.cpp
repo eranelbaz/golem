@@ -6,8 +6,6 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 #include "golem-cpu-expert.h"
-#include "golem-hooks.h"
-#include "ops.h"
 
 #include <cctype>
 #include <string>
@@ -432,17 +430,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
-    // EXL3 weights have no row API (to_float, vec_dot): only MUL_MAT_HAD reads them
-    if (op->op == GGML_OP_MUL_MAT_HAD) {
-        return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_exl3(src0->type)) && src1->type == GGML_TYPE_F32 &&
-            (src0->buffer == nullptr || !ggml_backend_cpu_is_extra_buffer_type(src0->buffer->buft));
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && ggml_is_exl3(op->src[i]->type)) {
-            return false;
-        }
-    }
-
     // MXFP8 is a gather-only type: GET_ROWS reads it, nothing else does (and nothing writes it)
     if (op->type == GGML_TYPE_MXFP8) {
         return false;
@@ -699,10 +686,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "golem_cpu_expert_iface") == 0) {
         return const_cast<golem_cpu_expert_iface *>(golem_cpu_expert_get_iface());
-    }
-    if (strcmp(name, "golem_had_error_iface") == 0) {
-        static golem_had_error_iface iface = { ggml_cpu_mul_mat_had_take_error };
-        return &iface;
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;

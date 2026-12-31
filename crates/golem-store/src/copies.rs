@@ -126,8 +126,8 @@ mod tests {
 
     #[test]
     fn copies_must_hold_the_same_bytes_on_the_named_disk() {
-        let r = std::env::temp_dir().join(format!("golem-copies-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&r);
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path().to_owned();
         let a = copy(&r, "ssd1", &[1; 8192]);
         let same = copy(&r, "ssd2", &[1; 8192]);
         check_copies(&[a.clone(), same.clone()], &files).unwrap();

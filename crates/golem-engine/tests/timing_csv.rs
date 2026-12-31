@@ -169,11 +169,10 @@ fn compute_is_wall_minus_p3_h2d_policy_not_disk_worker() {
 fn turn_csv_ends_with_prefill_trailer() {
     use golem_engine::config::EngineConfig;
     use golem_engine::session::{ChatTurn, Session};
+    let dir = tempfile::tempdir().unwrap();
     let cfg = EngineConfig {
         n_predict: 4,
-        timing_csv: Some(
-            std::env::temp_dir().join(format!("golem-unused-pf-{}.csv", std::process::id())),
-        ),
+        timing_csv: Some(dir.path().join("unused.csv")),
         ..common::tiny_moe_config()
     };
     let mut s = Session::new(&cfg).unwrap();
@@ -204,6 +203,7 @@ fn turn_csv_ends_with_prefill_trailer() {
 fn h2d_columns_measured_only_with_async_h2d() {
     use golem_engine::config::EngineConfig;
     use golem_engine::session::{ChatTurn, Session};
+    let dir = tempfile::tempdir().unwrap();
     let rows = |async_h2d: bool| {
         let off = common::offload::offload_config();
         let cfg = EngineConfig {
@@ -211,9 +211,7 @@ fn h2d_columns_measured_only_with_async_h2d() {
             device_cache_experts: 4,
             n_predict: 4,
             async_h2d,
-            timing_csv: Some(
-                std::env::temp_dir().join(format!("golem-unused-{}.csv", std::process::id())),
-            ),
+            timing_csv: Some(dir.path().join("unused.csv")),
             ..off
         };
         let mut s = Session::new(&cfg).unwrap();
@@ -261,7 +259,8 @@ fn policy_and_ids_readback_columns_measured_with_hooks() {
     use golem_engine::session::{ChatTurn, Session};
     use xtask::tiny_moe::dims;
     let off = common::offload::offload_config();
-    let csv_path = std::env::temp_dir().join(format!("golem-unused-p-{}.csv", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("unused.csv");
     let cfg = EngineConfig {
         ram_experts_gib: 1,
         device_cache_experts: 4,

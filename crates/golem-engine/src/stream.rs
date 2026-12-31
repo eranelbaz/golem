@@ -1201,8 +1201,8 @@ mod tests {
         // F32 rows of 1024 elems = 4096 B per expert.
         let stride = DIRECT_ALIGN;
         let byte = |k: usize, e: u64, i: u64| (k as u64 * 64 + e * 8 + i % 7) as u8;
-        let dir = std::env::temp_dir().join(format!("golem-stream-store-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let file = "m.gguf";
         let kvs = vec![
             GgufKv {
@@ -1416,24 +1416,15 @@ mod tests {
             (1, "ffn_down_exps", 14, 210),
         ];
         let byte = |k: usize, e: u64, i: u64| (k as u64 * 89 + e * 13 + i % 251) as u8;
-        let tag = format!("golem-stream-2drv-{}", std::process::id());
-        let dirs = [
-            std::env::temp_dir().join(&tag),
-            std::path::Path::new("/dev/shm").join(&tag),
-        ];
-        struct RmDirs<'a>(&'a [std::path::PathBuf]);
-        impl Drop for RmDirs<'_> {
-            fn drop(&mut self) {
-                for d in self.0 {
-                    let _ = std::fs::remove_dir_all(d);
-                }
-            }
-        }
-        let _cleanup = RmDirs(&dirs);
         assert!(
             std::path::Path::new("/dev/shm").is_dir(),
             "precondition: /dev/shm hosts the second replica"
         );
+        let folders = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir_in("/dev/shm").unwrap(),
+        ];
+        let dirs = [0, 1].map(|i| folders[i].path().to_owned());
         let names = ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"];
         let mut lens = [0u64; 2];
         for shard in 0..2 {

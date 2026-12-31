@@ -625,8 +625,8 @@ mod tests {
 
     #[test]
     fn from_env_reads_default_dir_file_and_errors_on_bad_toml() {
-        let tmp = std::env::temp_dir().join(format!("golem-cfg-{}-from-env", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let folder = tempfile::tempdir().unwrap();
+        let tmp = folder.path();
         let dir = tmp.join(".config/golem");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("golem.toml"), "model = \"/m.gguf\"\nctx = 512").unwrap();
@@ -646,7 +646,6 @@ mod tests {
         std::fs::write(dir.join("golem.toml"), "read_paths.a = \"/a\"").unwrap();
         let e = Layers::from_env(&env).err().unwrap().to_string();
         assert!(e.contains("read_paths"), "{e}");
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

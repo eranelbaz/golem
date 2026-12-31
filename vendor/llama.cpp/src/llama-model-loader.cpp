@@ -956,7 +956,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
         case GGML_OP_MUL_MAT:
             {
                 ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], 512, w->ne[2], w->ne[3]);
-                op_tensor = ggml_is_exl3(w->type) ? llama_weight_aux_test_op(ctx, w, 0) : ggml_mul_mat(ctx, w, b);
+                op_tensor = ggml_mul_mat(ctx, w, b);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
@@ -965,7 +965,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 GGML_ASSERT(n_ids_used > 0);
                 ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
                 ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
-                op_tensor = ggml_is_exl3(w->type) ? llama_weight_aux_test_op(ctx, w, n_ids_used) : ggml_mul_mat_id(ctx, w, b, ids);
+                op_tensor = ggml_mul_mat_id(ctx, w, b, ids);
             } break;
         case GGML_OP_ADD:
             {
@@ -1154,9 +1154,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return it->second.get();
     };
 
-    // rot: name of a rotation of the EXL3 weight t_meta. It goes where the op of the weight runs, not where the weight is
-    // stored: overrides match its own name, and it is never lazy
-    auto buft_for_tensor = [&](ggml_tensor * t_meta, const char * rot = nullptr) -> ggml_backend_buffer_type_t {
+    auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
                 return nullptr;
@@ -1186,7 +1184,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
             size_data -= nbytes;
             n_created++;
-            skip_weight_aux(t_meta);
 
             return nullptr;
         }
@@ -1214,7 +1211,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        if (is_lazy && !rot) {
+        if (is_lazy) {
             return lazy_read::buft();
         }
 
@@ -1239,7 +1236,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // check overrides
         if (tensor_buft_overrides) {
-            std::string tensor_name = rot ? rot : tn.str();
+            std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
@@ -1288,15 +1285,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
-        }
-
-        // host rotations would be copied to the device for every token
-        if (rot && t_meta->ne[2] > 1 && ggml_backend_buft_is_host(buft) &&
-                std::any_of(buft_list->begin(), buft_list->end(), [](const auto & e) {
-                    // the CPU's own extra types (AMX, repack) are not marked host either
-                    return ggml_backend_dev_type(e.first) != GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(e.second);
-                })) {
-            throw std::runtime_error(format("EXL3 rotation '%s' must be in device memory", rot));
         }
 
         if (buft != buft_list->front().second) {
@@ -1362,8 +1350,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    check_weight_aux(cur);
-
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
@@ -1411,65 +1397,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         n_created++;
     }
 
-    if (ggml_is_exl3(tensor->type)) {
-        is_lazy = false; // the rotations are loaded, also those of a lazy weight
-        llama_weight_aux & aux = waux[tensor];
-        for (const auto & [suffix, dst] : { std::pair{ "rot_in", &aux.rot_in }, std::pair{ "rot_out", &aux.rot_out } }) {
-            const std::string rname = weight_aux_name(&t_meta, suffix);
-            *dst = ggml_dup_tensor(ctx_for_buft(buft_for_tensor(&t_meta, rname.c_str())), get_tensor_meta(rname.c_str()));
-            ggml_set_name(*dst, rname.c_str());
-            n_created++;
-        }
-    }
-
     return tensor;
-}
-
-std::string llama_model_loader::weight_aux_name(const ggml_tensor * w, const char * suffix) {
-    const std::string name = ggml_get_name(w);
-    return name.substr(0, name.rfind('.') + 1) + suffix;
-}
-
-void llama_model_loader::check_weight_aux(const ggml_tensor * w) const {
-    if (!ggml_is_exl3(w->type)) {
-        return;
-    }
-    const char * name = ggml_get_name(w);
-    if (get_arch() != LLM_ARCH_GLM5_NEXT) { // other graphs use ggml_mul_mat, which aborts on EXL3 weights
-        throw std::runtime_error(format("EXL3 tensor '%s' in a model of architecture '%s', only glm5-next supports them",
-                name, arch_name.c_str()));
-    }
-    if (w->ne[0] % 128 != 0 || w->ne[1] % 128 != 0 || w->ne[3] != 1) {
-        throw std::runtime_error(format("EXL3 tensor '%s' has shape %s, the first two dims must be multiples of 128",
-                name, llama_format_tensor_shape(w).c_str()));
-    }
-    const int64_t kid = gguf_find_key(metadata, "quantize.exl3.codebook");
-    if (kid < 0 || gguf_get_kv_type(metadata, kid) != GGUF_TYPE_STRING || strcmp(gguf_get_val_str(metadata, kid), "mul1") != 0) {
-        throw std::runtime_error(format("EXL3 tensor '%s' needs quantize.exl3.codebook = mul1", name));
-    }
-    for (const auto & [suffix, len] : { std::pair{ "rot_in", w->ne[0] }, std::pair{ "rot_out", w->ne[1] } }) {
-        const std::string rname = weight_aux_name(w, suffix);
-        const ggml_tensor * r = get_tensor_meta(rname.c_str());
-        if (r == nullptr) {
-            throw std::runtime_error(format("EXL3 weight '%s' needs tensor '%s', which is not in the model", name, rname.c_str()));
-        }
-        if (r->type != GGML_TYPE_F16 || r->ne[0] != len || r->ne[1] != w->ne[2] || r->ne[2] != 1 || r->ne[3] != 1) {
-            throw std::runtime_error(format("EXL3 tensor '%s' is %s %s, expected f16 %s", rname.c_str(), ggml_type_name(r->type),
-                    llama_format_tensor_shape(r).c_str(), llama_format_tensor_shape(std::vector<int64_t>{ len, w->ne[2] }).c_str()));
-        }
-    }
-}
-
-void llama_model_loader::skip_weight_aux(const ggml_tensor * w) {
-    if (!ggml_is_exl3(w->type)) {
-        return;
-    }
-    for (const char * suffix : { "rot_in", "rot_out" }) {
-        if (const ggml_tensor * r = get_tensor_meta(weight_aux_name(w, suffix).c_str())) {
-            size_data -= ggml_nbytes(r);
-            n_created++;
-        }
-    }
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {

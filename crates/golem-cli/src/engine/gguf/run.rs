@@ -77,6 +77,10 @@ pub(super) fn run(
         Some(path) => Some(std::fs::File::create(path)?),
         None => None,
     };
+    // The timing recorder holds `n_predict` rows; a document can fill the context.
+    if args.nll_tokens.is_some() {
+        config.n_predict = config.n_ctx;
+    }
     let mut session = Session::new(&config)?;
     guard.update(|i| i.health = "healthy".into());
     if let Some(k) = session.device_cache_experts() {
@@ -103,6 +107,7 @@ pub(super) fn run(
         let scored = score_documents(
             &mut sch,
             model,
+            &golem_plan::kv_cache_types(config.cache_type_k, config.cache_type_v),
             (input, out),
             &shutdown,
             &mut timing_out,

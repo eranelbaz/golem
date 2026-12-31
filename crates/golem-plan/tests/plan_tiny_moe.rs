@@ -69,20 +69,6 @@ fn tiny_hybrid_facts() {
     assert_eq!(m.rs_bytes, recr * (conv + state) * 4);
 }
 
-#[test]
-fn tiny_exl3_facts() {
-    use xtask::tiny_hybrid::dims;
-    let m = ModelFacts::from_gguf(&xtask::tiny_exl3::cached_fixture()).unwrap();
-    assert_eq!(m.exl3_k_max, dims::N_EMBD);
-    // 2.5 bits; the rotations are resident, not expert bytes.
-    let plane = u64::from(dims::N_EMBD * dims::N_FF_EXP) * 5 / 16;
-    assert_eq!(m.max_plane_stride, plane);
-    assert_eq!(
-        m.expert_bytes_total,
-        u64::from(m.expert_layers * dims::N_EXPERT) * 3 * plane
-    );
-}
-
 /// Real target: 30 GDN layers × (3 × (4096 + 2 × 16 × 128) + 128 × 4096) × 4 B
 /// = 65,863,680 B; 10 attention layers.
 #[test]

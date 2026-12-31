@@ -163,6 +163,9 @@ pub(super) fn engine_config(
         .into());
     }
     c.parallel = parallel;
+    c.vram_reserve_bytes.get_or_insert_with(|| {
+        golem_plan::default_vram_reserve(super::card_bytes().unwrap_or(24 << 30))
+    });
     if c.manifest_path.is_none() {
         c.manifest_path = Some(path.join("manifest.json")).filter(|m| m.is_file());
     }
@@ -253,9 +256,20 @@ mod tests {
         <P as clap::Parser>::parse_from(args).a
     }
 
+    /// Layers whose folders are removed with them.
+    struct Home(Layers<'static>, #[allow(dead_code)] tempfile::TempDir);
+
+    impl std::ops::Deref for Home {
+        type Target = Layers<'static>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
     /// Two EXL3 folders, `a` and `b`, and `golem.toml` text naming them `{0}`.
-    fn layers(test: &str, toml: &str) -> Layers<'static> {
-        let d = std::env::temp_dir().join(format!("golem-exl3-{}-{test}", std::process::id()));
+    fn layers(test: &str, toml: &str) -> Home {
+        let tmp = tempfile::Builder::new().prefix(test).tempdir().unwrap();
+        let d = tmp.path();
         for n in ["a", "b"] {
             std::fs::create_dir_all(d.join(n)).unwrap();
             std::fs::write(
@@ -264,10 +278,11 @@ mod tests {
             )
             .unwrap();
         }
-        Layers {
+        let layers = Layers {
             file: toml::from_str(&toml.replace("{0}", d.to_str().unwrap())).unwrap(),
             ..Layers::none()
-        }
+        };
+        Home(layers, tmp)
     }
 
     #[test]

@@ -194,7 +194,7 @@ mod tests {
     use crate::replica::ReplicaHealth;
     use crate::stripe::CHUNK;
     use std::io::ErrorKind;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SHARD_BYTES: usize = 8192;
@@ -209,10 +209,10 @@ mod tests {
     }
 
     /// Builds manifest + fixture files over `n` replica dirs, each with the
-    /// same deterministic pattern. `tag` MUST be unique per test (nextest
-    /// runs parallel processes over shared /tmp).
-    fn fixture(n: usize, tag: &str) -> (PathBuf, ModelManifest) {
-        let root = std::env::temp_dir().join(format!("golem-store-engine-{tag}"));
+    /// same deterministic pattern.
+    fn fixture(n: usize, tag: &str) -> (tempfile::TempDir, ModelManifest) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(n);
         for r in 0..n {
             let dir = root.join(format!("r{r}"));
@@ -231,7 +231,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        (root, manifest)
+        (tmp, manifest)
     }
 
     /// XOR `range` bytes of `replica_dir`'s shard file with 0xff in place
@@ -458,7 +458,7 @@ mod tests {
         // digest, the read errors with Crc, and every replica that served a
         // chunk is degraded (the plane CRC cannot attribute one replica).
         let (root, manifest) = fixture(2, "rot-one");
-        flip(&root.join("r0"), 100..108);
+        flip(&root.path().join("r0"), 100..108);
         let reg = ReplicaRegistry::open(&manifest).unwrap();
         let sources = TestSources {
             reg,
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn t5_end_to_end_manifest_to_engine_with_real_file_rot() {
         let (root, manifest) = fixture(4, "t5e2e");
-        let manifest_path = root.join("manifest.json");
+        let manifest_path = root.path().join("manifest.json");
         std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
         let loaded = crate::manifest::load_manifest(&manifest_path).unwrap();
         let reg = ReplicaRegistry::open(&loaded).unwrap();
@@ -507,7 +507,7 @@ mod tests {
         // Rot on one replica: plane CRC mismatches → Err(Crc), the serving
         // replica (first healthy = r0) is degraded — silent corruption is
         // impossible.
-        flip(&root.join("r0"), 100..103);
+        flip(&root.path().join("r0"), 100..103);
         match engine.read_page(&reg, &req, &mut buf) {
             Err(StoreError::Crc { shard }) => assert_eq!(shard, SHARD_FILE),
             other => panic!("expected Crc, got {other:?}"),

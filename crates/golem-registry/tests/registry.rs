@@ -1,6 +1,5 @@
 //! Registry: reaping, O5 admission, flock atomicity.
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use golem_registry::{Instance, Registry, admit};
 
@@ -66,18 +65,21 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn tempfile_dir() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir()
-        .join(format!(
-            "golem-reg-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ))
-        .join("instances");
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// `instances` in a temp folder, removed with it.
+struct Instances(PathBuf, #[allow(dead_code)] tempfile::TempDir);
+
+impl std::ops::Deref for Instances {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+fn tempfile_dir() -> Instances {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("instances");
+    std::fs::create_dir(&d).unwrap();
+    Instances(d, tmp)
 }
 
 fn machine() -> golem_plan::Machine {
@@ -243,7 +245,8 @@ fn live_owner_with_old_heartbeat_and_dead_socket_is_kept() {
 #[test]
 fn registry_dirs_and_entries_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let base = tempfile_dir().parent().unwrap().join("fresh");
+    let tmp = tempfile_dir();
+    let base = tmp.parent().unwrap().join("fresh");
     let d = base.join("instances");
     let r = Registry::at(d.clone(), base.join("lock/admit.lock"));
     let _g = r.register(&inst("p", std::process::id(), now())).unwrap();

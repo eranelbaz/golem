@@ -28,6 +28,7 @@ test-support = []
 golem-placement = { path = ".", features = ["test-support"] }
 xtask = { path = "../../xtask" }
 crc32c = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

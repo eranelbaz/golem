@@ -9,8 +9,8 @@ use common::temp_dir;
 
 #[test]
 fn gen_tiny_moe_writes_deterministic_file() {
-    let _cleanup = temp_dir("m12");
-    let dir = _cleanup.0.clone();
+    let tmp = temp_dir("m12");
+    let dir = tmp.path();
     let out = dir.join("tiny-moe.gguf");
     let st = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["gen-tiny-moe", "--out", out.to_str().unwrap()])
@@ -48,7 +48,7 @@ fn unknown_command_still_exits_2() {
 #[test]
 fn parity_scaffold_reports_arch_and_json() {
     let gguf = common::temp_dir("parity-model");
-    let model = gguf.0.join("m.gguf");
+    let model = gguf.path().join("m.gguf");
     let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["gen-tiny-moe", "--out"])
         .arg(&model)
@@ -72,7 +72,7 @@ fn parity_scaffold_reports_arch_and_json() {
 #[test]
 fn parity_rejects_bad_model_with_exit_2() {
     let dir = common::temp_dir("parity-bad");
-    let model = dir.0.join("bad.gguf");
+    let model = dir.path().join("bad.gguf");
     std::fs::write(&model, b"NOPE").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["parity", "--model"])

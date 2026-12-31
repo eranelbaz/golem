@@ -91,14 +91,13 @@ fn off_ignores_predictions() {
 
 #[test]
 fn routing_trace_logs_predictions_as_pr_rows_verbatim() {
-    let dir = std::env::temp_dir().join(format!("golem-pr-trace-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let h = p3_glue::enable(&EngineConfig {
         model_path: tiny_moe_path(),
         ram_experts_gib: 1,
         device_cache_experts: 4,
         prefetch: PrefetchMode::Protect,
-        routing_trace: Some(dir.join("t.tsv")),
+        routing_trace: Some(dir.path().join("t.tsv")),
         ..EngineConfig::default()
     })
     .expect("pooled enable with trace");
@@ -116,5 +115,4 @@ fn routing_trace_logs_predictions_as_pr_rows_verbatim() {
             format!("0\tdc\t{}\t2:-:-,5:-:-", xt::BLK)
         ]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

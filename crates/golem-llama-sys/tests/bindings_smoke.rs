@@ -50,8 +50,8 @@ fn hook_abi_types_generated() {
     // constant the bindings came from matches the compiled substrate.
     // ABI v9 adds the abandoned-D2H hook (parked evictions whose plane
     // copies were not all issued must be reported, not committed).
-    assert_eq!(raw::GOLEM_HOOKS_ABI_VERSION, 25);
-    assert_eq!(golem_llama_sys::hooks_abi_version(), 25);
+    assert_eq!(raw::GOLEM_HOOKS_ABI_VERSION, 24);
+    assert_eq!(golem_llama_sys::hooks_abi_version(), 24);
     // v20: device-side landed wait; a NULL ctx is refused / reports off.
     // SAFETY: NULL ctx is the documented refusal path of each entry point.
     unsafe {
@@ -141,10 +141,6 @@ fn hook_abi_types_generated() {
         (
             "llama_golem_context_detach",
             raw::llama_golem_context_detach as *const (),
-        ),
-        (
-            "llama_golem_take_compute_error",
-            raw::llama_golem_take_compute_error as *const (),
         ),
     ];
     for (name, f) in fns {

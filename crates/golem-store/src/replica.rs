@@ -471,8 +471,8 @@ mod tests {
 
     #[test]
     fn probe_opens_direct_or_falls_back_and_reads_correctly() {
-        let dir = std::env::temp_dir().join("golem-store-replica-test");
-        let manifest = small_manifest(&dir.join("probe"), "probe", 8192);
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = small_manifest(&tmp.path().join("probe"), "probe", 8192);
         let reg = ReplicaRegistry::open(&manifest).unwrap();
         let slot = &*reg.shards()[0].replicas[0];
         // Exactly one of {direct probe ok, direct None} holds.
@@ -580,10 +580,8 @@ mod tests {
 
     #[test]
     fn covering_read_past_eof_zero_fills_the_tail() {
-        let dir = std::env::temp_dir()
-            .join("golem-store-replica-test")
-            .join("eof-tail");
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let body: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8 + 1).collect();
         std::fs::write(dir.join("a.gguf"), &body).unwrap();
         let manifest = crate::manifest::ModelManifest {
@@ -617,9 +615,9 @@ mod tests {
 
     /// A sysfs tree: `devices` are dirs under `devices/`, the dirs without a
     /// parent device among them also listed under `block/`.
-    fn fake_sysfs(tag: &str) -> PathBuf {
-        let sys = std::env::temp_dir().join(format!("golem-sysfs-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sys);
+    fn fake_sysfs() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path();
         std::fs::create_dir_all(sys.join("block")).unwrap();
         std::fs::create_dir_all(sys.join("dev/block")).unwrap();
         for (num, path) in [
@@ -661,13 +659,13 @@ mod tests {
                 std::os::unix::fs::symlink(to, dir.join(format!("s{i}"))).unwrap();
             }
         }
-        sys
+        tmp
     }
 
     #[test]
     fn block_devices_are_named_by_their_whole_disk() {
-        let sys = fake_sysfs("names");
-        let name = |major, minor| block_name_in(&sys, libc::makedev(major, minor));
+        let sys = fake_sysfs();
+        let name = |major, minor| block_name_in(sys.path(), libc::makedev(major, minor));
         for (major, minor, want) in [
             (259, 0, "nvme0n1"),
             (259, 2, "nvme0n1"),
@@ -681,14 +679,13 @@ mod tests {
             assert_eq!(name(major, minor).as_deref(), Some(want), "{major}:{minor}");
         }
         assert_eq!(name(8, 0), None);
-        std::fs::remove_dir_all(sys).unwrap();
     }
 
     #[test]
     fn registry_reports_shared_device_warning_for_duplicated_replica_dirs() {
         // manifest with two replicas pointing at the SAME dir → one warning naming the device
-        let dir = std::env::temp_dir().join("golem-store-replica-test");
-        let shard_dir = dir.join("shard");
+        let tmp = tempfile::tempdir().unwrap();
+        let shard_dir = tmp.path().join("shard");
         std::fs::create_dir_all(&shard_dir).unwrap();
         let body = vec![0u8; 64];
         std::fs::write(shard_dir.join("a.gguf"), &body).unwrap();
@@ -712,8 +709,8 @@ mod tests {
 
     #[test]
     fn error_counter_increments_on_degrade() {
-        let dir = std::env::temp_dir().join("golem-store-replica-test");
-        let shard_dir = dir.join("shard-errctr");
+        let tmp = tempfile::tempdir().unwrap();
+        let shard_dir = tmp.path().join("shard-errctr");
         std::fs::create_dir_all(&shard_dir).unwrap();
         std::fs::write(shard_dir.join("a.gguf"), [0u8; 64]).unwrap();
         let manifest = crate::manifest::ModelManifest {
@@ -738,8 +735,8 @@ mod tests {
 
     #[test]
     fn size_mismatch_is_rejected() {
-        let dir = std::env::temp_dir().join("golem-store-replica-test");
-        let shard_dir = dir.join("shard-short");
+        let tmp = tempfile::tempdir().unwrap();
+        let shard_dir = tmp.path().join("shard-short");
         std::fs::create_dir_all(&shard_dir).unwrap();
         std::fs::write(shard_dir.join("a.gguf"), [0u8; 8]).unwrap();
         let manifest = crate::manifest::ModelManifest {

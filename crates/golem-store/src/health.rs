@@ -76,10 +76,11 @@ mod tests {
     use crate::manifest::{ModelManifest, ShardEntry};
 
     /// Opens a registry over `shard_files` (replica dirs per shard). Real
-    /// files: `ReplicaRegistry::open` verifies sizes (§5.3). Tag MUST be
-    /// unique per test (nextest runs parallel processes over shared /tmp).
+    /// files: `ReplicaRegistry::open` verifies sizes (§5.3).
     fn registry(tag: &str, shard_files: &[&[&str]]) -> ReplicaRegistry {
-        let root = std::env::temp_dir().join(format!("golem-store-health-{tag}"));
+        // The registry holds the files open, so they outlive the folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let shards: Vec<ShardEntry> = shard_files
             .iter()
             .enumerate()

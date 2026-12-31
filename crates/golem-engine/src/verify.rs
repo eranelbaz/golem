@@ -125,10 +125,9 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     /// `len`-byte shard + manifest stamped from it; returns (dir, manifest).
-    fn fixture(tag: &str, len: u32) -> (std::path::PathBuf, ModelManifest) {
-        let dir = std::env::temp_dir().join(format!("golem-verify-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn fixture(len: u32) -> (tempfile::TempDir, ModelManifest) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let p = dir.join("m-00001-of-00001.gguf");
         let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
         std::fs::write(&p, &bytes).unwrap();
@@ -144,13 +143,13 @@ mod tests {
                 file: "m-00001-of-00001.gguf".into(),
                 bytes: md.len(),
                 sha256: sha256_hex(&bytes),
-                replicas: vec![dir.clone()],
+                replicas: vec![dir.to_owned()],
                 sampled_sha256: Some(sampled_sha256(&p).unwrap()),
                 mtime: Some(mtime.as_secs()),
             }],
             ..Default::default()
         };
-        (dir, m)
+        (tmp, m)
     }
 
     /// Flips the byte at `off`, keeping the file's mtime.
@@ -174,35 +173,38 @@ mod tests {
 
     #[test]
     fn flip_inside_sampled_window_fails() {
-        let (dir, m) = fixture("in", LEN);
-        flip(&dir, u64::from(LEN) - 1); // last byte: window 15 ends at EOF
-        assert!(verify_shards(&dir, &m, false).is_err());
+        let (tmp, m) = fixture(LEN);
+        let dir = tmp.path();
+        flip(dir, u64::from(LEN) - 1); // last byte: window 15 ends at EOF
+        assert!(verify_shards(dir, &m, false).is_err());
     }
 
     #[test]
     fn flip_outside_windows_passes_sampled_but_full_catches_it() {
-        let (dir, m) = fixture("out", LEN);
-        flip(&dir, (1 << 20) + 17);
+        let (tmp, m) = fixture(LEN);
+        let dir = tmp.path();
+        flip(dir, (1 << 20) + 17);
         assert!(
-            verify_shards(&dir, &m, false).is_ok(),
+            verify_shards(dir, &m, false).is_ok(),
             "outside every window"
         );
         assert!(
-            verify_shards(&dir, &m, true).is_err(),
+            verify_shards(dir, &m, true).is_err(),
             "--full-verify catches it"
         );
     }
 
     #[test]
     fn size_or_mtime_mismatch_fails_and_missing_samples_warn() {
-        let (dir, mut m) = fixture("meta", 1 << 20);
+        let (tmp, mut m) = fixture(1 << 20);
+        let dir = tmp.path();
         m.shards[0].bytes += 1;
-        assert!(verify_shards(&dir, &m, false).is_err(), "size");
+        assert!(verify_shards(dir, &m, false).is_err(), "size");
         m.shards[0].bytes -= 1;
         m.shards[0].mtime = m.shards[0].mtime.map(|t| t + 1);
-        assert!(verify_shards(&dir, &m, false).is_err(), "mtime");
+        assert!(verify_shards(dir, &m, false).is_err(), "mtime");
         m.shards[0].mtime = m.shards[0].mtime.map(|t| t - 1);
         m.shards[0].sampled_sha256 = None;
-        assert_eq!(verify_shards(&dir, &m, false).unwrap().len(), 1, "warns");
+        assert_eq!(verify_shards(dir, &m, false).unwrap().len(), 1, "warns");
     }
 }

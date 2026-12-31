@@ -13,15 +13,10 @@ use tower::ServiceExt;
 
 /// Copy of the tiny-moe fixture, zero-padded to a page multiple (the
 /// store's `O_DIRECT` reads are page-aligned), plus its manifest (one
-/// shard, replica = the copy's dir). Returns (model, manifest).
-fn fixture() -> (PathBuf, PathBuf) {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "golem-fatal-io-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+/// shard, replica = the copy's dir). Returns (folder, model, manifest).
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let model = dir.join("tiny-moe-320.gguf");
     let mut bytes = std::fs::read(golem_server::test_engine_config().model_path).unwrap();
     bytes.resize(bytes.len().next_multiple_of(4096), 0);
@@ -54,7 +49,7 @@ fn fixture() -> (PathBuf, PathBuf) {
     });
     let p = dir.join("manifest.json");
     std::fs::write(&p, m.to_string()).unwrap();
-    (model, p)
+    (tmp, model, p)
 }
 
 async fn body_json(r: axum::response::Response) -> serde_json::Value {
@@ -98,7 +93,7 @@ async fn streamed_prefill_storage_loss_is_fatal_io_503() {
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_returns_storage_unavailable_after_fatal_io() {
     use std::io::{Read, Write};
-    let (model, manifest) = fixture();
+    let (_dir, model, manifest) = fixture();
     let cfg = golem_engine::config::EngineConfig {
         model_path: model,
         ram_experts_gib: 1,
@@ -144,7 +139,7 @@ async fn fatal_io_503_with(
     hooks: TestHooks,
     tweak: impl FnOnce(golem_engine::config::EngineConfig) -> golem_engine::config::EngineConfig,
 ) {
-    let (model, manifest) = fixture();
+    let (_dir, model, manifest) = fixture();
     let cfg = tweak(golem_engine::config::EngineConfig {
         model_path: model,
         ram_experts_gib: 1,
@@ -187,7 +182,7 @@ async fn fatal_io_503_with(
 #[cfg(golem_backend_hip)]
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_export_expert_h2d_copies() {
-    let (model, manifest) = fixture();
+    let (_dir, model, manifest) = fixture();
     let cfg = golem_engine::config::EngineConfig {
         model_path: model,
         ram_experts_gib: 1,

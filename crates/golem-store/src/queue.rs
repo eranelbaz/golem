@@ -1164,8 +1164,12 @@ mod tests {
 
     /// Fixture files over `replica_counts.len()` shards, shard `s` with
     /// `replica_counts[s]` replica dirs; returns (paths, registry).
-    fn fixture_shards(replica_counts: &[usize], tag: &str) -> (Vec<PathBuf>, ReplicaRegistry) {
-        let root = std::env::temp_dir().join(format!("golem-store-queue-{tag}"));
+    fn fixture_shards(
+        replica_counts: &[usize],
+        tag: &str,
+    ) -> (crate::InTemp<Vec<PathBuf>>, ReplicaRegistry) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut shards = Vec::new();
         let mut paths = Vec::new();
         for (s, &n) in replica_counts.iter().enumerate() {
@@ -1190,17 +1194,23 @@ mod tests {
             shards,
             ..Default::default()
         };
-        (paths, ReplicaRegistry::open(&manifest).unwrap())
+        let reg = ReplicaRegistry::open(&manifest).unwrap();
+        (crate::InTemp(paths, tmp), reg)
     }
 
     /// Fixture files over `n` replica dirs; returns (paths, registry).
-    fn fixture(n: usize, tag: &str) -> (Vec<PathBuf>, ReplicaRegistry) {
+    fn fixture(n: usize, tag: &str) -> (crate::InTemp<Vec<PathBuf>>, ReplicaRegistry) {
         fixture_sized(n, tag, SHARD_BYTES)
     }
 
     /// [`fixture`] with a `bytes`-long shard.
-    fn fixture_sized(n: usize, tag: &str, bytes: usize) -> (Vec<PathBuf>, ReplicaRegistry) {
-        let root = std::env::temp_dir().join(format!("golem-store-queue-{tag}"));
+    fn fixture_sized(
+        n: usize,
+        tag: &str,
+        bytes: usize,
+    ) -> (crate::InTemp<Vec<PathBuf>>, ReplicaRegistry) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(n);
         for r in 0..n {
             let dir = root.join(format!("r{r}"));
@@ -1219,7 +1229,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        (replicas, ReplicaRegistry::open(&manifest).unwrap())
+        let reg = ReplicaRegistry::open(&manifest).unwrap();
+        (crate::InTemp(replicas, tmp), reg)
     }
 
     #[test]
@@ -1633,7 +1644,9 @@ mod tests {
     /// Multi-chunk fixture over `drives.len()` replicas, one per fake drive.
     fn multi_drive(tag: &str, drives: &[&str], chunks: usize) -> (TestSources, usize) {
         let bytes = crate::stripe::CHUNK * chunks;
-        let root = std::env::temp_dir().join(format!("golem-store-queue-{tag}"));
+        // The registry holds the files open, so they outlive the folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::new();
         for r in 0..drives.len() {
             let dir = root.join(format!("r{r}"));
@@ -1995,7 +2008,8 @@ mod tests {
         // land on different replicas — a lowest-eligible pick would serve
         // both chunks from replica 0 (no striping, §5.2).
         let bytes = crate::stripe::CHUNK + 8192; // 2 chunks: CHUNK + 8 KiB
-        let root = std::env::temp_dir().join("golem-store-queue-stripe");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(2);
         for r in 0..2 {
             let dir = root.join(format!("r{r}"));
@@ -2167,7 +2181,8 @@ mod tests {
         // regardless of thread scheduling under parallel test load — the fast
         // share is ≥80% by construction, not by wall-clock luck.
         let bytes = crate::stripe::CHUNK * 10;
-        let root = std::env::temp_dir().join("golem-store-queue-self-select");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(2);
         for r in 0..2 {
             let dir = root.join(format!("r{r}"));
@@ -2280,7 +2295,8 @@ mod tests {
         // replaces the derived count (D-12 bounds only the default). Peak
         // concurrent reads must exceed the derived count of 1.
         let bytes = crate::stripe::CHUNK * 4; // 4 chunks, one per worker
-        let root = std::env::temp_dir().join("golem-store-queue-io-override");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(2);
         for r in 0..2 {
             let dir = root.join(format!("r{r}"));
@@ -2447,7 +2463,8 @@ mod tests {
         // The u32 exclude mask bounds shards at 32 replicas; the 33rd is a
         // manifest bug surfaced as `Err(Invalid)`, not a `1 << r` panic.
         let bytes = SHARD_BYTES;
-        let root = std::env::temp_dir().join("golem-store-queue-33");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let mut replicas = Vec::with_capacity(33);
         for r in 0..33 {
             let dir = root.join(format!("r{r}"));
@@ -2588,7 +2605,7 @@ mod tests {
         // §5.3: flip bytes in both replicas' files → plane CRC mismatch →
         // Err(Crc) and the serving replicas are degraded.
         let (paths, reg) = fixture(2, "crc-mismatch");
-        for p in &paths {
+        for p in paths.iter() {
             let mut data = std::fs::read(p.join(SHARD_FILE)).unwrap();
             data[100] ^= 0xff;
             std::fs::write(p.join(SHARD_FILE), data).unwrap();
@@ -2635,7 +2652,7 @@ mod tests {
         let read = |tag: &str, flip: Option<usize>| {
             let (paths, reg) = fixture_sized(2, tag, bytes);
             if let Some(at) = flip {
-                for p in &paths {
+                for p in paths.iter() {
                     let mut data = std::fs::read(p.join(SHARD_FILE)).unwrap();
                     data[at] ^= 0xff;
                     std::fs::write(p.join(SHARD_FILE), data).unwrap();

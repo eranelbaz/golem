@@ -35,9 +35,6 @@
 //   v24 golem_set_miss_policy / golem_miss_policy_stats / golem_gate_outputs_on:
 //       research policy (golem_arm_miss_policy gates it per compute) that rewrites weak-gate VRAM misses' ids and weights
 //       on 1-token host-sync decode before expert selection.
-//   v25 EXL3 experts (MUL_MAT_HAD): golem_is_expert_matmul,
-//       golem_sched_take_compute_error over golem_had_error_iface, and the
-//       golem_inject_plane_fault test seam.
 // Part of the vendored ggml include tree; the ABI is versioned -- a change
 // updates the Rust bindings and both sides together.
 // Hook STATE lives in a per-model `golem_ctx` (created by the engine, attached
@@ -62,8 +59,6 @@ extern "C" {
 
 struct ggml_backend_sched;
 struct ggml_backend_device;
-struct ggml_backend;
-struct ggml_tensor;
 struct golem_ctx;
 /* Opaque per-model hook context (state defined cpp-side in
  * ggml/src/golem-hook-context.hpp; shared by ggml-backend.cpp and the vendor
@@ -75,7 +70,7 @@ typedef struct golem_hook_handle *golem_hook_handle_t;
 /* Hook ABI revision: bump on any change to the hook signatures or to the
  * golem_* queries; the Rust bindings assert their header constant equals the
  * compiled library's golem_hooks_abi_version(). */
-#define GOLEM_HOOKS_ABI_VERSION 25
+#define GOLEM_HOOKS_ABI_VERSION 24
 GOLEM_API int golem_hooks_abi_version(void);
 
 /* Hook: ensure the listed expert-plane misses are resident in the host expert
@@ -352,14 +347,6 @@ GOLEM_API uint64_t golem_slab_alloc_failures(golem_ctx_t ctx);
 /* Test seam (ABI v15; every seam is declared only under GOLEM_TEST_SUPPORT): the next n
  * slab (re)allocations fail as if out of VRAM. */
 GOLEM_API void golem_inject_slab_alloc_failure(golem_ctx_t ctx, int32_t n);
-/* Test seam (ABI v25): until cleared with GOLEM_PLANE_FAULT_NONE, every slab
- * step of the plane (blk; kind 1 gate, 2 up, 3 down) uploads slot K for its
- * first routed expert (BAD_SLOT) or finds no matmul to redirect (HIDDEN).
- * Returns how often the previous fault fired. Call between computes. */
-#define GOLEM_PLANE_FAULT_NONE 0
-#define GOLEM_PLANE_FAULT_BAD_SLOT 1
-#define GOLEM_PLANE_FAULT_HIDDEN 2
-GOLEM_API int32_t golem_inject_plane_fault(golem_ctx_t ctx, int32_t fault, int32_t blk, int32_t kind);
 /* Test seam (ABI v21): the next victim-ring device allocation fails. */
 GOLEM_API void golem_inject_victim_ring_alloc_failure(golem_ctx_t ctx);
 /* Test seam (ABI v22): 1 when expert id of blk has an assigned device slab
@@ -585,12 +572,6 @@ GOLEM_API void golem_sched_set_ctx(struct ggml_backend_sched *sched, golem_ctx_t
 GOLEM_API void golem_sched_detach_ctx(struct ggml_backend_sched *sched);
 /* The ctx attached to `sched` (ABI v16); NULL for a NULL or unattached sched. */
 GOLEM_API golem_ctx_t golem_sched_get_ctx(struct ggml_backend_sched *sched);
-/* Whether node multiplies routed experts: MUL_MAT_ID, or MUL_MAT_HAD with expert
- * ids. Both read the ids from src[2]. */
-GOLEM_API int32_t golem_is_expert_matmul(const struct ggml_tensor *node);
-/* golem_had_error_iface over every backend of `sched` (ABI v25): read and clear,
- * after a synchronize. */
-GOLEM_API int32_t golem_sched_take_compute_error(struct ggml_backend_sched *sched);
 
 /* libllama seam: store `ctx` on the model before llama_init_from_model;
  * llama_context stores it and re-applies golem_sched_set_ctx to every sched
@@ -605,14 +586,6 @@ GOLEM_API void llama_golem_context_detach(struct llama_context *ctx);
 GOLEM_API int32_t golem_tensor_expert_count(const void *tensor);
 /* 0 when count is 0; else bytes per expert (one ne[0]×ne[1] plane stride, nb[2]). */
 GOLEM_API int32_t golem_tensor_expert_stride_bytes(const void *tensor);
-
-/* Invalid MUL_MAT_HAD ids, exported by the backend registry as
- * "golem_had_error_iface". A bad id is clamped, so the compute finishes with a
- * wrong result; `take` reads and clears the error of the finished computes of
- * `backend` (synchronize first). Bit 0: expert id, bit 1: slot. */
-struct golem_had_error_iface {
-    int32_t (*take)(struct ggml_backend *backend);
-};
 
 #ifdef __cplusplus
 }

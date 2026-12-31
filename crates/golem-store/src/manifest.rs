@@ -146,13 +146,6 @@ fn is_sha256_hex(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn tempdir_for(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("golem-store-manifest-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn write_tmp(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
@@ -171,9 +164,8 @@ mod tests {
 
     #[test]
     fn parses_full_shape() {
-        let dir = std::env::temp_dir().join("golem-store-manifest-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = write_tmp(&dir, "ok.json", VALID);
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_tmp(dir.path(), "ok.json", VALID);
         let m = load_manifest(&p).unwrap();
         assert_eq!(m.name, "tiny");
         assert_eq!(m.shards.len(), 1);
@@ -183,25 +175,24 @@ mod tests {
 
     #[test]
     fn rejects_bad_sha256() {
-        let dir = std::env::temp_dir().join("golem-store-manifest-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let bad = VALID.replace(
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
             "nothex",
         );
-        let p = write_tmp(&dir, "badsha.json", &bad);
+        let p = write_tmp(dir.path(), "badsha.json", &bad);
         let err = load_manifest(&p).unwrap_err();
         assert!(err.to_string().contains("sha256"));
     }
 
     #[test]
     fn crc_len_must_match_experts() {
-        let dir = tempdir_for("crc_len");
+        let dir = tempfile::tempdir().unwrap();
         let body = VALID.replace(
             r#""offsets_bytes""#,
             r#""crc32c": [1, 2, 3], "offsets_bytes""#,
         );
-        let e = load_manifest(&write_tmp(&dir, "m.json", &body))
+        let e = load_manifest(&write_tmp(dir.path(), "m.json", &body))
             .unwrap_err()
             .to_string();
         assert!(e.contains("crc32c"), "{e}");
@@ -209,12 +200,12 @@ mod tests {
 
     #[test]
     fn offsets_len_must_match_experts() {
-        let dir = tempdir_for("off_len");
+        let dir = tempfile::tempdir().unwrap();
         let m: ModelManifest = serde_json::from_str(VALID).unwrap();
         let mut m2 = m.clone();
         m2.expert_index.as_mut().unwrap()[0].offsets_bytes.pop();
         let body = serde_json::to_string(&m2).unwrap();
-        let e = load_manifest(&write_tmp(&dir, "m.json", &body))
+        let e = load_manifest(&write_tmp(dir.path(), "m.json", &body))
             .unwrap_err()
             .to_string();
         assert!(e.contains("offsets_bytes"), "{e}");
@@ -222,21 +213,20 @@ mod tests {
 
     #[test]
     fn m03_manifest_without_new_fields_still_loads() {
-        let dir = tempdir_for("legacy");
-        let m = load_manifest(&write_tmp(&dir, "m.json", VALID)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let m = load_manifest(&write_tmp(dir.path(), "m.json", VALID)).unwrap();
         assert!(m.revision_source.is_none());
         assert!(m.expert_index.unwrap().iter().all(|e| e.crc32c.is_none()));
     }
 
     #[test]
     fn rejects_empty_replicas() {
-        let dir = std::env::temp_dir().join("golem-store-manifest-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let bad = VALID.replace(
             "\"replicas\": [\"/mnt/d0/golem\", \"/mnt/d1/golem\"]",
             "\"replicas\": []",
         );
-        let p = write_tmp(&dir, "noreplicas.json", &bad);
+        let p = write_tmp(dir.path(), "noreplicas.json", &bad);
         assert!(load_manifest(&p).is_err());
     }
 }

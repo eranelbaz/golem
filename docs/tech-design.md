@@ -75,6 +75,8 @@ Inside the instance process:
         ▲ libllama (vendored fork, HIP backend) linked into the process
 ```
 
+The diagram shows GGUF mode; for `exl3` mode see §3.7.
+
 `golem list` / `golem stop` / `golem plan` are thin clients: the first two talk to the registry (§9.2), the last is an offline computation in GGUF mode (§10); in exl3 mode it asks the engine to size the model, on the GPU, without loading weights.
 
 There is **no placement thread**. RAM residency transitions happen inside `ResidencyMap::claim` on the decode thread. Scores and recency are booked by the `routing` hook on the decode thread (atomics only). One `golem-order-publisher` thread rebuilds each dirty layer's eviction order off the decode thread and pushes it with `golem_policy_order_push`. `golem-placement::Policy` has no production consumer: the engine uses only its score math (`HALF_LIFE_STEPS`, `decay_factor`).
@@ -232,6 +234,12 @@ Substrate claims cite the **vendored tree** (`rg` in `vendor/llama.cpp`, file:li
 - `ggml-backend.cpp` split scheduler: when MoE weights are offloaded to a host buffer, it reads the ids tensor, builds a used-expert bitset, groups consecutive ids, and copies **only those ranges** host→device per eval (`ggml_backend_tensor_set_async`), including small padding guards for MMQ. This is upstream's existing just-in-time cold-expert-to-GPU path; Golem's P2/P3 wrap policy around it.
 - `--n-cpu-moe` / `-ot exps=CPU` are shipped, exercised configurations that put expert weights in host buffers while the graph runs on GPU — i.e., the "cold expert computes on GPU" configuration is upstream-supported and debugged, not speculative.
 - `--lazy-mode` (on-demand reads of selected tensors from disk) exists upstream for any tensor an arch marks `TENSOR_READ_LAZY` (`llama-model-loader.cpp:1335`), including experts, and rides the kernel page cache. No vendored arch sets it on experts. It is relevant to P3's load-mode (lazy-tensor path). Golem's explicit RAM pool (§5.4) is used for experts instead: bounded memory, multi-disk striping, and accounting — three things page cache cannot give us.
+
+### 3.7 The EXL3 engine
+
+`mode` in `golem.toml` picks one engine per process (§13.1): `gguf` runs llama.cpp with Golem's hooks (§3.2–§3.4), `exl3` runs EXL3 folders as they are with the ExLlamaV3 fork (`vendor/exllamav3`), in Python embedded in the same process.
+
+Both serve through one worker loop, so the API, scheduling and instance registry are shared. In `exl3` mode the worker talks to `engine/golem_exl3.py` over a socket, one JSON object per line. The fork streams experts disk → pinned RAM → VRAM and all expert math runs on the GPU. Sizing needs the loaded model's shapes, so the engine reports them and golem applies its RAM rules (§10).
 
 ---
 
@@ -524,7 +532,7 @@ Binds `127.0.0.1` by default (port: auto-select, recorded in the registry; `--ho
 - **Tool choice.** `auto`/`any`/`tool`/`none` map to `auto`/`required`/named/`none`.
 - **Thinking.** Reasoning is always split into `thinking` blocks (`signature: ""`), whatever `--reasoning` is set to.
   - `enabled` and `adaptive` keep the template default. `budget_tokens` and `display` have no effect.
-  - `disabled` renders the template's no-think form: the request carries `reasoning_effort: "none"` on the §8.2 side. The GLM-5.3-Flash template has no `enable_thinking` kwarg, so no-think is the template's own empty-think form — a `<|assistant|><think></think>` prefill — with the `Reasoning Effort: Low` header retained (the header cannot be suppressed; no-think pins it to `low`). Template provenance: the GGUF kv `tokenizer.chat_template`, pinned by the checked-in fixture `crates/golem-engine/tests/fixtures/glm-5.3-flash.jinja` (verified byte-identical).
+  - `disabled` renders the template's no-think form: the request carries `reasoning_effort: "none"` on the §8.2 side. The GLM-5.3-Flash template has no `enable_thinking` kwarg, so no-think is the template's own empty-think form — a `<|assistant|><think></think>` prefill — with the `Reasoning Effort: Low` header retained (the header cannot be suppressed; no-think pins it to `low`). Template provenance: the GGUF kv `tokenizer.chat_template`, pinned by the checked-in template `crates/golem-model/templates/glm-5.3-flash.jinja` (verified byte-identical).
   - `disabled` together with `output_config.effort` is a 400 conflict — never a silent re-enable. `output_config.effort: "max"` maps to absent (the template default); other unrecognised strings are 400.
 - **Response.** Blocks come in the order `thinking`, `text`, `tool_use` (`input` is the parsed arguments; unparseable arguments are a 500, never `{}`).
   - `stop_reason` is `end_turn`, `max_tokens`, `tool_use`, or `stop_sequence`, which echoes the matched string via `TurnOutcome::stop_sequence`.

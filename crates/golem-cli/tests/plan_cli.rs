@@ -2,9 +2,10 @@
 mod common;
 
 fn plan(extra: &[&str]) -> std::process::Output {
+    let rt = common::tempdir_env();
     std::process::Command::new(env!("CARGO_BIN_EXE_golem"))
         .arg("plan")
-        .env("XDG_CONFIG_HOME", common::tempdir_env())
+        .env("XDG_CONFIG_HOME", rt.as_os_str())
         .env_remove("GOLEM_CONFIG_DIR")
         .arg(common::tiny_moe_path())
         .args(extra)
@@ -216,7 +217,7 @@ fn a_stale_manifest_fails_the_plan() {
         std::fs::write(dir.join("golem.toml"), toml).unwrap();
         common::golem_cmd(&rt)
             .args(["plan", "--vram-gib", "24", "--ctx", "256"])
-            .env("HOME", &rt)
+            .env("HOME", rt.as_os_str())
             .output()
             .unwrap()
     };

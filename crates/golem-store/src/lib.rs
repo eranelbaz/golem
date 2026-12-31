@@ -19,6 +19,18 @@
 //! replica I/O, striping, and the pread engine ([`engine`]).
 
 mod copies;
+/// A test value that lives in a temp folder, removed with it.
+#[cfg(all(test, not(loom)))]
+pub(crate) struct InTemp<T>(pub T, #[allow(dead_code)] pub tempfile::TempDir);
+
+#[cfg(all(test, not(loom)))]
+impl<T> std::ops::Deref for InTemp<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// §4.3 R-8 shard digests: full and sampled SHA-256.
 pub mod digest;
 pub mod disk;

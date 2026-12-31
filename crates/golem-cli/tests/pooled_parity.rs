@@ -17,36 +17,36 @@ fn run_greedy(ram_experts_gib: &str) -> std::process::Output {
 
 fn run_greedy_args(ram_experts_gib: &str, extra: &[&str]) -> std::process::Output {
     let model = common::tiny_moe_path();
-    common::golem_isolated()
-        .args([
-            "run",
-            "--greedy",
-            "--allow-overcommit",
-            "--n-predict",
-            "32",
-            "--n-gpu-layers",
-            "99",
-            "--cpu-moe-layers",
-            "99",
-            "--ram-experts-gib",
-            ram_experts_gib,
-        ])
-        .args(extra)
-        .arg(&model)
-        .args([
-            "--prompt",
-            // Routing breadth: long and lexically varied so greedy decode
-            // plausibly routes more than K = 4 distinct experts per touched
-            // layer (tiny-moe top-k = 2) — a short prompt could leave the
-            // K = 4 budget unexercised and the comparison vacuous. The
-            // eviction/counter behavior itself is asserted in golem-engine's
-            // `budget_tiny_moe`, where the counters are readable.
-            "MoE routing probe: the quick brown fox jumps over the lazy dog \
+    let (_rt, mut c) = common::golem_isolated();
+    c.args([
+        "run",
+        "--greedy",
+        "--allow-overcommit",
+        "--n-predict",
+        "32",
+        "--n-gpu-layers",
+        "99",
+        "--cpu-moe-layers",
+        "99",
+        "--ram-experts-gib",
+        ram_experts_gib,
+    ])
+    .args(extra)
+    .arg(&model)
+    .args([
+        "--prompt",
+        // Routing breadth: long and lexically varied so greedy decode
+        // plausibly routes more than K = 4 distinct experts per touched
+        // layer (tiny-moe top-k = 2) — a short prompt could leave the
+        // K = 4 budget unexercised and the comparison vacuous. The
+        // eviction/counter behavior itself is asserted in golem-engine's
+        // `budget_tiny_moe`, where the counters are readable.
+        "MoE routing probe: the quick brown fox jumps over the lazy dog \
 while numbers 1 2 3 4 5 6 7 8 9 march past a completely different \
 subject line",
-        ])
-        .output()
-        .unwrap()
+    ])
+    .output()
+    .unwrap()
 }
 
 #[test]

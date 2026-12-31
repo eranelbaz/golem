@@ -218,7 +218,7 @@ impl Engine for GgufEngine {
     }
 
     #[cfg(test)]
-    fn sample(&self) -> PathBuf {
+    fn sample(&self, _: &Path) -> PathBuf {
         xtask::tiny_hybrid::cached_fixture()
     }
 }
@@ -255,7 +255,8 @@ mod tests {
     #[test]
     fn a_gguf_file_is_known_by_its_name_or_its_magic() {
         use crate::engine::Engine as _;
-        let d = super::scratch_dir("detects");
+        let tmp = super::scratch_dir("detects");
+        let d = tmp.path();
         for (name, bytes, want) in [
             ("blob", &b"GGUF\x03"[..], true),
             ("broken.gguf", b"text", true),
@@ -266,7 +267,6 @@ mod tests {
             assert_eq!(super::GgufEngine.detects(&d.join(name)), want, "{name}");
         }
         assert!(super::GgufEngine.detects(&d.join("missing.gguf")));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Real target, 24 GiB, ctx 4096: unset K → 0 (derived); K = 8 → 9 ×
@@ -286,7 +286,6 @@ mod tests {
             rs_bytes: 152_633_344,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
-            exl3_k_max: 0,
         };
         let mach = golem_plan::Machine {
             vram_total: 24 << 30,

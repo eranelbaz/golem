@@ -1,19 +1,7 @@
 //! Shared helpers for xtask integration tests.
 
-use std::path::PathBuf;
-
-pub struct Cleanup(pub PathBuf);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub fn temp_dir(tag: &str) -> Cleanup {
-    let dir = std::env::temp_dir().join(format!("golem-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Cleanup(dir)
+pub fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(tag).tempdir().unwrap()
 }
 
 /// llama.cpp commit from engine/llama-cpp.lock — the single pin source of truth.

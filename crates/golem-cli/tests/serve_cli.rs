@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn sigterm_during_stream_exits_cleanly() {
-    let mut child = common::golem_isolated()
+    let (_rt, mut c) = common::golem_isolated();
+    let mut child = c
         .arg("serve")
         .arg(common::tiny_moe_path())
         .args(["--port", "0", "--ctx", "4096", "--allow-overcommit"])

@@ -1009,17 +1009,32 @@ mod tests {
     /// `crc`: `None` — no digests; `Some(true)` — correct digests;
     /// `Some(false)` — deliberately wrong digests (mismatch injection).
     /// Returns (manifest path, shard-0 data-section offset).
-    fn fixture(tag: &str, crc: Option<bool>) -> (PathBuf, u64, u64) {
+    /// The manifest's path; its folder is removed with it.
+    struct Manifest(PathBuf, #[allow(dead_code)] tempfile::TempDir);
+
+    impl std::ops::Deref for Manifest {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Manifest {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    fn fixture(tag: &str, crc: Option<bool>) -> (Manifest, u64, u64) {
         fixture_in(tag, [crc, crc], 1)
     }
 
     /// `crc` per expert_index entry (gate/shard0, up/shard1); `reps`:
     /// replica dirs per shard (each written identically) so tests can
     /// exercise failover-with-survivor.
-    fn fixture_in(tag: &str, crc: [Option<bool>; 2], reps: usize) -> (PathBuf, u64, u64) {
-        let dir =
-            std::env::temp_dir().join(format!("golem-store-src-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn fixture_in(tag: &str, crc: [Option<bool>; 2], reps: usize) -> (Manifest, u64, u64) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let kvs0 = vec![
             xtask::gguf::GgufKv {
                 key: "general.architecture".into(),
@@ -1087,14 +1102,13 @@ mod tests {
         );
         let path = dir.join("manifest.json");
         std::fs::write(&path, json).unwrap();
-        (path, d0, d1)
+        (Manifest(path, tmp), d0, d1)
     }
 
     #[test]
     fn a_derived_index_leaves_out_nextn_layers() {
-        let dir =
-            std::env::temp_dir().join(format!("golem-store-src-nextn-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let kv = |key: &str, value| xtask::gguf::GgufKv {
             key: key.into(),
             value,
@@ -1186,9 +1200,8 @@ mod tests {
 
     #[test]
     fn missing_expert_index_fails_construction() {
-        let dir =
-            std::env::temp_dir().join(format!("golem-store-src-noindex-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let sha = "0".repeat(64);
         std::fs::write(dir.join("a.gguf"), vec![0u8; 8192]).unwrap();
         let json = format!(
@@ -1518,12 +1531,10 @@ mod tests {
 
     /// Truncates one replica's shard file below the covering region so its
     /// chunk read fails at EOF while the surviving replica still serves.
-    fn truncate_replica(tag: &str, shard_file: &str) {
-        let dir =
-            std::env::temp_dir().join(format!("golem-store-src-{tag}-{}", std::process::id()));
+    fn truncate_replica(manifest: &std::path::Path, shard_file: &str) {
         let f = std::fs::OpenOptions::new()
             .write(true)
-            .open(dir.join(shard_file))
+            .open(manifest.with_file_name(shard_file))
             .unwrap();
         f.set_len(1024).unwrap();
     }
@@ -1536,7 +1547,7 @@ mod tests {
         let tag = "failover";
         let (mpath, _, _) = fixture_in(tag, [Some(true), Some(true)], 2);
         let src = StoreExpertSource::open(&mpath, Arc::new(ChunkQueue::new(1, None))).unwrap();
-        truncate_replica(tag, SHARD0);
+        truncate_replica(&mpath, SHARD0);
         let mut buf = vec![0u8; STRIDE as usize];
         src.read_expert(0, ExpertKind::Gate, 0, &mut buf, 0)
             .unwrap();
@@ -1568,7 +1579,7 @@ mod tests {
         );
         // Non-CRC failover on shard 1 (no digest → no verification):
         // succeeds, marks one replica Degraded, state stays DegradedChecksum.
-        truncate_replica(tag, SHARD1);
+        truncate_replica(&mpath, SHARD1);
         src.read_expert(0, ExpertKind::Up, 0, &mut buf, 0).unwrap();
         assert!(src.checksum_degraded.load(Ordering::Relaxed));
         assert_eq!(

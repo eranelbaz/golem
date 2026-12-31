@@ -9,7 +9,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -74,8 +73,9 @@ fn plane_offset(p: usize) -> u64 {
     (512 + p * (PLANE + 4096)) as u64
 }
 
-fn fixture() -> (Vec<PathBuf>, ReplicaRegistry) {
-    let root = std::env::temp_dir().join("golem-store-drain-alloc");
+fn fixture() -> (tempfile::TempDir, ReplicaRegistry) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
     let bytes: Vec<u8> = (0..SHARD_BYTES).map(|i| (i % 251) as u8).collect();
     let mut replicas = Vec::new();
     for r in 0..2 {
@@ -90,17 +90,17 @@ fn fixture() -> (Vec<PathBuf>, ReplicaRegistry) {
             file: "s0.gguf".to_owned(),
             bytes: SHARD_BYTES as u64,
             sha256: "0".repeat(64),
-            replicas: replicas.clone(),
+            replicas,
             ..Default::default()
         }],
         ..Default::default()
     };
-    (replicas, ReplicaRegistry::open(&manifest).unwrap())
+    (tmp, ReplicaRegistry::open(&manifest).unwrap())
 }
 
 #[test]
 fn warm_batch_drain_allocates_nothing() {
-    let (_paths, reg) = fixture();
+    let (_dir, reg) = fixture();
     let queue = Arc::new(ChunkQueue::new(0, None));
     let covering = plan_aligned(plane_offset(0), PLANE)
         .iter()

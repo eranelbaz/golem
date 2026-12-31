@@ -14,12 +14,6 @@ use std::sync::{Arc, Mutex};
 use golem_engine::config::EngineConfig;
 use golem_engine::session::Session;
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("golem-warm-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 fn pooled(warm_state_dir: Option<PathBuf>) -> EngineConfig {
     EngineConfig {
         model_path: common::tiny_moe_path(),
@@ -54,8 +48,9 @@ fn words(s: &Session) -> (u64, Vec<(usize, u64, u64)>) {
 #[cfg(feature = "hip-tests")]
 #[test]
 fn saved_state_restores_verbatim_prefills_and_decodes_like_cold() {
-    let dir = tmp_dir("restore");
-    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = tempfile::tempdir().unwrap();
+    // Not there yet, as on a first start.
+    let dir = tmp.path().join("state");
 
     let cold_out;
     let cold_fill;
@@ -138,7 +133,8 @@ fn corrupt_or_mismatched_file_starts_cold_with_a_warning() {
         .with_ansi(false)
         .with_writer(move || w.clone())
         .init();
-    let dir = tmp_dir("corrupt");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let fp = golem_placement::scores::model_fingerprint(&common::tiny_moe_path()).unwrap();
     for (name, body) in [
         ("garbage", "not a score file\n".to_owned()),

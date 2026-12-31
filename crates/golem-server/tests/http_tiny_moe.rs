@@ -583,9 +583,7 @@ async fn shutdown_after_finished_request_skips_grace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn separate_mode_glm_streams_reasoning_without_markers() {
     let cfg = golem_engine::config::EngineConfig {
-        chat_template: Some(
-            include_str!("../../golem-engine/tests/fixtures/glm-5.3-flash.jinja").into(),
-        ),
+        chat_template: Some(include_str!("../../golem-model/templates/glm-5.3-flash.jinja").into()),
         ..golem_server::test_engine_config()
     };
     let app = router_with_hooks(cfg, TestHooks::default()).await;
@@ -613,7 +611,7 @@ async fn separate_mode_glm_streams_reasoning_without_markers() {
 fn glm_no_think_engine_config() -> golem_engine::config::EngineConfig {
     golem_engine::config::EngineConfig {
         chat_template: Some(
-            include_str!("../../golem-engine/tests/fixtures/glm-5.3-flash.jinja").to_string(),
+            include_str!("../../golem-model/templates/glm-5.3-flash.jinja").to_string(),
         ),
         ..golem_server::test_engine_config()
     }

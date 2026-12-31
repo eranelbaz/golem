@@ -23,6 +23,7 @@ golem-engine = { path = "../golem-engine" }
 golem-llama-sys = { path = "../golem-llama-sys" }
 golem-gguf = { path = "../golem-gguf" }
 golem-model = { path = "../golem-model" }
+golem-plan = { path = "../golem-plan" }
 golem-registry = { path = "../golem-registry" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -41,3 +42,4 @@ golem-store = { path = "../golem-store" }
 golem-server = { path = ".", features = ["test-support"] }
 http = { workspace = true }
 tower = { workspace = true }
+tempfile = { workspace = true }

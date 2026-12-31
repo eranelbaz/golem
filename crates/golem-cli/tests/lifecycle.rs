@@ -224,9 +224,35 @@ fn detach_reports_child_load_failure() {
     assert!(ids(&rt).is_empty());
 }
 
-/// A home in `exl3` mode with a model folder `model`; `torch_init` is the code
-/// of a fake PyTorch.
-fn exl3_env(torch_init: Option<&str>) -> PathBuf {
+#[test]
+fn a_dropped_environment_kills_what_is_registered_in_it() {
+    let rt = common::tempdir_env();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dir = rt.join("state/golem/instances");
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = serde_json::json!({
+        "id": "s", "pid": child.id(),
+        "pid_start_time": golem_registry::pid_start_time(child.id()).unwrap(),
+        "kind": "serve", "endpoint": "", "model": "m", "config_hash": "h",
+        "started_at": 0, "children": [], "planned_vram": 0, "planned_ram": 0,
+        "health": "healthy", "heartbeat_at": 0, "config": null,
+    });
+    std::fs::write(dir.join("s.json"), entry.to_string()).unwrap();
+    drop(rt);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            panic!("the registered process is alive");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn exl3_env(torch_init: Option<&str>) -> common::Rt {
     let rt = common::tempdir_env();
     let model = rt.join("model");
     std::fs::create_dir_all(&model).unwrap();
@@ -267,6 +293,8 @@ fn exl3_mode_reports_a_broken_installation() {
     fails("run", &[], "scripts/setup-exl3.sh");
     fake_torch(&rt, "raise ImportError('broken')\n");
     let broken = "the engine did not start";
+    // `broken` alone also covers a machine without Python.
+    fails("serve", &["--allow-overcommit"], "ImportError: broken");
     fails("serve", &["--allow-overcommit"], broken);
     fails("serve", &["--allow-overcommit", "--detach"], broken);
     fails("run", &["--allow-overcommit", "--prompt", "hi"], broken);
@@ -344,7 +372,7 @@ fn exl3_plan(rt: &Path, plan: &str, args: &[&str]) -> (Output, serde_json::Value
         packages.join("fake_exllamav3.py"),
         format!(
             "import golem_exl3, json\n\
-             def plan(self, **message):\n    \
+             def plan(self, fit, **message):\n    \
                  with open({seen:?}, 'w') as f:\n        \
                      json.dump(message, f)\n    \
                  {plan}\n\
@@ -388,6 +416,26 @@ fn an_exl3_plan_that_fits_prints_its_tables() {
     assert_eq!(sent["ctx"], 8192);
     assert_eq!(sent["others"], serde_json::json!([0, 0]));
     assert!(ids(&rt).is_empty(), "a plan registers nothing");
+}
+
+#[test]
+fn an_exl3_plan_sends_the_reserve_of_the_card_it_is_for() {
+    let rt = exl3_env(None);
+    let reserve = |args: &[&str]| exl3_plan(&rt, PLANNED, args).1["vram_reserve"].as_u64();
+    let card = std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("device/mem_info_vram_total")).ok())
+        .filter_map(|s| s.trim().parse().ok())
+        .max();
+    let of = golem_plan::default_vram_reserve;
+    assert_eq!(reserve(&[]), Some(of(card.unwrap_or(24 << 30))));
+    assert_eq!(reserve(&["--vram-gib", "100"]), Some(of(100 << 30)));
+    assert_eq!(
+        reserve(&["--vram-gib", "100", "--vram-reserve-gib", "2"]),
+        Some(2 << 30)
+    );
 }
 
 #[test]
@@ -462,7 +510,7 @@ fn a_missing_installation_does_not_hide_a_wrong_command() {
     refuses_the_other_mode(rt);
 }
 
-fn refuses_the_other_mode(rt: PathBuf) {
+fn refuses_the_other_mode(rt: common::Rt) {
     let (exl3, gguf) = (rt.join("model"), rt.join("m.gguf"));
     std::fs::write(&gguf, "").unwrap();
     let config = rt.join("config/golem/golem.toml");
@@ -593,7 +641,7 @@ sys.modules["golem_exl3"] = Engine
 const LOADED: &str = "dict(event='loaded', notes=[], locked=0)";
 
 /// [`exl3_env`] with [`FAKE_ENGINE`] and one weight file.
-fn fake_engine(loaded: &str) -> PathBuf {
+fn fake_engine(loaded: &str) -> common::Rt {
     let rt = exl3_env(Some(""));
     let packages = rt.join("data/exl3-env/lib/python3.14/site-packages");
     let head = format!("SEEN = {:?}\nLOADED = {loaded}", rt.join("seen"));

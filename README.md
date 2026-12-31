@@ -277,7 +277,7 @@ A free disk takes the next read, though a step that needs 16 experts or fewer ca
 - `golem optimize` sweeps `vram_experts_frac` (only without `device_cache_experts`) and `prefill_ubatch`, the prompt chunk, which applies with and without `prefill_stream`. Greedy output must match as for GGUF, here including a 32-token reply to a long prompt.
 - Golem fits as many experts per layer into VRAM as each model allows. `vram_reserve_gib` sets how much VRAM stays free, `device_cache_experts` asks for a number, which is adjusted with a warning to what fits and to the engine's minimum.
 - A stop can take up to two minutes. If a systemd unit runs Golem, set `TimeoutStopSec=180`: the default of 90 s can cut a stop short. Add `SuccessExitStatus=130 143`, the exit codes of a stop while the start model (`model`) loads. A stop while a request's model loads waits for the load, and exits with 3 if that takes too long.
-- Tested with GLM-5.3-Flash 2.5bpw, Qwen4-35B-A3B and DeepSeek-V4.1-Flash 2.9bpw. At least one layer of experts must fit in VRAM. Other models need a `chat_template.jinja` that does not use `bos_token` or `eos_token`.
+- Tested with GLM-5.3-Flash 2.5bpw, Qwen4-35B-A3B and DeepSeek-V4.1-Flash 2.9bpw. At least one layer of experts must fit in VRAM. Other models need a `chat_template.jinja`; a `bos_token` or `eos_token` it uses is read from the folder's `tokenizer_config.json`.
 - Known limits with DeepSeek-V4.1-Flash: `tool_choice: "required"` is not enforced, and a disk error while reading an Engram table can crash Golem (SIGBUS).
 
 ## Reasoning control
@@ -310,7 +310,7 @@ crates/        Rust workspace (golem-cli, -server, -engine, -llama-sys, -gguf,
                -model, -placement, -store, -plan, -api, -registry) + xtask
 scripts/       substrate build + hardware test scripts
 benchmarks/    community benchmark runner (bench.sh)
-docs/          tech-design.md (design doc, referenced across the codebase), procedures/
+docs/          tech-design.md (design doc, referenced across the codebase), procedures/ (e.g. comparing quants: nll-scoring.md)
 BENCHMARKS.md  community benchmark table + methodology
 ```
 
@@ -322,4 +322,4 @@ This repository is vibe-coded: built by Claude Opus 5/5.5 and GLM-5.3-Flash
 
 ## License
 
-See [`LICENSE`](LICENSE). The projects in `vendor/` keep their own. The EXL3 decoder in `vendor/llama.cpp` comes from [ranma.cpp](https://github.com/saturnsky/ranma.cpp) by Saturnsky and follows [ExLlamaV3](https://github.com/turboderp-org/exllamav3) by turboderp, both MIT.
+See [`LICENSE`](LICENSE). The projects in `vendor/` keep their own.

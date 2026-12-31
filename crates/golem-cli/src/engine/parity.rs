@@ -252,7 +252,8 @@ mod tests {
     fn parity_dump_records_hash_and_bytes_never_paths() {
         // Path-scrub policy (session-8): model identity is sha256 + byte size,
         // never a machine-local path.
-        let dir = scratch_dir("scrub");
+        let tmp = scratch_dir("scrub");
+        let dir = tmp.path();
         let model = dir.join("secret-model-name.gguf");
         std::fs::write(&model, b"weights").unwrap();
 
@@ -264,12 +265,12 @@ mod tests {
         let header = body.lines().next().unwrap();
         assert!(header.contains(&format!("\"model_sha256\":\"{sha}\"")));
         assert!(header.contains("\"model_bytes\":7"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn model_identity_matches_known_digest_and_size() {
-        let dir = scratch_dir("small");
+        let tmp = scratch_dir("small");
+        let dir = tmp.path();
         let model = dir.join("model.bin");
         std::fs::write(&model, b"hello parity\n").unwrap();
         let (sha, bytes) = model_identity(&[model], || Ok(())).unwrap();
@@ -280,14 +281,13 @@ mod tests {
         std::fs::write(&parts[1], b"parity\n").unwrap();
         let whole = model_identity(&parts, || Ok(())).unwrap();
         assert_eq!(whole, (SHA_SMALL.to_owned(), 13), "several files as one");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn the_hash_leaves_no_weights_in_the_page_cache() {
         // Not in the temporary folder, whose files live in the page cache.
-        let dir = Path::new("/var/tmp").join(format!("golem-uncached-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+        let dir = tmp.path();
         let model = dir.join("model.bin");
         std::fs::write(&model, vec![1; CHUNK_BYTES * 2 + 4096]).unwrap();
         // The kernel keeps a page that is not on the disk yet.
@@ -307,14 +307,14 @@ mod tests {
         let before = cached();
         model_identity(std::slice::from_ref(&model), || Ok(())).unwrap();
         let after = cached();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(before > 0, "nothing was cached to begin with");
         assert_eq!(after, 0);
     }
 
     #[test]
     fn an_interrupted_hash_stops_within_a_chunk() {
-        let dir = scratch_dir("interrupted");
+        let tmp = scratch_dir("interrupted");
+        let dir = tmp.path();
         let model = dir.join("model.bin");
         std::fs::write(&model, vec![0; CHUNK_BYTES * 3]).unwrap();
         let asked = std::cell::Cell::new(0);
@@ -329,18 +329,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.downcast::<Interrupted>().unwrap().0, 15);
         assert_eq!(asked.get(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn model_identity_streams_beyond_one_chunk() {
-        let dir = scratch_dir("chunked");
+        let tmp = scratch_dir("chunked");
+        let dir = tmp.path();
         let model = dir.join("model.bin");
         std::fs::write(&model, vec![0xA5u8; 20 << 20]).unwrap();
         let (sha, bytes) = model_identity(&[model], || Ok(())).unwrap();
         assert_eq!(sha, SHA_CHUNKED);
         assert_eq!(bytes, 20 << 20);
         assert!(bytes > 2 * CHUNK_BYTES as u64);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

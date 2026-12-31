@@ -82,10 +82,6 @@ pub(super) fn engine_config(
     }
     let facts =
         golem_plan::ModelFacts::from_gguf_kv(model, config.cache_type_k, config.cache_type_v)?;
-    if config.prefill_stream && facts.exl3_k_max > 0 {
-        eprintln!("golem: prefill streaming does not support EXL3 experts yet: off");
-        config.prefill_stream = false;
-    }
     let (snap, pool) = fit_ram(&facts, ram_free, &config)?;
     if pool != config.ram_experts_gib {
         eprintln!(
@@ -121,7 +117,7 @@ fn fit_ram(
     config: &EngineConfig,
 ) -> Result<(u64, u64), PlanInfeasible> {
     const GIB: u64 = 1 << 30;
-    let budget = ram_free.saturating_sub(4 * GIB);
+    let budget = ram_free.saturating_sub(golem_plan::RAM_HEADROOM);
     let input = golem_plan::PlanInput {
         ctx: config.n_ctx,
         parallel: config.parallel,
@@ -145,35 +141,27 @@ fn fit_ram(
         .sum();
     let pool = config.ram_experts_gib * GIB;
     let (floor, default) = golem_plan::snapshot_arena(facts, config.parallel, config.n_ctx);
-    let fits = |snap: u64, pool: u64| fixed + pool + snap <= budget;
-    let want = match config.snapshot_ram_bytes {
-        Some(n) if n > 0 && n < floor => {
-            return Err(PlanInfeasible(format!(
-                "--snapshot-ram-gib is {n} B, below the floor {floor} B (parallel {} × one \
-                 {}-token snapshot); raise it or pass 0 to disable snapshots",
-                config.parallel, config.n_ctx
-            )));
-        }
-        Some(n) => n,
-        None => default,
-    };
-    if fits(want, pool) {
-        return Ok((want, config.ram_experts_gib));
+    if let Some(n) = config.snapshot_ram_bytes
+        && n > 0
+        && n < floor
+    {
+        return Err(PlanInfeasible(format!(
+            "--snapshot-ram-gib is {n} B, below the floor {floor} B (parallel {} × one \
+             {}-token snapshot); raise it or pass 0 to disable snapshots",
+            config.parallel, config.n_ctx
+        )));
     }
-    // Only the planner default shrinks (toward the floor); an explicit size
-    // is the user's call. Then the pool gives way.
-    let snap = if config.snapshot_ram_bytes.is_none() {
-        if fits(floor, pool) {
-            return Ok((budget - fixed - pool, config.ram_experts_gib));
-        }
-        floor
-    } else {
-        want
-    };
-    let pool_room = budget.saturating_sub(fixed + snap) / GIB;
-    if config.ram_experts_gib > 0 && pool_room >= 1 {
-        return Ok((snap, pool_room.min(config.ram_experts_gib)));
+    if let Some((snap, room)) = golem_plan::shrink_to_fit(
+        budget,
+        fixed,
+        pool,
+        config.snapshot_ram_bytes,
+        floor,
+        default,
+    ) {
+        return Ok((snap, room / GIB));
     }
+    let snap = config.snapshot_ram_bytes.unwrap_or(floor);
     let per_slot = budget.saturating_sub(fixed + pool) / u64::from(config.parallel.max(1));
     let max_ctx = per_slot.saturating_sub(facts.rs_bytes) / facts.kv_per_token.max(1);
     Err(PlanInfeasible(format!(
@@ -335,7 +323,6 @@ pub(super) mod tests {
             rs_bytes: 152_630_000,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
-            exl3_k_max: 0,
         }
     }
 
@@ -384,15 +371,8 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::engine) fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "golem-cli-{}-{}-{tag}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("t")
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    pub(in crate::engine) fn scratch_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(tag).tempdir().unwrap()
     }
 
     #[test]
@@ -440,7 +420,8 @@ pub(super) mod tests {
 
     #[test]
     fn infer_defaults_discovers_manifest_and_keeps_explicit_flags() {
-        let dir = scratch_dir("infer");
+        let tmp = scratch_dir("infer");
+        let dir = tmp.path();
         let model = dir.join("model.gguf");
         std::fs::write(&model, b"not a gguf").unwrap();
         std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
@@ -505,7 +486,6 @@ pub(super) mod tests {
             config.manifest_path,
             Some(PathBuf::from("/elsewhere/manifest.json"))
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

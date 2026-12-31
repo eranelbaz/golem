@@ -53,8 +53,7 @@ pub mod dims {
 
 pub const DEFAULT_SEED: u64 = crate::tiny_moe::DEFAULT_SEED;
 
-const CHAT_TEMPLATE: &str =
-    include_str!("../../crates/golem-engine/tests/fixtures/qwen4-35b-a3b.jinja");
+const CHAT_TEMPLATE: &str = include_str!("../../crates/golem-model/templates/qwen4-35b-a3b.jinja");
 
 /// Generates the fixture under `.test-cache/tiny-qwen4exp/` and returns its
 /// path. Safe to call concurrently.

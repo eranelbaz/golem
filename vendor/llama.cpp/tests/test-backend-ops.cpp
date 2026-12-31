@@ -33,7 +33,6 @@
 #include <ctime>
 #include <future>
 #include <fstream>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1576,7 +1575,7 @@ struct test_case {
         static const size_t graph_nodes = 8192;
 
         ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead()*1024 + ggml_graph_overhead_custom(graph_nodes, false),
+            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead_custom(graph_nodes, false),
             /* .mem_base = */ NULL,
             /* .no_alloc = */ true,
         };
@@ -5713,282 +5712,6 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
-// GGML_OP_MUL_MAT_HAD (from ranma.cpp, MIT license)
-// The output holds the op and, behind it on dim 3, the same product built from ordinary ops:
-// mul(rot_in) -> Hadamard matmul -> mul_mat(_id) of the decoded F32 weight -> Hadamard matmul -> mul(rot_out).
-// err() compares the tested op with the composite and with the op of the reference backend.
-struct test_mul_mat_had : public test_case {
-    static constexpr int had = 128;
-
-    const ggml_type type_a;
-    const ggml_type type_rot;
-    const int64_t k;
-    const int64_t n;
-    const int64_t m;       // rows of b (no ids) or tokens (ids)
-    const int n_exp;       // experts of a (1 = 2D)
-    const int n_used;      // 0 = no ids
-    const bool bcast;      // ids: one b row per token, as for the gate and up experts
-    const ggml_prec prec;  // src1 precision
-
-    std::string vars() override {
-        return VARS_TO_STR9(type_a, type_rot, k, n, m, n_exp, n_used, bcast, prec);
-    }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return ggml_op_name(GGML_OP_MUL_MAT_HAD);
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    // 4.8e-7 is the bound of the 6 fp16 roundings of the ExLlamaV3 path; larger F16 batches run the F32 kernel
-    double max_nmse_err() override {
-        const bool fp16_kernel = prec == GGML_PREC_F16 && m <= 8 && (n_used > 0 || m > 1);
-        return fp16_kernel ? 4.8e-7 : 1e-9;
-    }
-
-    // the whole output within the limit, and every row within 10x of it: one input row is much larger than the others
-    double err(const float * a, const float * b, size_t n_all) override {
-        const size_t half = n_all/2;
-        double res = 0.0;
-        for (const float * ref : { b + half, b }) {
-            res = std::max(res, nmse(a, ref, half));
-            for (size_t i = 0; i < half; i += n) {
-                res = std::max(res, nmse(a + i, ref + i, n)/10.0);
-            }
-        }
-        return res;
-    }
-
-    test_mul_mat_had(ggml_type type_a, ggml_type type_rot, int64_t k, int64_t n, int64_t m, int n_exp, int n_used, bool bcast, ggml_prec prec)
-        : type_a(type_a), type_rot(type_rot), k(k), n(n), m(m), n_exp(n_exp), n_used(n_used), bcast(bcast), prec(prec) {
-        GGML_ASSERT(ggml_is_exl3(type_a) && (n_used > 0 || (n_exp == 1 && !bcast)));
-    }
-
-    ggml_tensor * hadamard(ggml_context * ctx, ggml_tensor * hm, ggml_tensor * cur) {
-        ggml_tensor * res = ggml_mul_mat(ctx, hm, ggml_reshape_2d(ctx, cur, had, ggml_nelements(cur)/had));
-        return ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
-    }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, n, n_exp);
-        ggml_set_name(a, "a");
-        // EXL3 has no row API, initialize_tensors() decodes the weight for the composite
-        ggml_tensor * af = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n_exp);
-        ggml_set_name(af, "a_f32");
-        ggml_tensor * rot_in = ggml_new_tensor_2d(ctx, type_rot, k, n_exp);
-        ggml_set_name(rot_in, "rot_in");
-        ggml_tensor * rot_out = ggml_new_tensor_2d(ctx, type_rot, n, n_exp);
-        ggml_set_name(rot_out, "rot_out");
-        ggml_tensor * hm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, had, had);
-        ggml_set_name(hm, "hadamard");
-
-        ggml_tensor * ids = nullptr;
-        ggml_tensor * b;
-        if (n_used > 0) {
-            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, m);
-            ggml_set_name(ids, "ids");
-            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, bcast ? 1 : n_used, m);
-        } else {
-            b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
-        }
-        ggml_set_name(b, "b");
-
-        ggml_tensor * out = ggml_mul_mat_had(ctx, a, b, rot_in, rot_out, ids, had);
-        ggml_set_name(out, "out_had");
-        GGML_ASSERT(ggml_prec_set_src(out, prec, 1));
-
-        ggml_tensor * rin  = ggml_cast(ctx, rot_in, GGML_TYPE_F32);
-        ggml_tensor * rout = ggml_cast(ctx, rot_out, GGML_TYPE_F32);
-        ggml_tensor * ref;
-        if (ids) {
-            ggml_tensor * ids_1d  = ggml_reshape_1d(ctx, ids, n_used*m);
-            ggml_tensor * rin_sel = ggml_reshape_3d(ctx, ggml_get_rows(ctx, rin, ids_1d), k, n_used, m);
-            ggml_tensor * x = ggml_mul(ctx, bcast ? ggml_repeat(ctx, b, rin_sel) : b, rin_sel);
-            ref = ggml_mul_mat_id(ctx, af, hadamard(ctx, hm, x), ids);
-            ref = ggml_mul(ctx, hadamard(ctx, hm, ref), ggml_reshape_3d(ctx, ggml_get_rows(ctx, rout, ids_1d), n, n_used, m));
-        } else {
-            ref = ggml_mul_mat(ctx, af, hadamard(ctx, hm, ggml_mul(ctx, b, rin)));
-            ref = ggml_mul(ctx, hadamard(ctx, hm, ref), rout);
-        }
-        ggml_set_name(ref, "out_ref");
-
-        out = ggml_concat(ctx, out, ref, 3);
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        std::default_random_engine rng(std::random_device{}());
-
-        for (const char * name : { "rot_in", "rot_out", "b" }) {
-            init_tensor_uniform(ggml_get_tensor(ctx, name));
-        }
-        ggml_tensor * b = ggml_get_tensor(ctx, "b");
-        std::vector<float> row(k);
-        for (float & v : row) {
-            v = 1e4f*std::normal_distribution<float>()(rng);
-        }
-        ggml_backend_tensor_set(b, row.data(), ggml_nbytes(b) - k*sizeof(float), k*sizeof(float));
-
-        std::vector<float> h(had*had);
-        for (int r = 0; r < had; r++) {
-            for (int i = 0; i < had; i++) {
-                int pop = 0;
-                for (int v = r & i; v; v >>= 1) {
-                    pop += v & 1;
-                }
-                h[r*had + i] = (pop % 2 ? -1.0f : 1.0f) / sqrtf((float) had);
-            }
-        }
-        ggml_backend_tensor_set(ggml_get_tensor(ctx, "hadamard"), h.data(), 0, h.size()*sizeof(float));
-
-        if (n_used > 0) {
-            std::vector<int32_t> perm(n_exp);
-            std::iota(perm.begin(), perm.end(), 0);
-            std::vector<int32_t> ids;
-            for (int64_t t = 0; t < m; t++) {
-                std::shuffle(perm.begin(), perm.end(), rng);
-                ids.insert(ids.end(), perm.begin(), perm.begin() + n_used);
-            }
-            ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), ids.data(), 0, ids.size()*sizeof(int32_t));
-        }
-
-        // random trellis bytes, and their decoded values for the composite
-        ggml_tensor * a  = ggml_get_tensor(ctx, "a");
-        ggml_tensor * af = ggml_get_tensor(ctx, "a_f32");
-        std::vector<uint8_t> bytes(ggml_nbytes(a));
-        for (auto & v : bytes) {
-            v = (uint8_t) rng();
-        }
-        ggml_backend_tensor_set(a, bytes.data(), 0, bytes.size());
-        std::vector<ggml_fp16_t> raw(128*k);
-        std::vector<float> rawf(128*k);
-        for (int64_t g = 0; g < n_exp*n/128; g++) {
-            ggml_exl3_decode_group(type_a, bytes.data() + g*128*a->nb[1], k, raw.data());
-            ggml_fp16_to_fp32_row(raw.data(), rawf.data(), 128*k);
-            ggml_backend_tensor_set(af, rawf.data(), g*128*af->nb[1], rawf.size()*sizeof(float));
-        }
-    }
-};
-
-// Decode speed of EXL3 weights (ggml_mul_mat_had) against block quants (ggml_mul_mat), one token. The weights are random
-// bytes: only the time counts.
-struct test_decode_perf : public test_case {
-    // y = W x or, with ids, W[ids] x
-    ggml_tensor * mul_mat(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) {
-        if (!ggml_is_exl3(w->type)) {
-            return ids ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x);
-        }
-        ggml_tensor *& rot_in  = rotations[w].first;
-        ggml_tensor *& rot_out = rotations[w].second;
-        if (rot_in == nullptr) {
-            rot_in  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, w->ne[0], w->ne[2]);
-            rot_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, w->ne[1], w->ne[2]);
-        }
-        return ggml_mul_mat_had(ctx, w, x, rot_in, rot_out, ids, 128);
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        std::vector<uint32_t> bytes(4*1024*1024);
-        for (uint32_t & v : bytes) {
-            v = rng();
-        }
-        const size_t chunk = bytes.size()*sizeof(uint32_t);
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->op != GGML_OP_NONE || t->type == GGML_TYPE_I32) {
-                continue;
-            }
-            if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) {
-                init_tensor_uniform(t);
-                continue;
-            }
-            for (size_t offs = 0; offs < ggml_nbytes(t); offs += chunk) {
-                ggml_backend_tensor_set(t, bytes.data(), offs, std::min(chunk, ggml_nbytes(t) - offs));
-            }
-        }
-        reinit_perf_iter(ctx);
-    }
-
-    std::mt19937 rng{0};
-    std::map<ggml_tensor *, std::pair<ggml_tensor *, ggml_tensor *>> rotations;
-};
-
-struct test_mul_mat_decode : public test_decode_perf {
-    const ggml_type type;
-    const int64_t k;
-    const int64_t n;
-
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_DECODE"; }
-    std::string vars() override { return VARS_TO_STR3(type, k, n); }
-    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2*k*n; }
-
-    test_mul_mat_decode(ggml_type type, int64_t k, int64_t n) : type(type), k(k), n(n) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        return mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, n), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1), nullptr);
-    }
-};
-
-// the routed experts of a whole decode step of GLM-5.3-Flash: 42 layers, 8 of 288 experts, gate and up -> GLU -> down.
-// All layers use the experts of one weight set; the reported time is that of the 42 layers.
-struct test_moe_ffn_decode : public test_decode_perf {
-    static constexpr int n_layer = 42, n_exp = 288, n_used = 8, n_embd = 4096, n_ff = 2048;
-
-    const ggml_type type_gate_up;
-    const ggml_type type_down;
-
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_FFN_DECODE"; }
-    std::string vars() override { return VARS_TO_STR2(type_gate_up, type_down); }
-    // eval_perf() repeats the last node up to 100 GFLOP: this keeps it at one
-    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 200'000'000'000; }
-
-    test_moe_ffn_decode(ggml_type type_gate_up, ggml_type type_down) : type_gate_up(type_gate_up), type_down(type_down) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type_gate_up, n_embd, n_ff, n_exp);
-        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type_gate_up, n_embd, n_ff, n_exp);
-        ggml_tensor * down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_exp);
-        ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, 1);
-        for (int il = 0; il < n_layer; il++) {
-            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
-            ggml_tensor * u = mul_mat(ctx, up, cur, ids);
-            ggml_tensor * g = mul_mat(ctx, gate, cur, ids);
-            cur = mul_mat(ctx, down, ggml_swiglu_split(ctx, g, u), ids);
-            if (il < n_layer - 1) {
-                cur = ggml_view_3d(ctx, cur, n_embd, 1, 1, cur->nb[1], cur->nb[2], 0);
-            }
-        }
-        return cur;
-    }
-
-    void reinit_perf_iter(ggml_context * ctx) override {
-        std::vector<int32_t> ids(n_exp);
-        std::iota(ids.begin(), ids.end(), 0);
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I32) {
-                std::shuffle(ids.begin(), ids.end(), rng);
-                ggml_backend_tensor_set(t, ids.data(), 0, n_used*sizeof(int32_t));
-            }
-        }
-    }
-};
-
-static void add_mul_mat_had_cases(std::vector<std::unique_ptr<test_case>> & cases) {
-    const std::array<int64_t, 2> shapes[] = { {4096, 2048}, {2048, 4096}, {256, 384} };
-    for (ggml_type t : { GGML_TYPE_EXL3_M2H, GGML_TYPE_EXL3_M5, GGML_TYPE_EXL3_M6 }) {
-        for (const auto & s : shapes) {
-            for (ggml_prec prec : { GGML_PREC_F32, GGML_PREC_F16 }) {
-                for (int m : { 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 64 }) {
-                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 1, 0, false, prec));  // ordinary
-                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 16, 8, false, prec)); // down
-                    cases.emplace_back(new test_mul_mat_had(t, GGML_TYPE_F16, s[0], s[1], m, 16, 8, true, prec));  // gate, up
-                }
-            }
-        }
-    }
-}
-
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -9939,8 +9662,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
-    add_mul_mat_had_cases(test_cases);
-
     // unary ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
@@ -12370,28 +12091,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-
-    // GLM-5.3-Flash decode: EXL3 2.5bpw against the types of UD-IQ3_XXS
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_EXL3_M2H, GGML_TYPE_EXL3_M2H));
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S));
-    const struct { int64_t k, n; ggml_type exl3, gguf; } decode_weights[] = {
-        {  4096,   8192, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // KDA q, k, v
-        {  8192,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // KDA output
-        { 16384,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // MLA output
-        {  4096,   2048, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // shared experts gate, up
-        {  2048,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // shared experts down
-        {  4096,  12288, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // dense FFN gate, up
-        { 12288,   4096, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // dense FFN down
-        {  4096,   1536, GGML_TYPE_EXL3_M5, GGML_TYPE_Q6_K }, // MLA q_a
-        {  1536,  16384, GGML_TYPE_EXL3_M5, GGML_TYPE_Q8_0 }, // MLA q_b
-        {  4096,    512, GGML_TYPE_EXL3_M5, GGML_TYPE_Q8_0 }, // MLA kv_a
-        {  1536,   4096, GGML_TYPE_EXL3_M6, GGML_TYPE_Q8_0 }, // indexer q_b
-        {  4096, 154880, GGML_TYPE_EXL3_M6, GGML_TYPE_Q6_K }, // output
-    };
-    for (const auto & w : decode_weights) {
-        test_cases.emplace_back(new test_mul_mat_decode(w.exl3, w.k, w.n));
-        test_cases.emplace_back(new test_mul_mat_decode(w.gguf, w.k, w.n));
-    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
