@@ -132,9 +132,10 @@ pub trait Engine: Sync {
         parent: &str,
     ) -> Result<Measured, Box<dyn Error>>;
 
-    /// A small model on disk that only this engine detects.
+    /// A small model on disk that only this engine detects, written into
+    /// `dir` if it is not a cached one.
     #[cfg(test)]
-    fn sample(&self) -> PathBuf;
+    fn sample(&self, dir: &Path) -> PathBuf;
 }
 
 /// Every engine.
@@ -291,8 +292,8 @@ pub(crate) mod tests {
         name.parse().unwrap()
     }
 
-    fn folder(name: &str, quant: Option<&str>) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("golem-mode-{}-{name}", std::process::id()));
+    fn folder(root: &Path, name: &str, quant: Option<&str>) -> std::path::PathBuf {
+        let d = root.join(name);
         std::fs::create_dir_all(&d).unwrap();
         if let Some(q) = quant {
             std::fs::write(d.join("quantization_config.json"), q).unwrap();
@@ -302,11 +303,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_folder_is_exl3_only_when_its_config_says_so() {
-        let exl3 = folder("a", Some(r#"{"quant_method": "exl3", "bits": 2.56}"#));
-        let awq = folder("b", Some(r#"{"quant_method": "awq"}"#));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exl3 = folder(root, "a", Some(r#"{"quant_method": "exl3", "bits": 2.56}"#));
+        let awq = folder(root, "b", Some(r#"{"quant_method": "awq"}"#));
         assert_eq!(Mode::of(&exl3), Some(mode("exl3")));
         assert_eq!(Mode::of(&awq), None);
-        assert_eq!(Mode::of(&folder("c.gguf", None)), None);
+        assert_eq!(Mode::of(&folder(root, "c.gguf", None)), None);
         assert_eq!(Mode::of(Path::new("/nonexistent/m")), None);
         assert_eq!(Mode::of(&exl3.join("quantization_config.json")), None);
         assert_eq!(wrong_kind(&exl3, mode("gguf")), Some(mode("exl3")));
@@ -338,7 +341,8 @@ pub(crate) mod tests {
             let engine = engine_of(path).unwrap();
             crate::profile::probe(&engine.weight_files(path).unwrap(), &engine.pin())
         };
-        let d = folder("fp", Some(r#"{"quant_method": "exl3"}"#));
+        let tmp = tempfile::tempdir().unwrap();
+        let d = folder(tmp.path(), "fp", Some(r#"{"quant_method": "exl3"}"#));
         let at = std::time::UNIX_EPOCH + Duration::from_secs(70);
         for name in ["b.safetensors", "a.safetensors", "config.json"] {
             let f = std::fs::File::create(d.join(name)).unwrap();
@@ -427,7 +431,8 @@ pub(crate) mod tests {
             assert!(texts.insert(e.model()), "{name}: {} twice", e.model());
             assert!(!e.model().is_empty(), "{name}");
 
-            let sample = e.sample();
+            let tmp = tempfile::tempdir().unwrap();
+            let sample = e.sample(tmp.path());
             let found: Vec<_> = ENGINES
                 .iter()
                 .filter(|e| e.detects(&sample))
@@ -445,13 +450,14 @@ pub(crate) mod tests {
 
     #[test]
     fn no_engine_detects_what_is_not_a_model() {
-        let text = folder("foreign", None).join("text");
+        let tmp = tempfile::tempdir().unwrap();
+        let text = folder(tmp.path(), "foreign", None).join("text");
         std::fs::write(&text, "not a model").unwrap();
         let empty = text.with_file_name("empty");
         std::fs::write(&empty, "").unwrap();
         for path in [
             Path::new("/nonexistent/m"),
-            &folder("no-model", None),
+            &folder(tmp.path(), "no-model", None),
             &text,
             &empty,
         ] {

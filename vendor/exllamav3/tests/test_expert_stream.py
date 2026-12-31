@@ -103,6 +103,15 @@ def test_a_guess_that_fails_while_the_expert_is_needed_is_read_again(stream):
     assert held(stream, 5) == [6]
 
 
+def test_a_guess_that_failed_is_no_ram_hit(stream):
+    fail(stream, 2)
+    stream.predicted = {5}
+    stream.prefetch()
+    stream.ram_read[stream.ram_of[5]].exception()
+    assert stream._bring_in([5]) == (1, 0)
+    assert held(stream, 5) == [6]
+
+
 def test_a_smaller_expert_is_read_and_copied_at_its_own_size(stream):
     stream.spans = [SPAN - 1000]
     stream.vram.fill_(0xee)

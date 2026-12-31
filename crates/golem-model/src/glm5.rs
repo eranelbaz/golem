@@ -19,9 +19,7 @@ impl Model for Glm5 {
     /// The folder's needs a filter llama.cpp's jinja lacks, which breaks tool
     /// calls; this is the one its GGUF files carry.
     fn exl3_template(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../golem-engine/tests/fixtures/glm-5.3-flash.jinja"
-        ))
+        Some(include_str!("../templates/glm-5.3-flash.jinja"))
     }
 
     /// `head_count_kv == 0` marks a recurrent (KDA) layer. Target, 11 MLA

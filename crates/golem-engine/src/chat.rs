@@ -109,16 +109,30 @@ impl ChatTemplates {
         let src = src.map(|s| cstr(s, "template")).transpose()?;
         // SAFETY: model is a live llama_model; a NULL override selects its metadata.
         let p = unsafe {
-            raw::golem_chat_init(model, src.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()))
+            raw::golem_chat_init(
+                model,
+                src.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
         };
         Self::wrap(p)
     }
 
     /// Templates from a jinja source, without a model (no BOS/EOS tokens).
     pub fn from_source(src: &str) -> Result<Self, EngineError> {
+        Self::from_source_with(src, "", "")
+    }
+
+    /// [`Self::from_source`] with the template's `bos_token` and `eos_token`.
+    pub fn from_source_with(src: &str, bos: &str, eos: &str) -> Result<Self, EngineError> {
         let src = cstr(src, "template")?;
-        // SAFETY: NULL model is allowed with a non-empty override; src is live.
-        let p = unsafe { raw::golem_chat_init(std::ptr::null(), src.as_ptr()) };
+        let (bos, eos) = (cstr(bos, "bos_token")?, cstr(eos, "eos_token")?);
+        // SAFETY: NULL model is allowed with a non-empty override; src, bos and
+        // eos are live for the call.
+        let p = unsafe {
+            raw::golem_chat_init(std::ptr::null(), src.as_ptr(), bos.as_ptr(), eos.as_ptr())
+        };
         Self::wrap(p)
     }
 
@@ -241,7 +255,7 @@ impl Drop for OutputParser {
 mod tests {
     use super::*;
 
-    const GLM: &str = include_str!("../tests/fixtures/glm-5.3-flash.jinja");
+    const GLM: &str = include_str!("../../golem-model/templates/glm-5.3-flash.jinja");
     const DS41: &str = include_str!("../tests/fixtures/deepseek-v4.1-flash-1017.jinja");
 
     fn tools() -> String {
@@ -409,7 +423,8 @@ mod tests {
         assert!(p.contains("weather in Paris?<|assistant|>"), "{p}");
     }
 
-    const DS41_1214: &str = include_str!("../tests/fixtures/deepseek-v4.1-flash-1214.jinja");
+    const DS41_1214: &str =
+        include_str!("../../golem-model/templates/deepseek-v4.1-flash-1214.jinja");
 
     #[test]
     fn deepseek_v41_1214_tool_calls_parse_and_trigger_on_dsml() {
@@ -476,7 +491,7 @@ mod tests {
 mod no_think_tests {
     use super::*;
 
-    const GLM: &str = include_str!("../tests/fixtures/glm-5.3-flash.jinja");
+    const GLM: &str = include_str!("../../golem-model/templates/glm-5.3-flash.jinja");
 
     fn tools() -> String {
         serde_json::json!([{"type":"function","function":{"name":"get_weather","parameters":{
@@ -513,7 +528,7 @@ mod no_think_tests {
     #[test]
     fn no_think_prefills_empty_think_block_gguf_fixture() {
         let t = ChatTemplates::from_source(include_str!(
-            "../../golem-engine/tests/fixtures/glm-5.3-flash.jinja"
+            "../../golem-model/templates/glm-5.3-flash.jinja"
         ))
         .unwrap();
         let r = t.render(&user(), None, None, false, None, true).unwrap();
@@ -612,7 +627,7 @@ mod no_think_tests {
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
     }
 
-    const QWEN4: &str = include_str!("../tests/fixtures/qwen4-35b-a3b.jinja");
+    const QWEN4: &str = include_str!("../../golem-model/templates/qwen4-35b-a3b.jinja");
 
     #[test]
     fn qwen4_no_think_renders_compact_closed_think_block() {

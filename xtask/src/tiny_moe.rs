@@ -39,10 +39,7 @@ pub fn cached_fixture() -> PathBuf {
     std::fs::create_dir_all(&cache).unwrap();
     let p = cache.join("tiny-moe-320.gguf");
     if !p.exists() {
-        let tmp = cache.join(format!("tiny-moe-320-{}.gguf.tmp", std::process::id()));
-        let f = std::fs::File::create(&tmp).unwrap();
-        generate(&mut std::io::BufWriter::new(f), DEFAULT_SEED).unwrap();
-        std::fs::rename(&tmp, &p).unwrap();
+        publish(&p, |w| generate(w, DEFAULT_SEED).map(drop)).unwrap();
     }
     p
 }
@@ -58,15 +55,10 @@ pub fn cached_eos_fixture() -> PathBuf {
     std::fs::create_dir_all(&cache).unwrap();
     let p = cache.join(format!("tiny-moe-320-eos{EARLY_EOS_TOKEN}.gguf"));
     if !p.exists() {
-        let tmp = cache.join(format!("tiny-moe-320-eos-{}.gguf.tmp", std::process::id()));
-        let f = std::fs::File::create(&tmp).unwrap();
-        generate_with_eos(
-            &mut std::io::BufWriter::new(f),
-            DEFAULT_SEED,
-            Some(EARLY_EOS_TOKEN),
-        )
+        publish(&p, |w| {
+            generate_with_eos(w, DEFAULT_SEED, Some(EARLY_EOS_TOKEN)).map(drop)
+        })
         .unwrap();
-        std::fs::rename(&tmp, &p).unwrap();
     }
     p
 }
@@ -390,25 +382,32 @@ pub(crate) fn push_f32(
     ));
 }
 
-/// Writes a GGUF to `path` via a per-process temp file and rename; a
-/// concurrent generator winning the rename is fine, its bytes are identical.
+/// Publishes a fixture at `path` atomically and never replaces one: a model's
+/// fingerprint covers its mtime, so the first concurrent generator wins.
+pub(crate) fn publish(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::io::BufWriter<&std::fs::File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let tmp = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(dir)?;
+    let mut w = std::io::BufWriter::new(tmp.as_file());
+    write(&mut w)?;
+    w.flush()?;
+    drop(w);
+    match tmp.persist_noclobber(path) {
+        Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => Err(e.error),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn write_gguf_atomic(
     path: &std::path::Path,
     kvs: &[GgufKv],
     tensors: &[(GgufTensorMeta, Vec<u8>)],
 ) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("gguf.{}.tmp", std::process::id()));
-    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    crate::gguf::write_gguf(&mut w, kvs, tensors)?;
-    w.flush()?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        if !path.exists() {
-            return Err(e);
-        }
-    }
-    Ok(())
+    publish(path, |w| gguf::write_gguf(w, kvs, tensors).map(drop))
 }
 
 pub(crate) fn kv(key: &str, value: GgufValue) -> GgufKv {
@@ -426,6 +425,20 @@ mod tests {
         let mut buf = Vec::new();
         let data_start = generate(&mut buf, DEFAULT_SEED).unwrap();
         (buf, data_start)
+    }
+
+    /// A model's fingerprint covers its mtime, so a late generator must not
+    /// replace a fixture another test is already using.
+    #[test]
+    fn a_published_fixture_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
+        write_gguf_atomic(&p, &[], &[]).unwrap();
+        let old = std::time::UNIX_EPOCH;
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(old).unwrap();
+        write_gguf_atomic(&p, &[], &[]).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), old);
     }
 
     #[test]

@@ -63,7 +63,6 @@ struct llama_context {
     // Golem ABI v5 seam: explicit detach of this context's scheduler
     // attachment (decrements the ctx's attach refcount).
     void golem_detach();
-    int32_t golem_take_compute_error();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -435,7 +434,6 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
-    bool exl3_verified     = false;
 
     // perf
     mutable int64_t t_start_us  = 0;

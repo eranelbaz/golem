@@ -71,13 +71,15 @@ struct golem_chat {
 
 extern "C" {
 
-golem_chat * golem_chat_init(const llama_model * model, const char * tmpl_override) {
+golem_chat * golem_chat_init(const llama_model * model, const char * tmpl_override,
+                             const char * bos, const char * eos) {
     if (!model && (!tmpl_override || !*tmpl_override)) {
         return nullptr;
     }
     try {
         auto * c = new golem_chat();
-        c->tmpls = common_chat_templates_init(model, tmpl_override ? tmpl_override : "");
+        c->tmpls = common_chat_templates_init(model, tmpl_override ? tmpl_override : "",
+                                              bos ? bos : "", eos ? eos : "");
         return c;
     } catch (...) {
         return nullptr;

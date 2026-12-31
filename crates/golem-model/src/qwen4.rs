@@ -22,9 +22,7 @@ impl Model for Qwen4 {
     /// The folder has a Python encoder instead of a template; this is the one
     /// its GGUF files carry, which renders the same prompts.
     fn exl3_template(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../golem-engine/tests/fixtures/qwen4-35b-a3b.jinja"
-        ))
+        Some(include_str!("../templates/qwen4-35b-a3b.jinja"))
     }
 
     fn state(&self, h: &Header<'_>) -> Result<StateTerms, ModelError> {

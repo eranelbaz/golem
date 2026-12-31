@@ -51,9 +51,8 @@ fn drive_steps(hooks: &p3_glue::SessionHooks, n_steps: u32, layers: &[i32]) {
 
 #[test]
 fn trace_records_one_row_per_layer_per_step_and_round_trips() {
-    let dir = std::env::temp_dir().join(format!("golem-trace-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("trace.tsv");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace.tsv");
 
     let hooks = p3_glue::enable(&cfg(Some(path.clone()))).expect("pooled enable with trace");
     hooks.set_scoring(true); // Session::new arms it after the self-check
@@ -108,7 +107,6 @@ fn trace_records_one_row_per_layer_per_step_and_round_trips() {
         );
         assert_eq!(ids.join(","), want, "routed ids per step: {row}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -134,7 +132,8 @@ fn trace_disabled_writes_nothing() {
 /// `EngineConfig::routing_trace` and flushes per turn end (mirrors the CSV).
 #[test]
 fn engine_config_carries_the_trace_path() {
-    let p = std::env::temp_dir().join(format!("golem-trace-cfg-{}.tsv", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("trace.tsv");
     let c = cfg(Some(p.clone()));
     assert_eq!(c.routing_trace.as_deref(), Some(p.as_path()));
     // Sanity: the default is off.
@@ -143,8 +142,9 @@ fn engine_config_carries_the_trace_path() {
 
 #[test]
 fn gate_weights_attach_to_the_layers_decode_record() {
-    let hooks = p3_glue::enable(&cfg(Some(std::env::temp_dir().join("golem-gw.tsv"))))
-        .expect("pooled enable with trace");
+    let dir = tempfile::tempdir().unwrap();
+    let hooks =
+        p3_glue::enable(&cfg(Some(dir.path().join("gw.tsv")))).expect("pooled enable with trace");
     hooks.set_scoring(true);
     let ids: [i32; 2] = [3, 5];
     p3_glue::routing(

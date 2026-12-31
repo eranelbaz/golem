@@ -7,29 +7,12 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
-fn unique_fixture_root(tag: &str) -> PathBuf {
-    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "golem-pin-gate-fixture-{}-{id}-{tag}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create fixture root");
-    dir
-}
-
-struct FixtureGuard(PathBuf);
-impl Drop for FixtureGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn unique_fixture_root() -> tempfile::TempDir {
+    tempfile::tempdir().expect("create fixture root")
 }
 
 fn make_fixture(root: &Path) {
@@ -132,36 +115,36 @@ fn shell_outer_digest(dir: &Path) -> String {
 
 #[test]
 fn empty_tree_streams_and_digests_agree_with_shell() {
-    let dir = unique_fixture_root("empty");
-    let _guard = FixtureGuard(dir.clone());
+    let tmp = unique_fixture_root();
+    let dir = tmp.path();
 
-    let rust_stream = golem_llama_sys::pin_gate::hash_stream(&dir).expect("rust stream");
+    let rust_stream = golem_llama_sys::pin_gate::hash_stream(dir).expect("rust stream");
     assert!(
         rust_stream.is_empty(),
         "rust gate emitted output for an empty tree"
     );
     assert_eq!(
         rust_stream,
-        shell_stream(&dir),
+        shell_stream(dir),
         "empty tree: shell stream must be empty too (xargs -r — no `…  -` stdin-hash line)"
     );
 
-    let rust_digest = golem_llama_sys::pin_gate::content_hash(&dir).expect("rust digest");
+    let rust_digest = golem_llama_sys::pin_gate::content_hash(dir).expect("rust digest");
     assert_eq!(
         rust_digest,
-        shell_outer_digest(&dir),
+        shell_outer_digest(dir),
         "empty tree: outer digests diverge"
     );
 }
 
 #[test]
 fn rust_gate_stream_is_byte_identical_to_shell() {
-    let dir = unique_fixture_root("stream");
-    let _guard = FixtureGuard(dir.clone());
-    make_fixture(&dir);
+    let tmp = unique_fixture_root();
+    let dir = tmp.path();
+    make_fixture(dir);
 
-    let rust_stream = golem_llama_sys::pin_gate::hash_stream(&dir).expect("rust stream");
-    let shell = shell_stream(&dir);
+    let rust_stream = golem_llama_sys::pin_gate::hash_stream(dir).expect("rust stream");
+    let shell = shell_stream(dir);
 
     if rust_stream != shell {
         for (i, (r, s)) in rust_stream
@@ -186,12 +169,12 @@ fn rust_gate_stream_is_byte_identical_to_shell() {
 
 #[test]
 fn rust_gate_outer_digest_agrees_with_shell() {
-    let dir = unique_fixture_root("digest");
-    let _guard = FixtureGuard(dir.clone());
-    make_fixture(&dir);
+    let tmp = unique_fixture_root();
+    let dir = tmp.path();
+    make_fixture(dir);
 
-    let rust_digest = golem_llama_sys::pin_gate::content_hash(&dir).expect("rust digest");
-    let shell_digest = shell_outer_digest(&dir);
+    let rust_digest = golem_llama_sys::pin_gate::content_hash(dir).expect("rust digest");
+    let shell_digest = shell_outer_digest(dir);
 
     assert_eq!(
         rust_digest, shell_digest,
@@ -201,11 +184,11 @@ fn rust_gate_outer_digest_agrees_with_shell() {
 
 #[test]
 fn fixture_digest_matches_recorded_anchor() {
-    let dir = unique_fixture_root("anchor");
-    let _guard = FixtureGuard(dir.clone());
-    make_fixture(&dir);
+    let tmp = unique_fixture_root();
+    let dir = tmp.path();
+    make_fixture(dir);
 
-    let rust_digest = golem_llama_sys::pin_gate::content_hash(&dir).expect("digest");
+    let rust_digest = golem_llama_sys::pin_gate::content_hash(dir).expect("digest");
     assert_eq!(
         rust_digest, ANCHOR_FIXTURE_DIGEST,
         "fixture digest moved — either the fixture layout changed (update the \

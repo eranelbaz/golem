@@ -160,17 +160,18 @@ pub fn sampled_sha256(path: &Path) -> Result<Vec<String>, DigestError> {
 mod tests {
     use super::*;
 
-    fn file(tag: &str, bytes: &[u8]) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("golem-digest-{tag}-{}", std::process::id()));
+    fn file(tag: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(tag);
         std::fs::write(&p, bytes).unwrap();
-        p
+        (dir, p)
     }
 
     #[test]
     fn sampled_windows_span_first_and_last_mib() {
         let len = 3 << 20;
         let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-        let p = file("span", &bytes);
+        let (_dir, p) = file("span", &bytes);
         let w = sampled_sha256(&p).unwrap();
         assert_eq!(w.len(), SAMPLES as usize);
         assert_eq!(w[0], sha256_hex(&bytes[..1 << 20]));
@@ -180,7 +181,7 @@ mod tests {
 
     #[test]
     fn short_and_empty_files_repeat_one_window() {
-        let p = file("short", &[7u8; 4096]);
+        let (_dir, p) = file("short", &[7u8; 4096]);
         let w = sampled_sha256(&p).unwrap();
         assert!(w.iter().all(|h| *h == sha256_hex(&[7u8; 4096])));
         std::fs::write(&p, b"").unwrap();
@@ -192,7 +193,7 @@ mod tests {
     #[test]
     fn full_hash_is_chunk_invariant_and_reports_mismatch() {
         let bytes: Vec<u8> = (0..100_003u32).map(|i| (i % 251) as u8).collect();
-        let p = file("full", &bytes);
+        let (_dir, p) = file("full", &bytes);
         let want = sha256_hex(&bytes);
         for chunk in [1, 7, 4096, CHUNK_BYTES] {
             verify_sha256(&p, &want, chunk).unwrap();

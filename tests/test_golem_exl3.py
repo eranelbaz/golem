@@ -12,8 +12,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 import golem_exl3
-from golem_exl3 import (GIB, Broken, Lines, Overflow, Weights, cache_options, default_reserve, expert_room,
-                        experts_per_layer, finish, lark, serve, split_ram, split_snapshots)
+from golem_exl3 import (GIB, Broken, Lines, Overflow, Weights, cache_options, expert_room, experts_per_layer,
+                        finish, lark, serve, split_snapshots)
 
 CARD = 25753026560                  # RX 7900 XTX
 FREE = 86 * GIB
@@ -29,8 +29,6 @@ def per_layer(weights, reserve, wanted = 0, frac = 1.0, total = CARD, ctx = 4096
 
 
 def test_the_reserve_and_the_model_decide_how_many_experts_fit():
-    assert default_reserve(CARD) == 3 * GIB // 2
-    assert default_reserve(100 * GIB) == 100 * GIB // 100 * 6
     assert (per_layer(GLM, 1.5), per_layer(GLM, 4)) == (39, 31)
     assert per_layer(QWEN4, 1.5) == 256                 # every expert fits: no streaming
     assert per_layer(QWEN4, 4) == 223
@@ -52,34 +50,6 @@ def test_explicit_experts_are_clamped_to_what_fits_and_to_the_minimum():
             per_layer(GLM, reserve, frac = frac)
 
 
-def ram(available = FREE, lockable = sys.maxsize, experts = GLM.experts, wanted = 0, snapshots = None,
-        state = GLM.state, overcommit = False):
-    pool, saved, notes = split_ram(available, lockable, experts, wanted, snapshots, state, overcommit)
-    return pool / GIB, saved / GIB, len(notes)
-
-
-def test_ram_follows_the_rules_for_gguf():
-    assert ram(wanted = 40) == (40, 2, 0)
-    assert ram() == (64, 2, 0)                          # three quarters of free RAM, whole GiB
-    assert ram(experts = QWEN4.experts, wanted = 24)[0] == QWEN4.experts / GIB
-    assert ram(experts = 0) == (0, 2, 0)
-    # Saved state gives way first when its size is the default, then the pool
-    assert ram(wanted = 77, state = GIB) == (77, 1, 0)
-    assert ram(wanted = 80, state = GIB) == (77, 1, 1)
-    assert ram(wanted = 77, snapshots = 4 * GIB) == (74, 4, 1)
-    assert ram(wanted = 200, overcommit = True)[0] == GLM.experts / GIB
-    # The lock limit
-    assert ram(lockable = 10 * GIB) == (8, 2, 0)
-    with pytest.raises(ValueError, match = "locked memory"):
-        ram(lockable = 10 * GIB, wanted = 40)
-    with pytest.raises(ValueError, match = "locked memory"):
-        ram(lockable = 0)
-    with pytest.raises(ValueError, match = "below one full conversation"):
-        ram(snapshots = GIB, state = 2 * GIB)
-    with pytest.raises(ValueError, match = "free RAM"):
-        ram(available = 9 * GIB, wanted = 40)
-
-
 def test_state_grows_with_parallel():
     two = GLM.times(2)
     assert (two.state, two.recurrent, two.other) == (2 * GLM.state, 2 * GLM.recurrent, GLM.other)
@@ -91,14 +61,6 @@ def test_two_long_conversations_need_a_small_reserve():
     assert [per_layer(two, reserve, ctx = 131072) for reserve in (1.5, 3)] == [21, 17]
     with pytest.raises(ValueError, match = "at most 4 experts per layer fit"):
         per_layer(two, 7, ctx = 131072)
-
-
-def test_saved_state_default_and_minimum_follow_parallel():
-    four = Weights(0, state = GIB, recurrent = 0, experts = 0, layers = 0, count = 0, largest = 0).times(4)
-    assert ram(experts = 0, state = four.state) == (0, 8, 0)
-    assert ram(experts = 0, state = four.state, snapshots = 4 * GIB) == (0, 4, 0)
-    with pytest.raises(ValueError, match = "below one full conversation"):
-        ram(experts = 0, state = four.state, snapshots = 3 * GIB)
 
 
 def test_weigh_gives_the_size_of_one_conversation():
@@ -229,8 +191,8 @@ class ExpertReadError(OSError):
 def test_load_takes_what_golem_sends():
     """The other end's list is in `every_setting_reaches_the_engine` in worker/exl3.rs"""
     assert set(inspect.signature(golem_exl3.Engine.load).parameters) == {
-        "self", "model", "path", "engram_dir", "ctx", "ram_experts_gib", "device_cache_experts", "vram_experts_frac", "vram_reserve",
-        "cache_types", "prefill_ubatch", "snapshot_ram", "parallel", "coresident", "overcommit", "others", "replicas", "ratios"}
+        "self", "model", "path", "engram_dir", "ctx", "device_cache_experts", "vram_experts_frac", "vram_reserve",
+        "cache_types", "prefill_ubatch", "parallel", "coresident", "others", "replicas", "ratios", "host", "fit"}
 
 
 def test_only_failures_that_would_repeat_are_fatal():
@@ -269,13 +231,13 @@ class FakeEngine:
         self.calls, self.dead = [], False
         self.running = {}
 
-    def load(self, model, **settings):
+    def load(self, model, fit = None, **settings):
         self.calls.append(("load", model, settings))
         if model == "bad":
             raise AssertionError("expert stream: gateless experts are not supported")
         return {"notes": ["a note"], "locked": 4096}
 
-    def plan(self, model, **settings):
+    def plan(self, model, fit = None, **settings):
         return {"per_layer": 3}
 
     def unload(self, model):
@@ -357,6 +319,39 @@ def test_a_plan_gets_its_reply(link):
     ask, reply, _ = link
     ask(op = "plan", model = "m")
     assert reply() == {"event": "planned", "per_layer": 3}
+
+
+def test_a_load_asks_golem_to_fit_the_ram(link):
+    ask, reply, engine = link
+    engine.load = lambda model, fit, **_: {"fitted": fit(1, 2, 3, 4)}
+    question = {"event": "fit", "available": 1, "lockable": 2, "experts": 3, "state": 4}
+    ask(op = "load", model = "m")
+    assert reply() == question
+    ask(op = "fit", pool = 5, snapshots = 6, notes = ["n"])
+    assert reply() == {"event": "loaded", "fitted": [5, 6, ["n"]]}
+    ask(op = "load", model = "m")
+    assert reply() == question
+    ask(op = "fit", error = "no room")
+    assert reply() == {"event": "error", "kind": "infeasible", "message": "no room"}
+
+
+def test_a_golem_that_is_gone_during_a_fit_ends_the_loop():
+    a, b = socket.socketpair()
+    a.settimeout(10)
+    engine = FakeEngine()
+    engine.load = lambda fit, **_: fit(1, 2, 3, 4)
+    thread = threading.Thread(target = serve, args = (b, engine), daemon = True)
+    thread.start()
+    with a.makefile("r") as replies:
+        assert json.loads(replies.readline()) == {"event": "ready"}
+        a.sendall(b'{"op": "load", "model": "m"}\n')
+        assert json.loads(replies.readline())["event"] == "fit"
+        a.shutdown(socket.SHUT_WR)
+        assert replies.read() == ""
+    thread.join(10)
+    a.close()
+    b.close()
+    assert not thread.is_alive() and engine.calls == [("close",)]
 
 
 def test_failures_get_one_reply_after_the_cleanup_and_the_loop_goes_on(link):
@@ -747,14 +742,33 @@ def fake_fork(monkeypatch):
     monkeypatch.setattr(golem_exl3, "hide_control_tokens", lambda _: None)
 
     def load(engine, parallel = 2, others = (0, 0), ram_experts_gib = 40, replicas = {}, ratios = (), op = "load",
-             device_cache_experts = 0, vram_experts_frac = 1.0, prefill_ubatch = 2048, **card):
-        return getattr(engine, op)("m", "", None, ctx = 4096, ram_experts_gib = ram_experts_gib,
-                                   device_cache_experts = device_cache_experts, vram_experts_frac = vram_experts_frac,
-                                   vram_reserve = 2 * GIB, cache_types = "f16/f16",
-                                   prefill_ubatch = prefill_ubatch, snapshot_ram = None, coresident = False,
-                                   overcommit = False, parallel = parallel, others = others, replicas = replicas,
-                                   ratios = ratios, **card)
+             device_cache_experts = 0, vram_experts_frac = 1.0, prefill_ubatch = 2048, fit = None, **card):
+        def room(available, lockable, experts, state):
+            return min(ram_experts_gib * GIB or experts, experts), max(2 * GIB, 2 * state), []
+
+        return getattr(engine, op)("m", "", None, ctx = 4096, device_cache_experts = device_cache_experts,
+                                   vram_experts_frac = vram_experts_frac, vram_reserve = 2 * GIB,
+                                   cache_types = "f16/f16", prefill_ubatch = prefill_ubatch, coresident = False,
+                                   parallel = parallel, others = others, replicas = replicas, ratios = ratios,
+                                   host = 3 * GIB, fit = fit or room, **card)
     return made, config, load
+
+
+def test_the_page_cache_is_dropped_for_the_weights_only(tmp_path, monkeypatch):
+    for name in ("a.safetensors", "b.safetensors", "config.json"):
+        (tmp_path / name).write_bytes(b"x")
+    dropped = []
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, start, length, advice: dropped.append(
+        (os.path.basename(os.readlink(f"/proc/self/fd/{fd}")), start, length, advice)))
+    golem_exl3.drop_page_cache(str(tmp_path))
+    assert sorted(dropped) == [(n, 0, 0, os.POSIX_FADV_DONTNEED) for n in ("a.safetensors", "b.safetensors")]
+
+
+def test_a_load_turns_cpu_offload_off(fake_fork):
+    _, config, load = fake_fork
+    config.infer_params.moe_cpu_offload, config.infer_params.moe_cpu_split = 3, 2
+    load(golem_exl3.Engine())
+    assert (config.infer_params.moe_cpu_offload, config.infer_params.moe_cpu_split) == (0, 0)
 
 
 def test_a_plan_sizes_the_model_without_loading_it(fake_fork):
@@ -768,7 +782,7 @@ def test_a_plan_sizes_the_model_without_loading_it(fake_fork):
     assert reply == dict(total = CARD, others = 0, reserve = 2 * GIB, driver = golem_exl3.DRIVER,
                          work = golem_exl3.work_bytes(4096, 2048), other_weights = weights.other, state = 2 * GIB,
                          experts_vram = per_layer * weights.layers * golem_exl3.slot_size(weights), count = weights.count,
-                         pool = 40 * GIB, snapshots = 4 * GIB, host = golem_exl3.HOST, notes = [])
+                         pool = 40 * GIB, snapshots = 4 * GIB, host = 3 * GIB, notes = [])
     assert made["closed"] and engine.models == {} and "generator" not in made
 
 
@@ -833,10 +847,6 @@ def test_read_paths_needs_a_pool(fake_fork, monkeypatch):
     assert config.infer_params.moe_stream_ratios == [2, 1]
     assert config.infer_params.moe_stream_ram_gib >= 1
     with monkeypatch.context() as m:
-        m.setattr(golem_exl3, "lockable_ram", lambda: 0)
-        with pytest.raises(ValueError, match = "locked memory"):
-            load(golem_exl3.Engine(), ram_experts_gib = 0, ratios = [2, 1])
-    with monkeypatch.context() as m:
         m.setattr(golem_exl3, "card_memory", lambda *_: (1024 * GIB, 0))
         with pytest.raises(ValueError, match = "read_paths needs the RAM expert pool"):
             load(golem_exl3.Engine(), parallel = 1, ratios = [2, 1])
@@ -888,7 +898,22 @@ def test_a_load_reports_what_it_needs(fake_fork, monkeypatch):
     assert weighed == [2] and split == [2 * GIB]
     assert limits == [(CARD - 4 * GIB - 2 * GIB - golem_exl3.DRIVER) / CARD]
     assert reply["vram"] == golem_exl3.DRIVER + golem_exl3.work_bytes(4096, 2048) + 2 * GIB
-    assert reply["ram"] == golem_exl3.HOST + 44 * GIB
+    assert reply["ram"] == 3 * GIB + 44 * GIB
+
+
+def test_the_fit_gets_the_free_ram_and_the_models_sizes(fake_fork):
+    _, _, load = fake_fork
+    asked = []
+
+    def fit(*sizes):
+        asked.append(sizes)
+        return 40 * GIB, 4 * GIB, ["a note"]
+
+    plan = load(golem_exl3.Engine(), 2, (0, 10 * GIB), op = "plan", fit = fit)
+    assert asked == [(FREE - 10 * GIB, sys.maxsize, golem_exl3.whole_pool(replace(GLM, state = GIB)), 2 * GIB)]
+    assert (plan["pool"], plan["snapshots"], plan["notes"]) == (40 * GIB, 4 * GIB, ["a note"])
+    load(golem_exl3.Engine(), 2, (0, 100 * GIB), op = "plan", fit = fit)
+    assert asked[-1][0] == 0
 
 
 def test_a_request_becomes_a_job_with_its_own_id(monkeypatch):

@@ -40,9 +40,8 @@ async fn two_turns_one_header_no_rows_from_a_failed_turn() {
         Ok("process-per-test"),
         "run under cargo nextest: a pooled session needs its own process"
     );
-    let dir = std::env::temp_dir().join(format!("golem-turn-sinks-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (csv, trace) = (dir.join("t.csv"), dir.join("t.tsv"));
+    let dir = tempfile::tempdir().unwrap();
+    let (csv, trace) = (dir.path().join("t.csv"), dir.path().join("t.tsv"));
     let cfg = golem_engine::config::EngineConfig {
         ram_experts_gib: 1,
         device_cache_experts: 4,
@@ -128,7 +127,6 @@ async fn two_turns_one_header_no_rows_from_a_failed_turn() {
             .start;
         xtask::replay::Trace::parse("serve", &text, lead, &geo).expect("replay parses it");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -140,12 +138,10 @@ fn recording_is_refused_with_parallel_above_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sink_without_its_recorder_is_refused() {
-    let p = std::env::temp_dir().join(format!("golem-sink-{}.tsv", std::process::id()));
     let sinks = TurnSinks {
-        trace: Some(std::fs::File::create(&p).unwrap()),
+        trace: Some(tempfile::tempfile().unwrap()),
         ..TurnSinks::default()
     };
-    let _ = std::fs::remove_file(&p);
     let r = tokio::task::spawn_blocking(move || {
         golem_server::spawn_worker(golem_server::test_engine_config(), sinks)
     })

@@ -121,7 +121,16 @@ pub(super) fn plan(
         None => Exl3Engine.default_name(&start.path)?,
     };
     let parallel = start.layers.get(args.parallel, "parallel", 1)?;
-    let config = plan_config(&name, &start.path, &engine, &start.layers, base, parallel)?;
+    let mut config = plan_config(&name, &start.path, &engine, &start.layers, base, parallel)?;
+    if args.vram_gib.is_some()
+        && start
+            .layers
+            .opt(engine.vram_reserve_gib, "vram_reserve_gib")?
+            .is_none()
+        && let Some(total) = card(args).vram_total
+    {
+        config.vram_reserve_bytes = Some(golem_plan::default_vram_reserve(total));
+    }
     let running = golem_registry::Registry::open()?.list_live()?;
     let others = running
         .iter()
@@ -196,8 +205,8 @@ mod tests {
 
     #[test]
     fn a_plan_never_rehashes_the_model() {
-        let d = std::env::temp_dir().join(format!("golem-exl3-{}-quick", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
         std::fs::write(
             d.join("quantization_config.json"),
             r#"{"quant_method": "exl3"}"#,
@@ -208,7 +217,7 @@ mod tests {
             ..crate::config::Layers::none()
         };
         let engine = engine_args(&args(&["plan"])).unwrap();
-        let c = plan_config("a", &d, &engine, &l, &l, 1).unwrap();
+        let c = plan_config("a", d, &engine, &l, &l, 1).unwrap();
         assert!(!c.full_verify);
     }
 

@@ -963,14 +963,8 @@ mod tests {
         }
     }
 
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "golem-xtask-parity-compare-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch_dir(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(tag).tempdir().unwrap()
     }
 
     fn write_dump(dir: &std::path::Path, name: &str, contents: &str) -> PathBuf {
@@ -1453,10 +1447,11 @@ mod tests {
     fn guard_non_contiguous_positions_surfaces_as_exit2_through_files() {
         // Through execute(): a dump whose steps are not contiguous from 0 is
         // rejected at parse time — exit-2-class, before any pairing happens.
-        let dir = scratch_dir("t2-pos");
+        let tmp = scratch_dir("t2-pos");
+        let dir = tmp.path();
         let cli = Cli::T2 {
-            a: write_dump(&dir, "a.jsonl", &t2_dump("cpu", 4, &[(0, 5, 1.0, 0.5)])),
-            b: write_dump(&dir, "b.jsonl", &t2_dump("hip", 4, &[(7, 5, 1.0, 0.5)])),
+            a: write_dump(dir, "a.jsonl", &t2_dump("cpu", 4, &[(0, 5, 1.0, 0.5)])),
+            b: write_dump(dir, "b.jsonl", &t2_dump("hip", 4, &[(7, 5, 1.0, 0.5)])),
             epsilon: 0.01,
             threshold_pct: 100.0,
             gpu_dev_bound: None,
@@ -1714,11 +1709,12 @@ mod tests {
 
     #[test]
     fn execute_t2_exact_emits_deterministic_report_line() {
-        let dir = scratch_dir("t2-exact");
+        let tmp = scratch_dir("t2-exact");
+        let dir = tmp.path();
         let text = t2_dump("cpu", 4, &[(0, 5, 1.0, 0.5), (1, 6, 2.0, 0.25)]);
         let cli = Cli::T2 {
-            a: write_dump(&dir, "a.jsonl", &text),
-            b: write_dump(&dir, "b.jsonl", &text),
+            a: write_dump(dir, "a.jsonl", &text),
+            b: write_dump(dir, "b.jsonl", &text),
             epsilon: 0.01,
             threshold_pct: 100.0,
             gpu_dev_bound: None,
@@ -1738,14 +1734,15 @@ mod tests {
 
     #[test]
     fn execute_t2_divergence_emits_single_first_divergence_record() {
-        let dir = scratch_dir("t2-div");
+        let tmp = scratch_dir("t2-div");
+        let dir = tmp.path();
         // pos0 diverges tolerantly (gap_a 0.125 < eps 0.25); pos1 matches and
         // lands in post_split.
         let a = t2_dump("cpu", 4, &[(0, 5, 1.0, 0.875), (1, 6, 2.0, 0.5)]);
         let b = t2_dump("hip", 4, &[(0, 7, 1.0, 0.5), (1, 6, 2.0, 0.5)]);
         let cli = Cli::T2 {
-            a: write_dump(&dir, "a.jsonl", &a),
-            b: write_dump(&dir, "b.jsonl", &b),
+            a: write_dump(dir, "a.jsonl", &a),
+            b: write_dump(dir, "b.jsonl", &b),
             epsilon: 0.25,
             threshold_pct: 100.0,
             gpu_dev_bound: None,
@@ -1764,15 +1761,16 @@ mod tests {
 
     #[test]
     fn execute_t1_emits_report_and_guards_are_usage_errors() {
-        let dir = scratch_dir("t1");
+        let tmp = scratch_dir("t1");
+        let dir = tmp.path();
         let cli = Cli::T1 {
             a: write_dump(
-                &dir,
+                dir,
                 "a.jsonl",
                 &t1_dump("cpu", "fp32", &[(0, 1.0), (1, 2.0)]),
             ),
             b: write_dump(
-                &dir,
+                dir,
                 "b.jsonl",
                 &t1_dump("hip", "fp32", &[(0, 1.0), (1, 2.25)]),
             ),
@@ -1788,7 +1786,7 @@ mod tests {
         let cli = Cli::T1 {
             a: dir.join("a.jsonl"),
             b: write_dump(
-                &dir,
+                dir,
                 "c.jsonl",
                 &t1_dump("hip", "fp32", &[(0, 1.0), (7, 2.25)]),
             ),
@@ -1807,10 +1805,11 @@ mod tests {
 
     #[test]
     fn execute_t2_guard_through_files_is_usage_error() {
-        let dir = scratch_dir("t2-guard");
+        let tmp = scratch_dir("t2-guard");
+        let dir = tmp.path();
         let cli = Cli::T2 {
-            a: write_dump(&dir, "a.jsonl", &t2_dump("cpu", 4, &[(0, 5, 1.0, 0.5)])),
-            b: write_dump(&dir, "b.jsonl", &t2_dump("hip", 5, &[(0, 5, 1.0, 0.5)])),
+            a: write_dump(dir, "a.jsonl", &t2_dump("cpu", 4, &[(0, 5, 1.0, 0.5)])),
+            b: write_dump(dir, "b.jsonl", &t2_dump("hip", 5, &[(0, 5, 1.0, 0.5)])),
             epsilon: 0.01,
             threshold_pct: 100.0,
             gpu_dev_bound: None,

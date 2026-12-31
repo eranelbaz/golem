@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::Path;
 
 use golem_gguf::{
-    KvVal, blk_of, ggml_row_bytes, is_exl3, kv_int, kv_str, live_layers, read_kvs, shard_path,
+    KvVal, blk_of, ggml_row_bytes, kv_int, kv_str, live_layers, read_kvs, shard_path,
     tensor_entries,
 };
 pub use golem_model::{KvCacheType, kv_cache_types};
@@ -15,6 +15,12 @@ use serde::Serialize;
 
 /// Loader + activations host overhead (§10, starts at 2 GiB until measured).
 pub const HOST_OVERHEAD: u64 = 2 << 30;
+
+/// RAM left free for the rest of the system (§10).
+pub const RAM_HEADROOM: u64 = 4 << 30;
+
+/// RAM of the exl3 engine's process besides expert pool and saved state.
+pub const HOST_RAM: u64 = 4 << 30;
 
 /// A `ModelFacts` / plan failure.
 #[derive(Debug, thiserror::Error)]
@@ -77,8 +83,6 @@ pub struct ModelFacts {
     /// ctx below which llama skips indexer scoring (`n_ctx > top_k + kpool
     /// − 1`) and attention runs dense; 0 without an indexer.
     pub dense_below_ctx: u32,
-    /// Widest input of an EXL3 expert plane; 0 without EXL3 experts.
-    pub exl3_k_max: u32,
 }
 
 impl ModelFacts {
@@ -126,7 +130,6 @@ impl ModelFacts {
             rs_bytes: 0,
             sparse_attn_layers: 0,
             dense_below_ctx: 0,
-            exl3_k_max: 0,
         };
         let mut expert_blk = vec![false; live.end as usize];
         for i in 0..count {
@@ -146,10 +149,6 @@ impl ModelFacts {
                 match (t.expert_kind(), blk) {
                     (Some(_), Some(b)) => {
                         expert_blk[b as usize] = true;
-                        if is_exl3(t.ggml_type) {
-                            let k = u32::try_from(t.dims[0]).unwrap_or(u32::MAX);
-                            m.exl3_k_max = m.exl3_k_max.max(k);
-                        }
                         m.expert_bytes_total += bytes;
                         m.max_plane_stride =
                             m.max_plane_stride.max(bytes / u64::from(m.n_expert.max(1)));
@@ -271,23 +270,6 @@ impl WsModel {
             .max(self.score_per_ubatch_ctx_token.saturating_mul(ctx));
         self.base.max(b.saturating_mul(u64::from(ubatch)))
     }
-}
-
-/// Scratch of the largest EXL3 expert matmul: the rotated input as F32, one
-/// row per routed (token, expert), plus the device pool's 5% margin. Target,
-/// ubatch 2048: 2048 × 8 × 4096 × 4 B × 1.05 = 281,857,229 B. The 8 MiB on
-/// top covers the op's routing table, 2 MiB rounding and first use.
-#[must_use]
-pub fn exl3_scratch_bytes(m: &ModelFacts, ubatch: u32) -> u64 {
-    if m.exl3_k_max == 0 {
-        return 0;
-    }
-    let rows = u64::from(ubatch) * u64::from(m.top_k);
-    let bytes = rows.saturating_mul(u64::from(m.exl3_k_max) * 4);
-    bytes
-        .saturating_mul(21)
-        .div_ceil(20)
-        .saturating_add(8 << 20)
 }
 
 /// Fitted on RX 7900 XTX, GLM-5.3-Flash UD-IQ3_XXS, flash attention on, KV
@@ -585,10 +567,7 @@ pub fn vram_terms(m: &ModelFacts, mach: &Machine, i: &PlanInput) -> Vec<Term> {
         },
         Term {
             name: "ws",
-            bytes: i
-                .ws
-                .bytes(i.ctx, i.prefill_ubatch, m.dense_below_ctx)
-                .saturating_add(exl3_scratch_bytes(m, i.prefill_ubatch)),
+            bytes: i.ws.bytes(i.ctx, i.prefill_ubatch, m.dense_below_ctx),
         },
         Term {
             name: "stream_slabs",
@@ -797,9 +776,256 @@ pub fn ram_terms(m: &ModelFacts, mach: &Machine, i: &PlanInput) -> Vec<Term> {
     ]
 }
 
+/// §10 RAM admission: `fixed + pool + snapshots ≤ budget`. The default
+/// snapshot size (`snapshots` is `None`) shrinks toward `floor` first, then
+/// the pool shrinks.
+///
+/// Returns `(snapshot bytes, pool bytes)`, all arguments in bytes; a shrunk
+/// pool is rounded down to whole GiB, and `result.1 < pool` means it shrank.
+/// `None` when the request does not fit and there is no pool to shrink, or less
+/// than 1 GiB of it would remain.
+#[must_use]
+pub fn shrink_to_fit(
+    budget: u64,
+    fixed: u64,
+    pool: u64,
+    snapshots: Option<u64>,
+    floor: u64,
+    default: u64,
+) -> Option<(u64, u64)> {
+    let fits = |snap: u64| fixed.saturating_add(pool).saturating_add(snap) <= budget;
+    let want = snapshots.unwrap_or(default);
+    if fits(want) {
+        return Some((want, pool));
+    }
+    // An explicit size is the user's call.
+    let snap = match snapshots {
+        Some(n) => n,
+        None if fits(floor) => return Some((budget - fixed - pool, pool)),
+        None => floor,
+    };
+    let room = budget.saturating_sub(fixed.saturating_add(snap)) >> 30;
+    (pool > 0 && room >= 1).then(|| (snap, (room << 30).min(pool)))
+}
+
+/// What the exl3 engine reports, and the settings, for [`exl3_fit_ram`].
+#[derive(Debug, Clone, Copy)]
+pub struct Exl3Ram {
+    /// RAM counted as free.
+    pub available: u64,
+    /// RAM the process may still lock.
+    pub lockable: u64,
+    /// Bytes of a pool holding every expert; 0 for a model on the card whole.
+    pub experts: u64,
+    /// One full conversation per parallel request.
+    pub state: u64,
+    /// `ram_experts_gib`; 0 derives the pool.
+    pub wanted_gib: u64,
+    /// `snapshot_ram_gib` in bytes, when set.
+    pub snapshot_ram: Option<u64>,
+    /// Skip the free-RAM check.
+    pub overcommit: bool,
+}
+
+/// `(expert pool, saved state, notes)` of an exl3 model in bytes, by the rules
+/// for GGUF.
+///
+/// # Errors
+/// Why the model does not fit.
+pub fn exl3_fit_ram(i: &Exl3Ram) -> Result<(u64, u64, Vec<String>), String> {
+    const GIB: u64 = 1 << 30;
+    let gib = |b: u64| b as f64 / GIB as f64;
+    let default = (2 * GIB).max(i.state.saturating_mul(2));
+    let snapshots = i.snapshot_ram.unwrap_or(default);
+    if snapshots > 0 && snapshots < i.state {
+        return Err(format!(
+            "snapshot_ram_gib is below one full conversation per parallel request ({:.2} GiB); \
+             raise it, or 0 for none",
+            gib(i.state)
+        ));
+    }
+    let mut pool = 0;
+    if i.experts > 0 && i.wanted_gib > 0 {
+        pool = i.wanted_gib.saturating_mul(GIB).min(i.experts);
+        if pool.saturating_add(snapshots) > i.lockable {
+            return Err(format!(
+                "ram_experts_gib {} and {:.1} GiB of saved state are above the limit for locked \
+                 memory ({:.1} GiB): raise it (ulimit -l, LimitMEMLOCK) or lower them",
+                i.wanted_gib,
+                gib(snapshots),
+                gib(i.lockable)
+            ));
+        }
+    } else if i.experts > 0 {
+        let lockable = i.lockable.saturating_sub(snapshots);
+        if lockable < GIB {
+            return Err(format!(
+                "the limit for locked memory ({:.1} GiB) leaves no room for an expert pool next \
+                 to {:.1} GiB of saved state: raise it (ulimit -l, LimitMEMLOCK)",
+                gib(i.lockable),
+                gib(snapshots)
+            ));
+        }
+        let free = i.available.saturating_mul(3) / 4;
+        let cap = free.min(lockable).min((i.experts / GIB + 1) * GIB);
+        pool = (cap / GIB * GIB).min(i.experts);
+    }
+    if i.overcommit {
+        return Ok((pool, snapshots, Vec::new()));
+    }
+    let short = |snapshots: u64| {
+        format!(
+            "not enough free RAM: {:.1} GiB, of which {:.1} GiB for saved state",
+            gib(i.available),
+            gib(snapshots)
+        )
+    };
+    // Also refuses a model that needs neither pool nor saved state.
+    if i.available < RAM_HEADROOM + HOST_RAM {
+        return Err(short(i.snapshot_ram.unwrap_or(i.state)));
+    }
+    let budget = i.available - RAM_HEADROOM - HOST_RAM;
+    let (saved, room) = shrink_to_fit(budget, 0, pool, i.snapshot_ram, i.state, default)
+        .ok_or_else(|| short(i.snapshot_ram.unwrap_or(i.state)))?;
+    if i.experts > 0 && room < GIB {
+        return Err(short(saved));
+    }
+    let mut notes = Vec::new();
+    if room < pool {
+        notes.push(format!(
+            "RAM short: expert pool shrunk {:.0} -> {:.0} GiB",
+            gib(pool),
+            gib(room)
+        ));
+    }
+    Ok((room, saved, notes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const G: u64 = 1 << 30;
+
+    fn gib(g: f64) -> u64 {
+        (g * G as f64) as u64
+    }
+
+    fn exl3() -> Exl3Ram {
+        Exl3Ram {
+            available: 86 * G,
+            lockable: i64::MAX as u64,
+            experts: gib(89.01),
+            state: gib(0.21),
+            wanted_gib: 0,
+            snapshot_ram: None,
+            overcommit: false,
+        }
+    }
+
+    /// (pool, saved state, number of notes)
+    fn fitted(i: Exl3Ram) -> (u64, u64, usize) {
+        let (pool, saved, notes) = exl3_fit_ram(&i).unwrap();
+        (pool, saved, notes.len())
+    }
+
+    fn refused(i: Exl3Ram, why: &str) {
+        let e = exl3_fit_ram(&i).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+
+    #[test]
+    fn exl3_ram_follows_the_rules_for_gguf() {
+        let wanted = |wanted_gib| Exl3Ram {
+            wanted_gib,
+            ..exl3()
+        };
+        assert_eq!(fitted(wanted(40)), (40 * G, 2 * G, 0));
+        // Three quarters of free RAM, whole GiB.
+        assert_eq!(fitted(exl3()), (64 * G, 2 * G, 0));
+        let small = Exl3Ram {
+            experts: gib(15.15),
+            ..wanted(24)
+        };
+        assert_eq!(fitted(small).0, gib(15.15));
+        let whole = Exl3Ram {
+            experts: 0,
+            ..exl3()
+        };
+        assert_eq!(fitted(whole), (0, 2 * G, 0));
+        // Saved state gives way first when its size is the default, then the pool.
+        let full = |wanted_gib| Exl3Ram {
+            state: G,
+            ..wanted(wanted_gib)
+        };
+        assert_eq!(fitted(full(77)), (77 * G, G, 0));
+        assert_eq!(fitted(full(80)), (77 * G, G, 1));
+        let asked = Exl3Ram {
+            snapshot_ram: Some(4 * G),
+            ..wanted(77)
+        };
+        assert_eq!(fitted(asked), (74 * G, 4 * G, 1));
+        let over = Exl3Ram {
+            overcommit: true,
+            ..wanted(200)
+        };
+        assert_eq!(fitted(over).0, gib(89.01));
+    }
+
+    #[test]
+    fn exl3_ram_keeps_the_lock_limit_and_one_conversation() {
+        let locked = |lockable, wanted_gib| Exl3Ram {
+            lockable,
+            wanted_gib,
+            ..exl3()
+        };
+        assert_eq!(fitted(locked(10 * G, 0)), (8 * G, 2 * G, 0));
+        refused(locked(10 * G, 40), "locked memory");
+        refused(locked(0, 0), "locked memory");
+        // Below the snapshots.
+        refused(locked(G, 0), "locked memory");
+        refused(
+            Exl3Ram {
+                snapshot_ram: Some(G),
+                state: 2 * G,
+                ..exl3()
+            },
+            "below one full conversation",
+        );
+        refused(
+            Exl3Ram {
+                available: 9 * G,
+                wanted_gib: 40,
+                ..exl3()
+            },
+            "free RAM",
+        );
+        for snapshot_ram in [None, Some(0)] {
+            refused(
+                Exl3Ram {
+                    available: 8 * G - 1,
+                    experts: 0,
+                    state: 0,
+                    snapshot_ram,
+                    ..exl3()
+                },
+                "free RAM",
+            );
+        }
+    }
+
+    #[test]
+    fn exl3_saved_state_default_and_minimum_follow_parallel() {
+        let four = |snapshot_ram| Exl3Ram {
+            experts: 0,
+            state: 4 * G,
+            snapshot_ram,
+            ..exl3()
+        };
+        assert_eq!(fitted(four(None)), (0, 8 * G, 0));
+        assert_eq!(fitted(four(Some(4 * G))), (0, 4 * G, 0));
+        refused(four(Some(3 * G)), "below one full conversation");
+    }
 
     fn glm() -> ModelFacts {
         ModelFacts {
@@ -815,7 +1041,6 @@ mod tests {
             rs_bytes: 152_630_000,
             sparse_attn_layers: 11,
             dense_below_ctx: 2_052,
-            exl3_k_max: 0,
         }
     }
     fn box24() -> Machine {
@@ -866,28 +1091,6 @@ mod tests {
             get(&off.vram, "device_expert_cache") - get(&on.vram, "device_expert_cache"),
             330_301_440
         );
-    }
-
-    #[test]
-    fn exl3_experts_add_scratch_to_the_workspace() {
-        let exl3 = ModelFacts {
-            exl3_k_max: 4096,
-            ..glm()
-        };
-        for (ubatch, scratch) in [(2048, 290_245_837), (4096, 572_103_066)] {
-            let i = PlanInput {
-                prefill_ubatch: ubatch,
-                ..PlanInput::default()
-            };
-            let ws = |m| get(&plan(m, &box24(), &i).vram, "ws");
-            assert_eq!(ws(&exl3) - ws(&glm()), scratch);
-        }
-        let absurd = ModelFacts {
-            exl3_k_max: u32::MAX,
-            top_k: u32::MAX,
-            ..glm()
-        };
-        assert!(exl3_scratch_bytes(&absurd, u32::MAX) > 1 << 59);
     }
 
     #[test]

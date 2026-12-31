@@ -16,8 +16,10 @@ typedef struct golem_chat golem_chat;
 
 // Templates from `model` metadata (chatml when it ships none), or from
 // `tmpl_override` when non-NULL and non-empty (`model` may then be NULL).
-// NULL on failure, or when both are absent.
-golem_chat * golem_chat_init(const struct llama_model * model, const char * tmpl_override);
+// NULL on failure, or when both are absent. `bos`/`eos` (may be NULL) are the
+// template's `bos_token`/`eos_token` without a `model`, which else provides them.
+golem_chat * golem_chat_init(const struct llama_model * model, const char * tmpl_override,
+                             const char * bos, const char * eos);
 
 // messages/tools/tool_choice are OpenAI JSON (tools/tool_choice may be NULL;
 // tool_choice is "auto"|"none"|"required" or {"type":"function","function":{"name":..}}).

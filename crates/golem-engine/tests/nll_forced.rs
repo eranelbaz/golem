@@ -28,7 +28,8 @@ fn score(sch: &mut Scheduler, d: &[i32]) -> Vec<f64> {
 
 #[test]
 fn matches_the_logits_dump() {
-    let path = std::env::temp_dir().join(format!("golem-nll-{}.gkld", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dump.gkld");
     let cfg = EngineConfig {
         kld_dump: Some(path.clone()),
         ignore_eos: true,
@@ -39,7 +40,6 @@ fn matches_the_logits_dump() {
     let got = score(&mut sch, &d);
     sch.session().finish_kld().unwrap();
     let raw = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
     let n_vocab = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
     let rows: Vec<_> = raw[8..].chunks((n_vocab + 1) * 4).collect();
     assert_eq!((got.len(), rows.len()), (63, 63));

@@ -68,8 +68,8 @@ fn generated_file_loads_in_pinned_substrate() {
     } else {
         check_pin_stamp();
     }
-    let _cleanup = temp_dir("m12-load");
-    let dir = _cleanup.0.clone();
+    let tmp = temp_dir("m12-load");
+    let dir = tmp.path();
     let model = dir.join("tiny-moe.gguf");
     let st = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["gen-tiny-moe", "--out", model.to_str().unwrap()])

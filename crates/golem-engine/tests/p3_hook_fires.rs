@@ -219,9 +219,9 @@ fn trampolines_allocate_nothing_in_steady_state() {
 
 /// Page-padded tiny-moe copy plus a one-replica manifest (store-backed pool),
 /// as in `knobs_tiny_moe.rs`.
-fn manifest_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("golem-p3-hook-fires-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn manifest_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let model = dir.join("tiny-moe-320.gguf");
     let mut bytes = std::fs::read(tiny_moe_path()).unwrap();
     bytes.resize(bytes.len().next_multiple_of(4096), 0);
@@ -254,7 +254,7 @@ fn manifest_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
     });
     let p = dir.join("manifest.json");
     std::fs::write(&p, m.to_string()).unwrap();
-    (model, p)
+    (tmp, model, p)
 }
 
 /// Store-backed decode: every counted step misses and pages expert 3 in
@@ -266,7 +266,7 @@ fn manifest_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
 /// on this path; one allocation per unit would be 336 heap ops per token.
 #[test]
 fn store_backed_decode_allocates_nothing_on_any_thread() {
-    let (model, manifest) = manifest_fixture();
+    let (_dir, model, manifest) = manifest_fixture();
     let cfg = EngineConfig {
         model_path: model,
         manifest_path: Some(manifest),

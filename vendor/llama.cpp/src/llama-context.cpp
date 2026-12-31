@@ -109,22 +109,6 @@ static void llama_verify_hadamard_graph(
     }
 }
 
-// check that the graph uses every EXL3 weight with its rotations
-static void llama_verify_exl3_graph(ggml_cgraph * gf, const llama_weight_aux_map & waux) {
-    std::set<const ggml_tensor *> used;
-    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-        const ggml_tensor * node = ggml_graph_node(gf, i);
-        if (node->op == GGML_OP_MUL_MAT_HAD) {
-            used.insert(node->src[0]->view_src ? node->src[0]->view_src : node->src[0]);
-        }
-    }
-    for (const auto & [w, aux] : waux) {
-        if (!used.count(w)) {
-            throw std::runtime_error(format("EXL3 weight '%s' is not used by a Hadamard matmul in this graph", w->name));
-        }
-    }
-}
-
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -2687,10 +2671,6 @@ ggml_cgraph * llama_context::graph_reserve(
         llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
         hadamard_verified = true;
     }
-    if (!exl3_verified && gf && !model.waux.empty()) {
-        llama_verify_exl3_graph(gf, model.waux);
-        exl3_verified = true;
-    }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
@@ -2731,7 +2711,6 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
-        /*.waux        =*/ &model.waux,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -2808,7 +2787,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (!golem_is_expert_matmul(node) || node->src[0] != dst) {
+    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
     }
 
@@ -4764,12 +4743,4 @@ void llama_golem_context_detach(struct llama_context * ctx) {
         return;
     }
     ctx->golem_detach();
-}
-
-int32_t llama_context::golem_take_compute_error() {
-    return golem_sched_take_compute_error(sched.get());
-}
-
-int32_t llama_golem_take_compute_error(struct llama_context * ctx) {
-    return ctx == NULL ? 0 : ctx->golem_take_compute_error();
 }

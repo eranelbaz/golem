@@ -357,13 +357,11 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    fn write_temp_model(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("golem-xtask-gguf-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("m.gguf");
+    fn write_temp_model(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
         std::fs::write(&p, bytes).unwrap();
-        p
+        (dir, p)
     }
 
     fn arch_only_bytes() -> Vec<u8> {
@@ -374,10 +372,6 @@ mod tests {
         let mut buf = Vec::new();
         write_gguf(&mut buf, &kvs, &[]).unwrap();
         buf
-    }
-
-    fn cleanup(p: &std::path::Path) {
-        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
@@ -398,27 +392,24 @@ mod tests {
         ];
         let mut buf = Vec::new();
         write_gguf(&mut buf, &kvs, &[]).unwrap();
-        let p = write_temp_model("happy", &buf);
+        let (_dir, p) = write_temp_model(&buf);
         assert_eq!(read_arch(&p).unwrap(), "glm4moe");
-        cleanup(&p);
     }
 
     #[test]
     fn read_arch_rejects_bad_magic() {
-        let p = write_temp_model("badmagic", b"NOPE");
+        let (_dir, p) = write_temp_model(b"NOPE");
         let err = read_arch(&p).unwrap_err();
         assert!(err.contains("bad magic"), "{err}");
-        cleanup(&p);
     }
 
     #[test]
     fn read_arch_rejects_wrong_version() {
         let mut b = arch_only_bytes();
         b[4..8].copy_from_slice(&2u32.to_le_bytes());
-        let p = write_temp_model("badver", &b);
+        let (_dir, p) = write_temp_model(&b);
         let err = read_arch(&p).unwrap_err();
         assert!(err.contains("version 2"), "{err}");
-        cleanup(&p);
     }
 
     #[test]
@@ -429,10 +420,9 @@ mod tests {
         }];
         let mut buf = Vec::new();
         write_gguf(&mut buf, &kvs, &[]).unwrap();
-        let p = write_temp_model("noarch", &buf);
+        let (_dir, p) = write_temp_model(&buf);
         let err = read_arch(&p).unwrap_err();
         assert!(err.contains("missing general.architecture"), "{err}");
-        cleanup(&p);
     }
 
     #[test]
@@ -443,18 +433,16 @@ mod tests {
         }];
         let mut buf = Vec::new();
         write_gguf(&mut buf, &kvs, &[]).unwrap();
-        let p = write_temp_model("archtype", &buf);
+        let (_dir, p) = write_temp_model(&buf);
         let err = read_arch(&p).unwrap_err();
         assert!(err.contains("expected string"), "{err}");
-        cleanup(&p);
     }
 
     #[test]
     fn read_arch_rejects_truncated_file() {
         let b = arch_only_bytes();
-        let p = write_temp_model("trunc", &b[..b.len() / 2]);
+        let (_dir, p) = write_temp_model(&b[..b.len() / 2]);
         let err = read_arch(&p).unwrap_err();
         assert!(err.contains("truncated"), "{err}");
-        cleanup(&p);
     }
 }

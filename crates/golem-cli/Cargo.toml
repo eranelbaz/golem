@@ -42,6 +42,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 xtask = { path = "../../xtask" }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

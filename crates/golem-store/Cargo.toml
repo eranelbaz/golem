@@ -20,6 +20,9 @@ tracing.workspace = true
 # target and the loom leg would not compile.
 loom = { version = "0.7", optional = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [features]
 loom = ["dep:loom"]
 

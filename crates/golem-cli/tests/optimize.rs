@@ -555,9 +555,8 @@ fn fingerprint_changes_with_any_component() {
 
 #[test]
 fn a_changed_exl3_shard_changes_the_fingerprint() {
-    let d = std::env::temp_dir().join(format!("golem-fp-exl3-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let weights = ["a.safetensors", "b.safetensors"].map(|n| d.join(n));
+    let d = tempfile::tempdir().unwrap();
+    let weights = ["a.safetensors", "b.safetensors"].map(|n| d.path().join(n));
     for p in &weights {
         std::fs::write(p, [0; 4]).unwrap();
     }

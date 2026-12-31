@@ -15,7 +15,10 @@ use crate::error::EngineError;
 
 impl From<raw_gguf::Error> for EngineError {
     fn from(e: raw_gguf::Error) -> Self {
-        EngineError::InvalidModel(e.to_string())
+        match e {
+            raw_gguf::Error::Io(e) => EngineError::Io(e),
+            e => EngineError::InvalidModel(e.to_string()),
+        }
     }
 }
 
@@ -278,6 +281,15 @@ mod tests {
 
     use xtask::gguf::{GgufKv, GgufTensorMeta, GgufValue as XValue, write_gguf};
 
+    #[test]
+    fn a_missing_first_shard_is_an_io_error() {
+        let e = read_metadata(Path::new("/nonexistent/m.gguf"))
+            .err()
+            .unwrap();
+        assert!(matches!(e, EngineError::Io(_)), "{e}");
+        assert!(e.to_string().contains("/nonexistent/m.gguf"), "{e}");
+    }
+
     fn sample_gguf() -> Vec<u8> {
         let kvs = [
             GgufKv {
@@ -304,8 +316,8 @@ mod tests {
 
     #[test]
     fn reads_the_tensors_of_every_shard() {
-        let dir = std::env::temp_dir().join("golem-engine-gguf-split-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         for no in 0..2u16 {
             let kvs = [
                 GgufKv {
@@ -352,9 +364,8 @@ mod tests {
 
     #[test]
     fn reads_kv_types_and_tensor_meta() {
-        let dir = std::env::temp_dir().join("golem-engine-gguf-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("sample.gguf");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sample.gguf");
         std::fs::write(&p, sample_gguf()).unwrap();
 
         let m = read_metadata(&p).unwrap();
@@ -387,16 +398,15 @@ mod tests {
 
     #[test]
     fn rejects_bad_magic_and_truncation() {
-        let dir = std::env::temp_dir().join("golem-engine-gguf-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("bad.gguf");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bad.gguf");
         std::fs::write(&p, b"NOPE").unwrap();
         assert!(matches!(
             read_metadata(&p),
             Err(EngineError::InvalidModel(_))
         ));
 
-        let p2 = dir.join("trunc.gguf");
+        let p2 = dir.path().join("trunc.gguf");
         std::fs::write(&p2, &sample_gguf()[..40]).unwrap();
         assert!(matches!(
             read_metadata(&p2),

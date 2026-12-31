@@ -6,7 +6,6 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
-#include "llama-weight-aux.h"
 
 #include "ggml-cpp.h"
 
@@ -137,11 +136,6 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
-
-    llama_weight_aux_map waux; // rotations of the EXL3 weights
-    static std::string weight_aux_name(const ggml_tensor * w, const char * suffix); // "<base>.weight" -> "<base>.<suffix>"
-    void check_weight_aux(const ggml_tensor * w) const; // throws if w is an EXL3 weight that cannot be used
-    void skip_weight_aux(const ggml_tensor * w);
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:

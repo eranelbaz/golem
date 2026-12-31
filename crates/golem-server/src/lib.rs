@@ -851,9 +851,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_during_a_long_engine_step_answers_golem_busy() {
         use std::io::{BufRead, BufReader};
-        let dir = std::env::temp_dir().join(format!("golem-slow-stop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"model_type": "glm5_next"}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "glm5_next"}"#,
+        )
+        .unwrap();
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         std::thread::spawn(move || {
             writeln!(&theirs, r#"{{"event": "ready"}}"#).unwrap();
@@ -873,7 +876,7 @@ mod tests {
             }
         });
         let config = golem_engine::config::EngineConfig {
-            model_path: dir.clone(),
+            model_path: dir.path().to_owned(),
             n_ctx: 4096,
             n_predict: 64,
             ..Default::default()
@@ -922,6 +925,5 @@ mod tests {
         let out = client.await.unwrap();
         assert!(out.contains("golem_busy"), "{out}");
         server.await.unwrap().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

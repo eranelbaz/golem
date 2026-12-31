@@ -1653,7 +1653,7 @@ mod tests {
     use super::llama::{Parked, file_stamp};
     use super::*;
 
-    const GLM: &str = include_str!("../../golem-engine/tests/fixtures/glm-5.3-flash.jinja");
+    const GLM: &str = include_str!("../../golem-model/templates/glm-5.3-flash.jinja");
 
     fn job(content: &str, max_tokens: u32) -> (Job, tokio::sync::mpsc::Receiver<Event>) {
         let (tx, rx) = tokio::sync::mpsc::channel(EVENT_CAPACITY);

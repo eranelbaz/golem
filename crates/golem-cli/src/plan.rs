@@ -165,8 +165,8 @@ mod tests {
 
     #[test]
     fn a_named_model_of_the_other_mode_is_refused_and_a_listed_one_skipped() {
-        let d = std::env::temp_dir().join(format!("golem-plan-named-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
         std::fs::write(
             d.join("quantization_config.json"),
             r#"{"quant_method": "exl3"}"#,

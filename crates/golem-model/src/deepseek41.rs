@@ -21,9 +21,7 @@ impl Model for DeepSeek41 {
     /// The folder's uses `**`, which llama.cpp's jinja cannot run; this is
     /// release 1214's, as the EXL3 weights.
     fn exl3_template(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../golem-engine/tests/fixtures/deepseek-v4.1-flash-1214.jinja"
-        ))
+        Some(include_str!("../templates/deepseek-v4.1-flash-1214.jinja"))
     }
 
     /// llama-kv-cache-dsv4.cpp, single device so no mirrors:

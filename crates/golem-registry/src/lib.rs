@@ -18,14 +18,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use golem_api::{ErrorCode, ErrorEnvelope};
+use golem_plan::RAM_HEADROOM;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use control::{ControlRequest, ControlResponse, StopMode, send};
 
 const GIB: u64 = 1 << 30;
-/// RAM kept free for the OS and page cache (§10, O5).
-const RAM_HEADROOM: u64 = 4 * GIB;
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// One registered instance (`<id>.json`).

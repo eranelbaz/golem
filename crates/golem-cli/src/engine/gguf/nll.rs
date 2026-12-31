@@ -16,13 +16,15 @@ struct NllDoc {
     tokens: Vec<i32>,
 }
 
-/// One `--nll-out` line. `model` and `tokens` tie the values to what was
-/// scored.
+/// One `--nll-out` line. `model`, `shards`, `cache_types` and `tokens` tie the
+/// values to what was scored.
 #[derive(Serialize, serde::Deserialize)]
 struct NllRow {
     id: String,
     domain: String,
     model: String,
+    shards: Vec<(String, u64, u64)>,
+    cache_types: String,
     tokens: Vec<i32>,
     nll: Vec<f64>,
 }
@@ -42,6 +44,7 @@ fn is_cut_row(text: &str) -> bool {
 pub(super) fn score_documents(
     sch: &mut golem_engine::Scheduler,
     model: &Path,
+    cache_types: &str,
     (input, out): (&Path, &Path),
     shutdown: &crate::sys::Shutdown,
     timing_out: &mut Option<std::fs::File>,
@@ -65,8 +68,16 @@ pub(super) fn score_documents(
         .read(true)
         .write(true)
         .open(out)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    // A write cut inside a character leaves an unfinished one at the end.
+    let valid = match std::str::from_utf8(&bytes) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => bytes.len(),
+    };
+    bytes.truncate(valid);
+    let mut text = String::from_utf8(bytes)
+        .map_err(|e| format!("{}: not an --nll-out file: {e}", out.display()))?;
     let last = text.rfind('\n').map_or(0, |i| i + 1);
     if is_cut_row(&text[last..]) {
         text.truncate(last);
@@ -82,13 +93,18 @@ pub(super) fn score_documents(
         writeln!(file)?;
     }
 
+    let shards = golem_gguf::shard_stamps(model)?;
     let model = model.to_string_lossy();
     let total = docs.len();
     for (i, doc) in docs.into_iter().enumerate() {
         if let Some(row) = done.get(&doc.id) {
-            if row.model != model || row.tokens != doc.tokens {
+            if row.model != model
+                || row.tokens != doc.tokens
+                || row.shards != shards
+                || row.cache_types != cache_types
+            {
                 return Err(format!(
-                    "{}: {} holds it for another model or text",
+                    "{}: {} holds it for another model, text or cache type",
                     doc.id,
                     out.display()
                 )
@@ -117,6 +133,8 @@ pub(super) fn score_documents(
             id: doc.id,
             domain: doc.domain,
             model: model.to_string(),
+            shards: shards.clone(),
+            cache_types: cache_types.to_owned(),
             tokens: doc.tokens,
             nll,
         };
@@ -132,7 +150,7 @@ mod tests {
 
     #[test]
     fn only_a_cut_row_is_dropped_from_the_nll_file() {
-        let row = r#"{"id":"a","domain":"d","model":"m","tokens":[1],"nll":[0.5]}"#;
+        let row = r#"{"id":"a","domain":"d","model":"m","shards":[["m",1,2]],"cache_types":"f16/f16","tokens":[1],"nll":[0.5]}"#;
         for n in 0..row.len() {
             assert!(is_cut_row(&row[..n]), "{}", &row[..n]);
         }

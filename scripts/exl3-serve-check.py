@@ -76,9 +76,9 @@ def post(timeout = 600, **body):
     return urllib.request.urlopen(request, timeout = timeout)
 
 
-def ask(text, **body):
+def ask(text, timeout = 600, **body):
     start = time.time()
-    with post(messages = [{"role": "user", "content": text}], **body) as r:
+    with post(timeout, messages = [{"role": "user", "content": text}], **body) as r:
         answer = json.load(r)
     return answer["choices"][0], answer["usage"], time.time() - start
 
@@ -410,8 +410,23 @@ def main():
         passed()
         say("== VRAM golem derives, long context")
         with Golem(program, float(reserve), log, {"glm": glm, "qwen4": qwen4, "gguf": "/skipped.gguf"},
-                   "ctx = 131072\nram_experts_gib = 40\nprefill_stream = true") as golem:
+                   "ctx = 131072\nram_experts_gib = 40\nprefill_stream = true", runtime = 7200) as golem:
             everything(golem, 131072, "gguf")
+            # Varied lines: one repeated word routes to very few experts
+            long = "\n".join(f"{i}. Item {i} is stored in bin {i * 7919 % 10007}." for i in range(7550))
+
+            def timed(name, text, tokens):
+                choice, usage, took = ask(text, timeout = 3600, model = name, max_tokens = tokens)
+                check(said(choice) != "", f"{name}: {usage['prompt_tokens']} + {usage['completion_tokens']} tokens "
+                                          f"in {took:.0f} s, {golem.last('prefill_s'):.1f} s to the first token, "
+                                          f"{golem.last('gen_tok_s')} tok/s, card {card():.2f} GiB")
+
+            timed("glm", long, 128)
+            say("qwen4 cold, the first request after the model switch")
+            timed("qwen4", PROMPT, 512)
+            say("qwen4 warm, both orders")
+            for tokens in (512, 4000, 4000, 512):
+                timed("qwen4", PROMPT, tokens)
         passed()
         say("== two requests at once")
         os.environ["GOLEM_ALLOW_PARALLEL"] = "1"

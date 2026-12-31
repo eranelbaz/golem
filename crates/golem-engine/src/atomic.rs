@@ -56,26 +56,14 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "golem-engine-atomic-{}-{}-{tag}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("t")
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn write_then_read_back_and_no_tmp_leftover() {
-        let dir = scratch_dir("roundtrip");
-        let target = dir.join("dump.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dump.jsonl");
         write_atomic(&target, "line1\nline2\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "line1\nline2\n");
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp"))
@@ -85,8 +73,8 @@ mod tests {
 
     #[test]
     fn unique_tmp_names_across_calls_do_not_collide() {
-        let dir = scratch_dir("unique");
-        let target = dir.join("dump.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dump.jsonl");
         write_atomic(&target, "a").unwrap();
         write_atomic(&target, "b").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "b");
@@ -94,7 +82,7 @@ mod tests {
 
     #[test]
     fn rejects_path_without_file_name() {
-        let dir = scratch_dir("noname");
-        assert!(write_atomic(&dir, "x").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_atomic(dir.path(), "x").is_err());
     }
 }

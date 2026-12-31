@@ -6,7 +6,7 @@ use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use golem_engine::config::EngineConfig;
-use golem_plan::Machine;
+use golem_plan::{HOST_RAM, Machine};
 use golem_server::{WorkerHandle, spawn_exl3_worker};
 
 use super::{Engine, Spawn};
@@ -20,10 +20,6 @@ mod optimize;
 mod plan;
 mod python;
 mod run;
-
-/// RAM of the process besides the expert pool and saved state (`HOST` in
-/// `engine/golem_exl3.py`).
-const HOST_RAM: u64 = 4 << 30;
 
 /// Size of the card with the most memory, from sysfs: asking the driver here
 /// would take VRAM before PyTorch does.
@@ -239,9 +235,7 @@ impl Engine for Exl3Engine {
     }
 
     #[cfg(test)]
-    fn sample(&self) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("golem-exl3-{}-sample", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+    fn sample(&self, d: &Path) -> PathBuf {
         for (name, text) in [
             ("quantization_config.json", r#"{"quant_method": "exl3"}"#),
             ("model-00001-of-00002.safetensors", "a"),
@@ -249,7 +243,7 @@ impl Engine for Exl3Engine {
         ] {
             std::fs::write(d.join(name), text).unwrap();
         }
-        d
+        d.to_owned()
     }
 }
 
@@ -259,26 +253,26 @@ mod tests {
 
     #[test]
     fn a_folders_stamp_is_the_size_and_newest_time_of_its_weights() {
-        let d = std::env::temp_dir().join(format!("golem-exl3-{}-stamp", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
         for (name, secs) in [("1.safetensors", 50), ("2.safetensors", 70), ("c.json", 90)] {
             let f = std::fs::File::create(d.join(name)).unwrap();
             f.set_len(100).unwrap();
             f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
                 .unwrap();
         }
-        assert_eq!(Exl3Engine.stamp(&d).unwrap(), (200, 70));
+        assert_eq!(Exl3Engine.stamp(d).unwrap(), (200, 70));
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let name = d.file_name().unwrap().to_str().unwrap();
-        assert_eq!(Exl3Engine.default_name(&d).unwrap(), name);
+        assert_eq!(Exl3Engine.default_name(d).unwrap(), name);
         assert_eq!(Exl3Engine.default_name(&d.join("sub/..")).unwrap(), name);
         assert!(Exl3Engine.default_name(Path::new("/")).is_err());
     }
 
     #[test]
     fn planned_ram_is_capped_at_the_models_weights() {
-        let d = std::env::temp_dir().join(format!("golem-exl3-{}-ram", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().to_owned();
         std::fs::write(d.join("m.safetensors"), [0; 1000]).unwrap();
         let mut c = EngineConfig {
             model_path: d,

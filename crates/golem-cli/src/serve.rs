@@ -839,8 +839,8 @@ mod tests {
 
     #[test]
     fn models_of_the_other_mode_are_skipped_unchecked() {
-        let d = std::env::temp_dir().join(format!("golem-skip-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
         std::fs::write(
             d.join("quantization_config.json"),
             r#"{"quant_method": "exl3"}"#,
@@ -939,7 +939,8 @@ mod tests {
 
     #[test]
     fn a_split_model_of_the_other_mode_named_by_model_name_says_so() {
-        let d = rp_dirs("other-mode");
+        let tmp = rp_dirs();
+        let d = tmp.path();
         let l = one_copy(&d.join("slow"), "path = \"x\"");
         let e = super::start_model(&l, mode("gguf"), None, Some("m".into()), true, (None, None))
             .err()
@@ -948,8 +949,9 @@ mod tests {
         assert!(e.contains("is an EXL3 model"), "{e}");
     }
 
-    fn rp_dirs(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("golem-rp-{tag}-{}", std::process::id()));
+    fn rp_dirs() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
         for n in ["slow/q", "fast/q", "slow/x"] {
             std::fs::create_dir_all(d.join(n)).unwrap();
         }
@@ -960,12 +962,13 @@ mod tests {
             r#"{"quant_method": "exl3"}"#,
         )
         .unwrap();
-        d
+        tmp
     }
 
     #[test]
     fn a_model_with_read_paths_is_path_under_each_root() {
-        let d = rp_dirs("primary");
+        let tmp = rp_dirs();
+        let d = tmp.path();
         let toml = format!(
             "[disks]\nslow = {{ at = \"/\", ratio = 1 }}\nfast = {{ at = \"/\", ratio = 2 }}\n\
              [models.g]\npath = \"q/g.gguf\"\nread_paths.slow = \"{0}/slow\"\nread_paths.fast = \"{0}/fast\"\n",
@@ -988,7 +991,8 @@ mod tests {
 
     #[test]
     fn read_paths_takes_only_a_relative_path_that_is_there() {
-        let d = rp_dirs("rejected");
+        let tmp = rp_dirs();
+        let d = tmp.path();
         for (mode, root, path, key) in [
             (
                 mode("gguf"),
@@ -1030,7 +1034,8 @@ mod tests {
 
     #[test]
     fn a_wrong_file_name_under_a_good_root_names_path() {
-        let d = rp_dirs("wrong-file");
+        let tmp = rp_dirs();
+        let d = tmp.path();
         let l = one_copy(&d.join("slow"), "path = \"q/nope.gguf\"");
         let e = super::served_models(&l, mode("gguf"), true, (None, None))
             .err()

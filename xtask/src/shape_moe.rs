@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::gguf::{self, GgufKv, GgufTensorMeta, GgufValue};
+use crate::tiny_moe::publish;
 use golem_gguf::{GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K};
 
 pub mod dims {
@@ -55,16 +56,8 @@ pub fn cached_fixture() -> Vec<PathBuf> {
         } else {
             &tensors
         };
-        let tmp = path.with_extension(format!("gguf.{}.tmp", std::process::id()));
-        let f = std::fs::File::create(&tmp).unwrap();
-        let mut w = std::io::BufWriter::new(f);
-        write_shard(&mut w, u64::try_from(shard_no).unwrap(), shard_tensors).unwrap();
-        w.flush().unwrap();
-        // A concurrent generator may have won the rename; its bytes are identical.
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            assert!(path.exists(), "rename {}: {e}", path.display());
-        }
+        let shard_no = u64::try_from(shard_no).unwrap();
+        publish(path, |w| write_shard(w, shard_no, shard_tensors)).unwrap();
     }
     paths
 }

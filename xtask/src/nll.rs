@@ -20,6 +20,7 @@ const SPARSE_FROM: usize = 2048;
 struct Row {
     id: String,
     domain: String,
+    cache_types: String,
     tokens: Vec<i32>,
     nll: Vec<f64>,
 }
@@ -98,6 +99,12 @@ pub fn compare(a: &str, b: &str) -> Result<String, String> {
     let mut all = Vec::new();
     let mut domains: BTreeMap<&str, Vec<Pair>> = BTreeMap::new();
     for (x, y) in a.values().zip(b.values()) {
+        if x.cache_types != y.cache_types {
+            return Err(format!(
+                "{}: scored with cache types {} and {}",
+                x.id, x.cache_types, y.cache_types
+            ));
+        }
         if x.nll.is_empty() || x.nll.len() != y.nll.len() || x.tokens != y.tokens {
             return Err(format!("{}: the two rows do not match", x.id));
         }
@@ -176,10 +183,17 @@ mod tests {
         rows.iter()
             .map(|(id, nll)| {
                 let row = serde_json::json!({"id": id, "domain": if *id == "z" { "chat" } else { "code" },
-                    "tokens": [token], "nll": nll});
+                    "cache_types": "f16/f16", "tokens": [token], "nll": nll});
                 format!("{row}\n")
             })
             .collect()
+    }
+
+    #[test]
+    fn refuses_a_pair_with_other_cache_types() {
+        let a = file(1, &[("x", &[1.0]), ("y", &[2.0])]);
+        let e = compare(&a, &a.replace("f16/f16", "q8_0/q8_0")).unwrap_err();
+        assert!(e.contains("f16/f16 and q8_0/q8_0"), "{e}");
     }
 
     #[test]

@@ -445,6 +445,7 @@ class ExpertStream:
         ready = [g for g in in_ram if g not in waiting]
         absent = [g for g in misses if g not in self.ram_of]
         pending = deque()
+        hits = len(ready)
         with torch.cuda.stream(self.copy_stream):
             if not scan:
                 pending.extend((g, self._start_read(g, scan)) for g in absent)
@@ -452,6 +453,7 @@ class ExpertStream:
             for g in ready + waiting:
                 if self._finish_read(g, self.ram_of[g]) is not None:
                     self._start_read(g, scan)                       # a failed guess, into the slot it just freed
+                    hits -= g in ready
                 self._copy(g, self.ram_of[g])
             for g in absent:
                 if len(pending) == STAGING_SLOTS:
@@ -459,7 +461,7 @@ class ExpertStream:
                 pending.append((g, self._start_read(g, scan)))
             while pending:
                 self._copy(*pending.popleft())
-        return len(misses), len(ready)
+        return len(misses), hits
 
 
     def resolve(self, layer: int, selected: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

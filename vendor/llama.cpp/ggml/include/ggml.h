@@ -431,11 +431,7 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_MXFP8   = 43, // MXFP8 (E4M3, E8M0 scale), gather-only
-        // EXL3 trellis types with the mul1 codebook. The ids are ranma.cpp's; the ids in between are unsupported.
-        GGML_TYPE_EXL3_M5  = 260, // 5 bits
-        GGML_TYPE_EXL3_M6  = 261, // 6 bits
-        GGML_TYPE_EXL3_M2H = 265, // 2.5 bits
-        GGML_TYPE_COUNT    = 266,
+        GGML_TYPE_COUNT   = 44,
     };
 
     // [TAG_GGML_PREC]
@@ -528,7 +524,6 @@ extern "C" {
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
-        GGML_OP_MUL_MAT_HAD,
         GGML_OP_OUT_PROD,
 
         GGML_OP_SCALE,
@@ -781,10 +776,6 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
-
-    // EXL3 weights are decoded in groups of 128 rows (output channels): dst is [128][k]
-    GGML_API bool    ggml_is_exl3(enum ggml_type type);
-    GGML_API void    ggml_exl3_decode_group(enum ggml_type type, const void * group, int64_t k, ggml_fp16_t * dst);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -1517,30 +1508,6 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
-
-    // y = rot_out * H(W^T H(rot_in * x)), H is the normalized Sylvester Hadamard over blocks of `had`
-    // a: [K, N] or [K, N, E]; EXL3 types need had = 128 and cannot be used in ggml_mul_mat
-    // b: F32, as in ggml_mul_mat (ids == NULL) or ggml_mul_mat_id (ids: I32 [n_expert_used, n_tokens])
-    // rot_in: F16/F32 [K] or [K, E], rot_out: F16/F32 [N] or [N, E]; result: F32 as for ggml_mul_mat(_id)
-    // src: a, b, ids or NULL, rot_in, rot_out, slots or NULL
-    // op_params i32: [0] had, [1] n_slots (only with slots), [3] precision of b
-    // ggml_prec_set_src(result, GGML_PREC_F32, 1) keeps the precision of b, F16 lets the backend round H(rot_in * b) to F16
-    GGML_API struct ggml_tensor * ggml_mul_mat_had(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            struct ggml_tensor  * b,
-            struct ggml_tensor  * rot_in,
-            struct ggml_tensor  * rot_out,
-            struct ggml_tensor  * ids,
-            int                   had);
-
-    // read the weight of expert ids[i] from plane slots[i] of `slab`, slots[i] in [0, n_slots)
-    // the rotations are still read by expert id; all rows of one expert must name the same slot
-    GGML_API void ggml_mul_mat_had_set_slots(
-            struct ggml_tensor * node,
-            struct ggml_tensor * slab,
-            struct ggml_tensor * slots,
-            int                  n_slots);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

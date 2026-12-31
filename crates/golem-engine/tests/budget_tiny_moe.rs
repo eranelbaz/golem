@@ -170,7 +170,8 @@ fn cache_h2d_copies_match_routed_misses_and_bytes() {
     // (layer, expert) is copied exactly once: 3 planes each.
     // The trace path only arms the in-memory ring; nothing is written there.
     let mut cfg = config(N_EXPERT);
-    cfg.routing_trace = Some(std::env::temp_dir().join("golem-h2d-trace.tsv"));
+    let dir = tempfile::tempdir().unwrap();
+    cfg.routing_trace = Some(dir.path().join("trace.tsv"));
     let mut session = Session::new(&cfg).expect("pooled offload session with K = n_expert");
     let _ = greedy_tokens(&mut session, PROMPTS[0]);
     // SAFETY: as in budget_k4_evicts_and_stays_on_gpu.

@@ -38,7 +38,15 @@ const POLL: Duration = Duration::from_millis(100);
 /// broken. Repeats of one prompt count once: clients retry.
 const MEMORY_FAILURES: usize = 3;
 
-fn template(dir: &Path) -> Result<String, String> {
+#[derive(Debug)]
+struct Template {
+    src: String,
+    bos: String,
+    eos: String,
+    add_bos: bool,
+}
+
+fn template(dir: &Path) -> Result<Template, String> {
     let json = |name: &str| {
         std::fs::read(dir.join(name))
             .ok()
@@ -50,21 +58,45 @@ fn template(dir: &Path) -> Result<String, String> {
         .and_then(golem_model::by_exl3_type)
         .and_then(|m| m.exl3_template())
     {
-        return Ok(src.into());
+        return Ok(Template {
+            src: src.into(),
+            bos: String::new(),
+            eos: String::new(),
+            add_bos: false,
+        });
     }
     let path = dir.join("chat_template.jinja");
     let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // `ChatTemplates::from_source` knows no BOS or EOS token.
-    if src.contains("bos_token")
-        || src.contains("eos_token")
-        || json("tokenizer_config.json")["add_bos_token"] == true
-    {
-        return Err(format!(
-            "{}: models whose prompts need bos_token or eos_token are not supported in exl3 mode",
-            path.display()
-        ));
+    let config = json("tokenizer_config.json");
+    let token = |key: &str| {
+        let v = &config[key];
+        v.as_str()
+            .or_else(|| v["content"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let t = Template {
+        bos: token("bos_token"),
+        eos: token("eos_token"),
+        add_bos: config["add_bos_token"] == true,
+        src,
+    };
+    for (name, value, used) in [
+        (
+            "bos_token",
+            &t.bos,
+            t.src.contains("bos_token") || t.add_bos,
+        ),
+        ("eos_token", &t.eos, t.src.contains("eos_token")),
+    ] {
+        if used && value.is_empty() {
+            return Err(format!(
+                "{}: its prompts need {name}, which tokenizer_config.json lacks",
+                path.display()
+            ));
+        }
     }
-    Ok(src)
+    Ok(t)
 }
 
 fn safetensors(dir: &Path) -> std::io::Result<Vec<String>> {
@@ -184,6 +216,13 @@ enum Reply {
     },
     Unloaded,
     Planned(Exl3Plan),
+    /// Within a load or plan: the engine waits for [`golem_plan::exl3_fit_ram`].
+    Fit {
+        available: u64,
+        lockable: u64,
+        experts: u64,
+        state: u64,
+    },
     Progress {
         id: usize,
     },
@@ -356,6 +395,36 @@ impl Link {
             }
         }
     }
+
+    /// The reply to a load or plan of `cfg`.
+    fn wait_fitting(&mut self, cfg: &EngineConfig, overcommit: bool) -> Result<Reply, EngineError> {
+        loop {
+            match self.wait()? {
+                Reply::Fit {
+                    available,
+                    lockable,
+                    experts,
+                    state,
+                } => {
+                    let fitted = golem_plan::exl3_fit_ram(&golem_plan::Exl3Ram {
+                        available,
+                        lockable,
+                        experts,
+                        state,
+                        wanted_gib: cfg.ram_experts_gib,
+                        snapshot_ram: cfg.snapshot_ram_bytes,
+                        overcommit,
+                    });
+                    self.send(&match fitted {
+                        Ok((pool, snapshots, notes)) => json!({"op": "fit", "pool": pool,
+                            "snapshots": snapshots, "notes": notes}),
+                        Err(why) => json!({"op": "fit", "error": why}),
+                    })?;
+                }
+                r => return Ok(r),
+            }
+        }
+    }
 }
 
 /// Tokens of a prompt the engine processes at once. It always works in chunks,
@@ -380,19 +449,17 @@ fn load_message(
         "path": cfg.model_path.to_string_lossy(),
         "engram_dir": cfg.engram_dir,
         "ctx": cfg.n_ctx,
-        "ram_experts_gib": cfg.ram_experts_gib,
         "device_cache_experts": cfg.device_cache_experts,
         "vram_experts_frac": cfg.vram_experts_frac,
         "vram_reserve": cfg.vram_reserve_bytes,
         "cache_types": format!("{}/{}", cfg.cache_type_k, cfg.cache_type_v),
         "prefill_ubatch": exl3_chunk(cfg),
-        "snapshot_ram": cfg.snapshot_ram_bytes,
         "parallel": cfg.parallel,
         "coresident": coresident,
-        "overcommit": false,
         "others": [others.0, others.1],
         "replicas": replicas,
         "ratios": copies.iter().map(|c| c.ratio).collect::<Vec<_>>(),
+        "host": golem_plan::HOST_RAM,
     });
     Ok((message, copies))
 }
@@ -452,7 +519,7 @@ pub fn exl3_plan(
         }
     }
     link.send(&message)?;
-    match link.wait()? {
+    match link.wait_fitting(cfg, false)? {
         Reply::Planned(plan) => Ok(plan),
         Reply::Error {
             message,
@@ -495,16 +562,14 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
 
     fn load(&mut self, i: usize, cfg: &EngineConfig) -> Result<Exl3Model, EngineError> {
         let name = &self.names[i];
-        let chat = ChatTemplates::from_source(
-            &template(&cfg.model_path).map_err(EngineError::InvalidConfig)?,
-        )?;
+        let t = template(&cfg.model_path).map_err(EngineError::InvalidConfig)?;
+        let chat = ChatTemplates::from_source_with(&t.src, &t.bos, &t.eos)?;
         let (mut message, copies) = load_message(cfg, name, (0, 0), self.coresident)?;
-        message["overcommit"] = self.overcommit.into();
         let others = (self.reserve)(None);
         message["others"] = json!([others.0, others.1]);
         let mut link = self.link.borrow_mut();
         link.send(&message)?;
-        let locked = match link.wait()? {
+        let locked = match link.wait_fitting(cfg, self.overcommit)? {
             Reply::Loaded {
                 notes,
                 locked,
@@ -544,6 +609,7 @@ impl<F: FnOnce()> Engine for Exl3Engine<F> {
             link: self.link.clone(),
             name: name.clone(),
             chat,
+            bos: t.add_bos.then_some(t.bos),
             n_predict: cfg.n_predict,
             ignore_eos: cfg.ignore_eos,
             locked,
@@ -604,6 +670,8 @@ struct Exl3Model {
     link: Rc<RefCell<Link>>,
     name: String,
     chat: ChatTemplates,
+    /// What the tokenizer puts before a prompt.
+    bos: Option<String>,
     n_predict: u32,
     ignore_eos: bool,
     /// Bytes of the expert pool and the saved K/V pages.
@@ -628,7 +696,13 @@ struct Exl3Model {
 
 impl LoadedModel for Exl3Model {
     fn render(&mut self, req: &TurnRequest<'_>) -> Result<Rendered, EngineError> {
-        golem_engine::session::render(&self.chat, req)
+        let mut rendered = golem_engine::session::render(&self.chat, req)?;
+        if let Some(bos) = &self.bos
+            && !rendered.prompt.starts_with(bos.as_str())
+        {
+            rendered.prompt.insert_str(0, bos);
+        }
+        Ok(rendered)
     }
 
     fn free_slots(&mut self) -> usize {
@@ -967,12 +1041,15 @@ pub(super) mod tests {
     const CALL: &str = "hmm</think><tool_call>get_weather<arg_key>city</arg_key>\
                         <arg_value>Paris</arg_value></tool_call>";
 
+    thread_local! {
+        /// Removed when the test's thread ends.
+        static FOLDERS: RefCell<Vec<tempfile::TempDir>> = RefCell::default();
+    }
+
     fn folder(name: &str, config: Value, template: &str) -> (String, EngineConfig) {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("golem-exl3-{}-{n}-{name}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_owned();
+        FOLDERS.with_borrow_mut(|f| f.push(tmp));
         std::fs::write(path.join("config.json"), config.to_string()).unwrap();
         std::fs::write(path.join("chat_template.jinja"), template).unwrap();
         let config = EngineConfig {
@@ -1371,6 +1448,58 @@ pub(super) mod tests {
         t.join().unwrap();
     }
 
+    /// Asks for room before it answers a load or plan, then echoes golem's error.
+    fn fitting(m: &Value) -> Vec<Value> {
+        match m["op"].as_str().unwrap() {
+            "load" | "plan" => vec![json!({"event": "fit", "available": 86_u64 << 30,
+                "lockable": i64::MAX, "experts": 80_u64 << 30, "state": 1_u64 << 30})],
+            "fit" => match m["error"].as_str() {
+                Some(why) => error(why, "infeasible"),
+                None if m.get("pool").is_some() => usual(&json!({"op": "load"})),
+                None => vec![],
+            },
+            _ => usual(m),
+        }
+    }
+
+    #[test]
+    fn a_load_is_given_the_room_golems_rules_leave() {
+        let (link, t) = engine(fitting);
+        let (name, mut config) = model("a");
+        config.ram_experts_gib = 80;
+        config.snapshot_ram_bytes = Some(4 << 30);
+        let w = start(vec![(name, config)], link);
+        finished(&w, ask("a"));
+        stop(w);
+        let seen = t.join().unwrap();
+        assert_eq!(
+            seen[1],
+            json!({"op": "fit", "pool": 74_u64 << 30, "snapshots": 4_u64 << 30,
+                "notes": ["RAM short: expert pool shrunk 80 -> 74 GiB"]})
+        );
+    }
+
+    #[test]
+    fn a_plan_is_given_the_room_or_told_why_not() {
+        let (link, t) = engine(|m| match m["op"].as_str().unwrap() {
+            "fit" if m["error"].is_null() => vec![planned()],
+            _ => fitting(m),
+        });
+        let (_, mut config) = model("a");
+        config.snapshot_ram_bytes = None;
+        exl3_plan(&config, (0, 0), false, Exl3Card::default(), link).unwrap();
+        assert_eq!(
+            t.join().unwrap()[1],
+            json!({"op": "fit", "pool": 64_u64 << 30, "snapshots": 2_u64 << 30, "notes": []})
+        );
+        let (link, t) = engine(fitting);
+        config.snapshot_ram_bytes = Some(1);
+        let e = exl3_plan(&config, (0, 0), false, Exl3Card::default(), link).unwrap_err();
+        assert!(matches!(e, EngineError::Exl3Infeasible(_)), "{e}");
+        assert!(e.to_string().contains("below one full conversation"), "{e}");
+        assert!(t.join().unwrap()[1]["error"].is_string());
+    }
+
     /// The other end's list is in `tests/test_golem_exl3.py`.
     #[test]
     fn every_setting_reaches_the_engine() {
@@ -1411,11 +1540,10 @@ pub(super) mod tests {
         assert_eq!(
             seen[0],
             json!({"op": "load", "model": "a", "path": path, "engram_dir": "/e", "ctx": 4096,
-                "ram_experts_gib": 40,
                 "device_cache_experts": 22, "vram_experts_frac": 0.5,
                 "vram_reserve": 4_u64 << 30, "cache_types": "q8_0/q4_0", "prefill_ubatch": 2048,
-                "snapshot_ram": 3_u64 << 30, "parallel": 2, "coresident": false, "overcommit": false,
-                "others": [0, 0], "replicas": {}, "ratios": []})
+                "parallel": 2, "coresident": false,
+                "others": [0, 0], "replicas": {}, "ratios": [], "host": 4_u64 << 30})
         );
         assert_eq!(
             seen[1],
@@ -2204,29 +2332,73 @@ pub(super) mod tests {
     #[test]
     fn deepseek_v41_gets_a_template_that_parses() {
         const DEEPSEEK41: &str =
-            include_str!("../../../golem-engine/tests/fixtures/deepseek-v4.1-flash-1214.jinja");
+            include_str!("../../../golem-model/templates/deepseek-v4.1-flash-1214.jinja");
         let (_, config) = folder(
             "ds41",
             json!({"model_type": "deepseek_v41"}),
             "{{ a ** b }}",
         );
-        assert_eq!(template(&config.model_path).unwrap(), DEEPSEEK41);
+        assert_eq!(template(&config.model_path).unwrap().src, DEEPSEEK41);
     }
 
     #[test]
-    fn templates_that_need_special_tokens_are_refused() {
-        let bare = json!({"model_type": "other"});
-        let (_, plain) = folder("plain", bare.clone(), "{{ messages }}");
-        assert_eq!(template(&plain.model_path).unwrap(), "{{ messages }}");
-        let (_, eos) = folder("eos", bare.clone(), "{{ eos_token }}");
-        assert!(template(&eos.model_path).is_err());
-        let (_, bos) = folder("add-bos", bare, "{{ messages }}");
+    fn templates_get_the_folders_special_tokens() {
+        let (_, c) = folder(
+            "tok",
+            json!({"model_type": "other"}),
+            "{{ bos_token }}x{{ eos_token }}",
+        );
         std::fs::write(
-            bos.model_path.join("tokenizer_config.json"),
-            r#"{"add_bos_token": true}"#,
+            c.model_path.join("tokenizer_config.json"),
+            r#"{"bos_token": {"content": "<s>"}, "eos_token": "</s>", "add_bos_token": true}"#,
         )
         .unwrap();
-        assert!(template(&bos.model_path).is_err());
+        let t = template(&c.model_path).unwrap();
+        assert_eq!(
+            (t.bos.as_str(), t.eos.as_str(), t.add_bos),
+            ("<s>", "</s>", true)
+        );
+    }
+
+    #[test]
+    fn a_template_whose_token_the_folder_lacks_is_refused() {
+        let (_, c) = folder("no-eos", json!({"model_type": "other"}), "{{ eos_token }}");
+        let e = template(&c.model_path).err().unwrap();
+        assert!(e.contains("eos_token"), "{e}");
+    }
+
+    #[test]
+    fn prompts_carry_the_folders_special_tokens() {
+        let with_tokens = |name: &str, template: &str, add_bos: bool| {
+            let m = folder(name, json!({"model_type": "other"}), template);
+            let config = json!({"bos_token": "<s>", "eos_token": "</s>", "add_bos_token": add_bos});
+            std::fs::write(
+                m.1.model_path.join("tokenizer_config.json"),
+                config.to_string(),
+            )
+            .unwrap();
+            m
+        };
+        let (link, t) = engine(usual);
+        let w = start(
+            vec![
+                with_tokens("named", "{{ bos_token }}x{{ eos_token }}", false),
+                with_tokens("added", "x", true),
+                with_tokens("both", "{{ bos_token }}x", true),
+            ],
+            link,
+        );
+        for m in ["named", "added", "both"] {
+            finished(&w, ask(m));
+        }
+        stop(w);
+        let seen = t.join().unwrap();
+        let prompts: Vec<_> = seen
+            .iter()
+            .filter(|m| m["op"] == "generate")
+            .map(|m| m["prompt"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["<s>x</s>", "<s>x", "<s>x"]);
     }
 
     #[test]
