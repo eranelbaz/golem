@@ -48,7 +48,7 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "keep")]
     pub ignore_eos: bool,
     /// Research: score the documents of a JSONL FILE (`id`, `domain`,
-    /// `tokens`) into `--nll-out`; compare runs with `cargo xtask nll`.
+    /// `tokens`) into `--nll-out`; compare runs with `cargo run -p xtask -- nll`.
     #[arg(long, value_name = "FILE", requires = "nll_out", conflicts_with_all = ["prompt", "keep", "parity_dump"])]
     pub nll_tokens: Option<PathBuf>,
     /// Per-token NLL of `--nll-tokens`, one line per document. Documents
@@ -216,7 +216,7 @@ pub struct EngineArgs {
     #[arg(long, value_name = "W")]
     pub miss_threshold: Option<f32>,
     /// Research: write every generated step's token and logits row to FILE
-    /// (needs `--ignore-eos`); compare runs with `cargo xtask kld`.
+    /// (needs `--ignore-eos`); compare runs with `cargo run -p xtask -- kld`.
     #[arg(long, value_name = "FILE")]
     pub kld_dump: Option<PathBuf>,
     /// Research: teacher-force the tokens recorded in a `--kld-dump` FILE

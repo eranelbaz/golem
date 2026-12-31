@@ -11,4 +11,4 @@ GGUF only.
    ```
 
 3. An interrupted run continues with the same command. A row written for another model file, text or cache type is refused.
-4. Compare: `cargo xtask nll a.jsonl b.jsonl` prints the mean difference per token (A minus B) with a 95% interval.
+4. Compare: `cargo run -p xtask -- nll a.jsonl b.jsonl` prints the mean difference per token (A minus B) with a 95% interval.

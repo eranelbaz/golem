@@ -1,7 +1,11 @@
+#!/usr/bin/env python3
 """Checksum every expert a layer used, on the GPU after that layer's compute, against the file on disk
 
 usage: PYTHONPATH=vendor/exllamav3 EXL3_MOE_STREAM_VRAM_GIB=7 EXL3_MOE_STREAM_RAM_GIB=40 \\
-       exl3-stream-stress.py <EXL3 model folder> <new tokens> [engram folder]
+       ~/.local/share/golem/exl3-env/bin/python scripts/exl3-stream-stress.py \\
+       <EXL3 model folder> <new tokens> [engram folder]
+
+Needs the exl3 environment's Python and its ROCm libraries on LD_LIBRARY_PATH.
 
 Exits 1 when a check fails."""
 import fcntl

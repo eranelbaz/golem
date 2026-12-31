@@ -239,7 +239,7 @@ Substrate claims cite the **vendored tree** (`rg` in `vendor/llama.cpp`, file:li
 
 `mode` in `golem.toml` picks one engine per process (§13.1): `gguf` runs llama.cpp with Golem's hooks (§3.2–§3.4), `exl3` runs EXL3 folders as they are with the ExLlamaV3 fork (`vendor/exllamav3`), in Python embedded in the same process.
 
-Both serve through one worker loop, so the API, scheduling and instance registry are shared. In `exl3` mode the worker talks to `engine/golem_exl3.py` over a socket, one JSON object per line. The fork streams experts disk → pinned RAM → VRAM and all expert math runs on the GPU. Sizing needs the loaded model's shapes, so the engine reports them and golem applies its RAM rules (§10).
+Both serve through one worker loop, so the API, scheduling and instance registry are shared. In `exl3` mode the worker talks to `engine/golem_exl3.py` over a socket, one JSON object per line. The fork streams experts disk → pinned RAM → VRAM and all expert math runs on the GPU. Sizing needs the loaded model's shapes, so the engine reports them and golem applies its RAM rules (`golem_plan::exl3_fit_ram`): an explicit `ram_experts_gib` sets the expert pool; otherwise the pool is at most 3/4 of free RAM, the lockable memory left after saved state, and the expert bytes. Saved state defaults to `max(2 GiB, 2 × one full conversation per parallel request)`. When RAM is short, saved state and then the pool shrink, and a load that still does not fit is refused unless overcommit is allowed.
 
 ---
 
